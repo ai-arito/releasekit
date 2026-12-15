@@ -37,7 +37,7 @@ const securityHeaders = secureHeaders({
       "https://www.google.com", "https://clip.releasekit.example.com"],
     fontSrc: ["'self'"],
     frameAncestors: ["'none'"],
-    imgSrc: ["'self'", "data:", "blob:", "https://account.releasekit.example.com", "https://*.google-analytics.com", "https://www.googletagmanager.com"],
+    imgSrc: ["'self'", "data:", "blob:", "https://releasekit.app", "https://*.google-analytics.com", "https://www.googletagmanager.com"],
     objectSrc: ["'none'"],
     scriptSrc: [...(import.meta.env.DEV ? [import.meta.env.REACT_REFRESH_CSP_HASH] : []), "'self'", "https://static.cloudflareinsights.com", "https://www.googletagmanager.com"],
     styleSrc: ["'self'", ...(import.meta.env.DEV ? [NONCE] : [])],

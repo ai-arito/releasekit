@@ -14,7 +14,7 @@ import type { SessionSnapshot } from "./types";
 
 const ENABLED = false;
 
-const INTERNAL_REFERRERS = ["https://account.releasekit.example.com/"];
+const INTERNAL_REFERRERS = ["https://releasekit.app/"];
 const TRANSPARENT_PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 declare global {

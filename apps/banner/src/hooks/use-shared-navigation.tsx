@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { getService } from "@service-arito/brand";
+import { ACCOUNT_ORIGIN, getService } from "@service-arito/brand";
 import {
   ServiceGlyph,
   type PaletteItem,
@@ -46,7 +46,7 @@ export const paletteGroups = [
 function settingsDestination(href: string): string {
   const url = new URL(href);
   if (
-    url.origin !== "https://account.releasekit.example.com" ||
+    url.origin !== ACCOUNT_ORIGIN ||
     url.username ||
     url.password ||
     url.hash ||
@@ -153,7 +153,7 @@ export function useSharedNavigation(
               ...jsonBody({ screenId, ...scope }),
             }),
           );
-          const url = new URL(selected.path, "https://account.releasekit.example.com");
+          const url = new URL(selected.path, ACCOUNT_ORIGIN);
           await follow(settingsDestination(url.href));
         },
       })),

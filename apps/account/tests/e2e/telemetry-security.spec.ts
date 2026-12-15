@@ -90,12 +90,12 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
   const sanitized = sanitizeSentryEvent({
     message: 'Token exchange failed for /invite/rawInviteSecret123?code=rawQueryCode123',
     request: {
-      url: 'https://account.releasekit.example.com/integration/v1/token?code=rawQueryCode123&state=rawState123',
+      url: 'https://releasekit.app/integration/v1/token?code=rawQueryCode123&state=rawState123',
       query_string: 'code=rawQueryCode123&state=rawState123',
       headers: {
         Authorization: 'Bearer rawBearerSecret123',
         Cookie: '__Host-account_session=rawSessionCookie123',
-        Referer: 'https://account.releasekit.example.com/invite/rawInviteSecret123?token=rawMagicToken123',
+        Referer: 'https://releasekit.app/invite/rawInviteSecret123?token=rawMagicToken123',
       },
       cookies: { '__Host-account_session': 'rawSessionCookie123' },
       data: 'grant_type=authorization_code&client_secret=rawClientSecret123&code=rawBodyCode123&refresh_token=rawRefresh123',
@@ -187,7 +187,7 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
         outboundService: 'sentry-sink',
         bindings: {
           ...accountBuiltConfig.vars,
-          APP_ORIGIN: 'https://account.releasekit.example.com',
+          APP_ORIGIN: 'https://releasekit.app',
           INTENT_NAVIGATION_ENABLED: 'false',
         },
         kvNamespaces: { OAUTH_KV: 'telemetry-oauth-kv' },
@@ -223,7 +223,7 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
         bindings: {
           APP_ORIGIN: 'https://li1.releasekit.example.com',
           SHORT_ORIGIN: 'https://links.releasekit.example.com',
-          ACCOUNT_ORIGIN: 'https://account.releasekit.example.com',
+          ACCOUNT_ORIGIN: 'https://releasekit.app',
           REDIRECT_APP_TO_ACCOUNT: 'true',
           SSO_CLIENT_ID: 'li1',
           SESSION_TTL_DAYS: '30',
@@ -252,7 +252,7 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
     const refreshSecret = 'liveIntegrationRefreshTokenValue9876543210';
     const cookieSecret = 'liveAccountSessionCookieValue9876543210';
 
-    const accountErrRes = await mf.dispatchFetch('https://account.releasekit.example.com/integration/v1/token?code=liveQueryCode987', {
+    const accountErrRes = await mf.dispatchFetch('https://releasekit.app/integration/v1/token?code=liveQueryCode987', {
       method: 'POST',
       headers: {
         'CF-Connecting-IP': '198.51.100.42',
@@ -293,7 +293,7 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
         headers: {
           'CF-Connecting-IP': '198.51.100.43',
           Cookie: `__Host-li1_sso_${createHash('sha256').update(ssoStateSecret).digest('hex').slice(0, 16)}=${ssoStateSecret}; __Host-li1_sso_${createHash('sha256').update(ssoStateSecret).digest('base64url').slice(0, 16)}=${ssoStateSecret}; __Host-li1_session=${li1CookieSecret}`,
-          Referer: `https://account.releasekit.example.com/authorize?code=${ssoCodeSecret}&state=${ssoStateSecret}`,
+          Referer: `https://releasekit.app/authorize?code=${ssoCodeSecret}&state=${ssoStateSecret}`,
         },
       },
     );
@@ -407,7 +407,7 @@ test('li1 /index.html runs through Worker redirect and CSP, and li1/banner/logse
         bindings: {
           APP_ORIGIN: 'https://li1.releasekit.example.com',
           SHORT_ORIGIN: 'https://links.releasekit.example.com',
-          ACCOUNT_ORIGIN: 'https://account.releasekit.example.com',
+          ACCOUNT_ORIGIN: 'https://releasekit.app',
           REDIRECT_APP_TO_ACCOUNT: 'true',
           SSO_CLIENT_ID: 'li1',
           SESSION_TTL_DAYS: '30',
@@ -431,7 +431,7 @@ test('li1 /index.html runs through Worker redirect and CSP, and li1/banner/logse
       redirect: 'manual',
     });
     expect(indexRes.status).toBe(302);
-    expect(indexRes.headers.get('Location')).toBe('https://account.releasekit.example.com/app/links');
+    expect(indexRes.headers.get('Location')).toBe('https://releasekit.app/app/links');
     expect(indexRes.headers.get('Content-Security-Policy') ?? '').toContain("frame-ancestors 'none'");
   } finally {
     await mf.dispose();

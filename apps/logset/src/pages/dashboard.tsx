@@ -881,7 +881,7 @@ function WorkDashboard() {
     : "https://logset.releasekit.example.com/app";
   const languageSettingsHref = selectedWork
     ? settingsHref("/app", { circleId: selectedWork.circle.id, workId: selectedWork.id }, "logset", returnHref)
-    : "https://account.releasekit.example.com/app";
+    : "https://releasekit.app/app";
   const permissionManageHref = selectedWork
     ? settingsHref("/app", { circleId: selectedWork.circle.id, workId: selectedWork.id }, "logset", returnHref)
     : undefined;
@@ -914,7 +914,7 @@ function WorkDashboard() {
       {invalid && <Notice announce tone="danger">指定された作品を利用できません。</Notice>}
       {contextError && <Notice announce tone="danger">{contextError}</Notice>}
       {works.length > 0 ? <WorkList works={context?.circleId && !invalid ? works.filter((work) => work.circle.id === context.circleId) : works} onSelect={selectWork} />
-        : <EmptyState title="作品はありません" icon={<ClockCounterClockwise size={24} />} actions={<a className={buttonClass({ variant: "primary", size: "sm" })} href="https://account.releasekit.example.com/app">アカウントで作品を作成</a>} />}
+        : <EmptyState title="作品はありません" icon={<ClockCounterClockwise size={24} />} actions={<a className={buttonClass({ variant: "primary", size: "sm" })} href="https://releasekit.app/app">アカウントで作品を作成</a>} />}
     </>;
   }
 

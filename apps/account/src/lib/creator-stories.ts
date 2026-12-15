@@ -612,7 +612,7 @@ for (const entry of entries) {
       lead: "プロフィール画面の「開発者向けメニューを表示」またはセットアップ画面の「開発者向け設定」を開くと、DSN・シンボル管理や AI コーディングツール連携を利用できます。",
       specs: [
         "接続用 DSN キーやシンボルアップロード用トークンの確認・再発行、サンプルエラー送信をセットアップ画面から行えます。",
-        "Claude Code や Codex などの AI ツールからエラー一覧・発生場所・直前の操作履歴を直接参照し、ステータス更新まで行える Remote MCP（https://account.releasekit.example.com/mcp）に対応しています。",
+        "Claude Code や Codex などの AI ツールからエラー一覧・発生場所・直前の操作履歴を直接参照し、ステータス更新まで行える Remote MCP（https://releasekit.app/mcp）に対応しています。",
       ],
       docs: [
         { label: "外部連携・Remote MCP ガイドを見る", to: "/docs/integrations" },

@@ -1,4 +1,4 @@
-import { SERVICE_IDS, type Theme, type ServiceId } from "./index.js";
+import { ACCOUNT_ORIGIN, getService, SERVICE_IDS, type Theme, type ServiceId } from "./index.js";
 
 /** v1 is a wire contract, independent of the package major version. See cross-service.md. */
 export const CROSS_SERVICE_CONTRACT_VERSION = 1 as const;
@@ -104,7 +104,7 @@ function validateAccountSearchTarget(url: URL, target: SearchTarget): void {
 export function safeSearchResultUrl(service: UnifiedServiceId, value: string, target: SearchTarget): string {
   if (!Object.hasOwn(SEARCH_TARGET_ROUTES, service) || value.length > 2048 || /[\\\x00-\x20\x7f]/u.test(value) || !value.startsWith("https://")) throw new Error("検索先を確認してください。");
   const url = new URL(value);
-  if (url.origin !== `https://${service}.releasekit.example.com` || url.username || url.password || url.hash) throw new Error("検索先を確認してください。");
+  if (url.origin !== new URL(getService(service).href).origin || url.username || url.password || url.hash) throw new Error("検索先を確認してください。");
   const allowedQuery = service === "li1" ? ["circle", "work", "from", "q", "sort", "nowork", "source"] : ["circle", "work", "from"];
   for (const key of url.searchParams.keys()) if (!allowedQuery.includes(key) || url.searchParams.getAll(key).length !== 1) throw new Error("検索先を確認してください。");
   const source = url.searchParams.get("from");
@@ -381,7 +381,7 @@ export type LinkSourceBackfillResponse = {
 
 export const SUPPORT_EMAIL = "support@releasekit.app";
 export function supportHref(from: UnifiedServiceId): string {
-  return `https://account.releasekit.example.com/app/support?from=${from}`;
+  return `${ACCOUNT_ORIGIN}/app/support?from=${from}`;
 }
 /** Exact existing notice from account's intent navigator. The caller must display it before AI submission. */
 export const AI_NAVIGATION_NOTICE =

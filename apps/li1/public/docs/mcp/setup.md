@@ -1,13 +1,13 @@
 # リンク（li1.arito）の API・Remote MCP
 
-リンク（li1.arito）の固定リンク（`links.releasekit.example.com/{コード}`）は、account.arito の外部連携から一覧・作成・更新・削除できます。API と Remote MCP の入口は account.arito にまとめています。認証の取り方、scope、トークンの扱いは [account.arito 外部連携の手順](https://account.releasekit.example.com/docs/integrations/setup.md) が正です。この文書はリンクのツールに関する補足です。
+リンク（li1.arito）の固定リンク（`links.releasekit.example.com/{コード}`）は、ReleaseKit の外部連携から一覧・作成・更新・削除できます。API と Remote MCP の入口は ReleaseKit にまとめています。認証の取り方、scope、トークンの扱いは [ReleaseKit 外部連携の手順](https://releasekit.app/docs/integrations/setup.md) が正です。この文書はリンクのツールに関する補足です。
 
 ゲームやアプリに固定URLを埋め込むときの応答（302・CORS・キャッシュと反映時間・クエリの引き継ぎ・エラー）は [ゲーム・アプリに埋め込むとき](https://li1.releasekit.example.com/guide/embed) を参照してください。
 
 ## 入口
 
-- Remote MCP：`https://account.releasekit.example.com/mcp`（Claude・Codex などの AI から。ブラウザで account.arito にログインして許可します）
-- API：`https://account.releasekit.example.com/integration/v1`（サーバーや CI から。account.arito でサークルの「API 連携」を開き、サーバー間連携を作ります）
+- Remote MCP：`https://releasekit.app/mcp`（Claude・Codex などの AI から。ブラウザで ReleaseKit にログインして許可します）
+- API：`https://releasekit.app/integration/v1`（サーバーや CI から。ReleaseKit でサークルの「API 連携」を開き、サーバー間連携を作ります）
 
 **シークレットキーやアクセストークンをゲームやアプリの本体に入れないでください。** ゲーム本体は固定URLを読むだけにします。
 
@@ -20,7 +20,7 @@
 
 ## ツール
 
-どのツールも `circleId`（操作するサークルのID）が必要です。最新の入力スキーマは `tools/list`（`https://account.releasekit.example.com/integration/v1/tools/list`）が正です。
+どのツールも `circleId`（操作するサークルのID）が必要です。最新の入力スキーマは `tools/list`（`https://releasekit.app/integration/v1/tools/list`）が正です。
 
 | ツール | 入力 | 内容 |
 | --- | --- | --- |
@@ -40,19 +40,19 @@
 ## 例：リリース時にリンク先を差し替える
 
 ```sh
-curl https://account.releasekit.example.com/integration/v1/tools/call \
+curl https://releasekit.app/integration/v1/tools/call \
   --request POST \
   --header "Authorization: Bearer $ACCOUNT_ARITO_ACCESS_TOKEN" \
   --header 'Content-Type: application/json' \
   --data '{"name":"li1_update_link","input":{"circleId":"<サークルID>","linkId":"<リンクID>","destinationUrl":"https://logset.releasekit.example.com/o/<publicId>.json"}}'; echo
 ```
 
-`linkId` は `li1_list_links` の応答で確認します。アクセストークンの取り方は account.arito の手順を参照してください。
+`linkId` は `li1_list_links` の応答で確認します。アクセストークンの取り方は ReleaseKit の手順を参照してください。
 
 ## 接続の確かめ方
 
-1. `https://account.releasekit.example.com/mcp` に接続します。
-2. ブラウザで account.arito の許可を済ませます。
+1. `https://releasekit.app/mcp` に接続します。
+2. ブラウザで ReleaseKit の許可を済ませます。
 3. `li1_list_links` を呼びます。
 4. 許可したサークルと操作だけが使えることを確かめます。
 

@@ -408,7 +408,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
           },
           bindings: {
             APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+            ACCOUNT_ORIGIN: "https://releasekit.app",
             SSO_CLIENT_ID: "clip",
             SESSION_TTL_DAYS: "30",
             TOKEN_ENCRYPTION_KEY,
@@ -693,7 +693,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
       DB: db,
       TOKEN_ENCRYPTION_KEY,
       APP_ORIGIN: "https://clip.releasekit.example.com",
-      ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+      ACCOUNT_ORIGIN: "https://releasekit.app",
       SSO_CLIENT_ID: "clip",
       SSO_IP_LIMITER: { limit: async () => ({ success: true }) },
       SSO_TOTAL_LIMITER: { limit: async () => ({ success: true }) },

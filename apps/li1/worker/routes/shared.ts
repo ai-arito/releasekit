@@ -24,7 +24,7 @@ async function accountShared<T>(env: Bindings, path: string, input: object, sche
     ({ response, payload } = await accountJson(env, path, input));
   } catch (error) {
     if (error instanceof ApiError && error.code === "INVALID_ACCOUNT_RESPONSE") throw new ApiError(503, "INVALID_SERVICE_RESPONSE", "応答を確認できませんでした。");
-    throw new ApiError(503, "SERVICE_UNAVAILABLE", "account.aritoへ接続できませんでした。");
+    throw new ApiError(503, "SERVICE_UNAVAILABLE", "ReleaseKitへ接続できませんでした。");
   }
   if (!response.ok) {
     const error = internalErrorSchema.safeParse(payload);

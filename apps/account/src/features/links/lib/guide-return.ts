@@ -1,3 +1,4 @@
+import { ACCOUNT_ORIGIN } from "@service-arito/brand";
 import { managementPath, managementReturnPath, parseContext } from "@service-arito/li1-core/browser";
 
 export const GUIDE_RETURN_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -18,8 +19,8 @@ export function guideReturn(search: string, current = Date.now()): { path: strin
     const rawTime = query.get("openedAt")!;
     const openedAt = Number(rawTime);
     if (!/^\d+$/u.test(rawTime) || !Number.isSafeInteger(openedAt) || openedAt > current) throw new Error();
-    const path = managementReturnPath(query.get("returnTo")!, "https://account.releasekit.example.com");
-    const context = parseContext(new URL(path, "https://account.releasekit.example.com").search);
+    const path = managementReturnPath(query.get("returnTo")!, ACCOUNT_ORIGIN);
+    const context = parseContext(new URL(path, ACCOUNT_ORIGIN).search);
     if (!context?.circleId || context.workId !== undefined) throw new Error();
     const expiresAt = openedAt + GUIDE_RETURN_TTL_MS;
     if (current >= expiresAt) return { ...direct, notice: "戻り先の有効期限（24時間）が切れました。管理画面でサークルを選び直してください。" };

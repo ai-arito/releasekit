@@ -114,7 +114,7 @@ function renderEmailHtml(content: EmailContent): string {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="supported-color-schemes" content="light">
-  <title>${escapeHtml(content.title)} | account.arito</title>
+  <title>${escapeHtml(content.title)} | ReleaseKit</title>
 </head>
 <body style="margin:0;padding:0;background:${mailColors.bg};color:${mailColors.ink};font-family:${fontFamily};">
   <div style="display:none;max-height:0;overflow:hidden;opacity:0;">${escapeHtml(content.preheader)}</div>
@@ -266,7 +266,7 @@ export function renderSecurityChangeNotificationEmail(
 export function renderRegistrationEmail(email: string, url: string): { html: string; text: string } {
   return renderEmail({
     title: "メールアドレスを確認",
-    preheader: "メールアドレスを確認して、account.arito の登録を続けてください。",
+    preheader: "メールアドレスを確認して、ReleaseKit の登録を続けてください。",
     rows: [
       { label: "メール", value: email },
       { label: "有効期限", value: "30分" },
@@ -279,7 +279,7 @@ export function renderRegistrationEmail(email: string, url: string): { html: str
 export function renderEmailLoginEmail(email: string, url: string, serviceName: string | null): { html: string; text: string } {
   return renderEmail({
     title: "ログインリンク",
-    preheader: `${withParticle(serviceName ?? "account.arito", "にログインするためのリンクです。")}`,
+    preheader: `${withParticle(serviceName ?? "ReleaseKit", "にログインするためのリンクです。")}`,
     rows: [
       ...(serviceName ? [{ label: "ログイン先", value: serviceName }] : []),
       { label: "メール", value: email },
@@ -305,7 +305,7 @@ export function renderEmailChangeEmail(email: string, url: string): { html: stri
 
 export const EMAIL_CHANGE_REVERT_DAYS = 7;
 
-const supportContact = "account.arito のページ下部の「不具合の報告・ご意見」";
+const supportContact = "ReleaseKit のページ下部の「不具合の報告・ご意見」";
 
 export function renderEmailChangeNoticeEmail(
   currentEmail: string,
@@ -334,7 +334,7 @@ export type EmailChangedNotificationInput = {
 export function renderEmailChangedEmail(input: EmailChangedNotificationInput, revertUrl: string): { html: string; text: string } {
   return renderEmail({
     title: emailSubjects.emailChanged,
-    preheader: `account.arito のメールアドレスが ${maskEmail(input.newEmail)} に変更されました。`,
+    preheader: `ReleaseKit のメールアドレスが ${maskEmail(input.newEmail)} に変更されました。`,
     rows: [
       { label: "日時", value: formatDateTime(input.occurredAt) },
       { label: "変更前", value: input.oldEmail },
@@ -356,7 +356,7 @@ export type EmailChangeRevertedNotificationInput = {
 export function renderEmailChangeRevertedEmail(input: EmailChangeRevertedNotificationInput, loginUrl: string): { html: string; text: string } {
   return renderEmail({
     title: emailSubjects.emailChangeReverted,
-    preheader: `account.arito のメールアドレスを ${maskEmail(input.restoredEmail)} に戻しました。`,
+    preheader: `ReleaseKit のメールアドレスを ${maskEmail(input.restoredEmail)} に戻しました。`,
     rows: [
       { label: "日時", value: formatDateTime(input.occurredAt) },
       { label: "戻したアドレス", value: maskEmail(input.restoredEmail) },
@@ -370,7 +370,7 @@ export function renderEmailChangeRevertedEmail(input: EmailChangeRevertedNotific
 export function renderEmailChangeRevertedFromOldEmail(input: EmailChangeRevertedNotificationInput, restoreUrl: string): { html: string; text: string } {
   return renderEmail({
     title: emailSubjects.emailChangeRevertedFromOld,
-    preheader: `account.arito のメールアドレスが、変更前の ${maskEmail(input.restoredEmail)} に戻されました。`,
+    preheader: `ReleaseKit のメールアドレスが、変更前の ${maskEmail(input.restoredEmail)} に戻されました。`,
     rows: [
       { label: "日時", value: formatDateTime(input.occurredAt) },
       { label: "戻されたアドレス", value: maskEmail(input.restoredEmail) },
@@ -391,7 +391,7 @@ export type EmailChangeRestoredNotificationInput = {
 export function renderEmailChangeRestoredEmail(input: EmailChangeRestoredNotificationInput, securitySettingsUrl: string): { html: string; text: string } {
   return renderEmail({
     title: emailSubjects.emailChangeRestored,
-    preheader: `account.arito のメールアドレスを ${maskEmail(input.restoredEmail)} に戻し直しました。`,
+    preheader: `ReleaseKit のメールアドレスを ${maskEmail(input.restoredEmail)} に戻し直しました。`,
     rows: [
       { label: "日時", value: formatDateTime(input.occurredAt) },
       { label: "戻し直したアドレス", value: maskEmail(input.restoredEmail) },
@@ -483,7 +483,7 @@ export type InvitationEmailInput = {
 export function renderInvitationEmail(input: InvitationEmailInput): { html: string; text: string } {
   return renderEmail({
     title: `${input.circleName}への招待`,
-    preheader: `${input.inviterName}さんから、account.arito のサークル「${input.circleName}」へ招待されています。`,
+    preheader: `${input.inviterName}さんから、ReleaseKit のサークル「${input.circleName}」へ招待されています。`,
     rows: [
       { label: "サークル", value: input.circleName },
       { label: "招待した人", value: `${input.inviterName}さん` },
@@ -491,14 +491,14 @@ export function renderInvitationEmail(input: InvitationEmailInput): { html: stri
       { label: "有効期限", value: input.expiresAt === null ? "無期限" : formatDateTime(input.expiresAt) },
     ],
     action: { label: "招待を確認", url: input.url },
-    note: "account.arito は、サークルと作品、メンバーの権限をまとめて管理するためのアカウントです。招待を確認する画面で、参加するかどうかを選べます。心当たりがなければ、このメールは破棄してください。",
+    note: "ReleaseKit は、サークルと作品、メンバーの権限をまとめて管理するためのアカウントです。招待を確認する画面で、参加するかどうかを選べます。心当たりがなければ、このメールは破棄してください。",
   });
 }
 
 async function send(env: Bindings, input: { to: string; subject: string; html: string; text: string }): Promise<void> {
   await env.EMAIL.send({
     to: input.to,
-    from: { email: env.EMAIL_FROM, name: "account.arito" },
+    from: { email: env.EMAIL_FROM, name: "ReleaseKit" },
     subject: input.subject,
     html: input.html,
     text: input.text,
@@ -509,7 +509,7 @@ export async function sendRegistrationEmail(env: Bindings, email: string, url: s
   const content = renderRegistrationEmail(email, url);
   await send(env, {
     to: email,
-    subject: `${emailSubjects.registration} | account.arito`,
+    subject: `${emailSubjects.registration} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -519,7 +519,7 @@ export async function sendEmailLoginEmail(env: Bindings, email: string, url: str
   const content = renderEmailLoginEmail(email, url, serviceName);
   await send(env, {
     to: email,
-    subject: `${serviceName ? withParticle(serviceName, "の") : ""}${emailSubjects.emailLogin} | account.arito`,
+    subject: `${serviceName ? withParticle(serviceName, "の") : ""}${emailSubjects.emailLogin} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -529,7 +529,7 @@ export async function sendEmailChangeEmail(env: Bindings, email: string, url: st
   const content = renderEmailChangeEmail(email, url);
   await send(env, {
     to: email,
-    subject: `${emailSubjects.emailChange} | account.arito`,
+    subject: `${emailSubjects.emailChange} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -544,7 +544,7 @@ export async function sendEmailChangeNoticeEmail(
   const content = renderEmailChangeNoticeEmail(currentEmail, newEmail, cancelUrl);
   await send(env, {
     to: currentEmail,
-    subject: `${emailSubjects.emailChangeNotice} | account.arito`,
+    subject: `${emailSubjects.emailChangeNotice} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -554,7 +554,7 @@ export async function sendEmailChangedEmail(env: Bindings, input: EmailChangedNo
   const content = renderEmailChangedEmail(input, revertUrl);
   await send(env, {
     to: input.oldEmail,
-    subject: `${emailSubjects.emailChanged} | account.arito`,
+    subject: `${emailSubjects.emailChanged} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -567,13 +567,13 @@ export async function sendEmailChangeRevertedEmail(env: Bindings, input: EmailCh
   await Promise.all([
     send(env, {
       to: input.restoredEmail,
-      subject: `${emailSubjects.emailChangeReverted} | account.arito`,
+      subject: `${emailSubjects.emailChangeReverted} | ReleaseKit`,
       html: restored.html,
       text: restored.text,
     }),
     send(env, {
       to: input.removedEmail,
-      subject: `${emailSubjects.emailChangeRevertedFromOld} | account.arito`,
+      subject: `${emailSubjects.emailChangeRevertedFromOld} | ReleaseKit`,
       html: removed.html,
       text: removed.text,
     }),
@@ -585,7 +585,7 @@ export async function sendEmailChangeRestoredEmail(env: Bindings, input: EmailCh
   const content = renderEmailChangeRestoredEmail(input, securitySettingsUrl);
   await Promise.all([input.restoredEmail, input.removedEmail].map((to) => send(env, {
     to,
-    subject: `${emailSubjects.emailChangeRestored} | account.arito`,
+    subject: `${emailSubjects.emailChangeRestored} | ReleaseKit`,
     html: content.html,
     text: content.text,
   })));
@@ -596,7 +596,7 @@ export async function sendPasskeyAddCodeEmail(env: Bindings, input: PasskeyAddCo
   const content = renderPasskeyAddCodeEmail(input, securitySettingsUrl);
   await send(env, {
     to: input.email,
-    subject: `${emailSubjects.passkeyAddCode} | account.arito`,
+    subject: `${emailSubjects.passkeyAddCode} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -607,7 +607,7 @@ export async function sendLoginNotificationEmail(env: Bindings, input: LoginNoti
   const content = renderLoginNotificationEmail(input, securitySettingsUrl);
   await send(env, {
     to: input.email,
-    subject: `${emailSubjects.login} | account.arito`,
+    subject: `${emailSubjects.login} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -621,7 +621,7 @@ export async function sendSecurityChangeNotificationEmail(
   const content = renderSecurityChangeNotificationEmail(input, securitySettingsUrl);
   await send(env, {
     to: input.email,
-    subject: `${content.title} | account.arito`,
+    subject: `${content.title} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -632,7 +632,7 @@ export async function sendInvitationEmail(env: Bindings, input: InvitationEmailI
   const content = renderInvitationEmail(input);
   await send(env, {
     to: input.to,
-    subject: `${title} | account.arito`,
+    subject: `${title} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -646,7 +646,7 @@ export async function sendAccountDeletionRequestedEmail(
   const content = renderAccountDeletionRequestedEmail(input, loginUrl);
   await send(env, {
     to: input.email,
-    subject: `${emailSubjects.accountDeletionRequested} | account.arito`,
+    subject: `${emailSubjects.accountDeletionRequested} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });
@@ -660,7 +660,7 @@ export async function sendAccountRestoredEmail(
   const content = renderAccountRestoredEmail(input, securitySettingsUrl);
   await send(env, {
     to: input.email,
-    subject: `${emailSubjects.accountRestored} | account.arito`,
+    subject: `${emailSubjects.accountRestored} | ReleaseKit`,
     html: content.html,
     text: content.text,
   });

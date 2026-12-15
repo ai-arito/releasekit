@@ -90,12 +90,12 @@ export const ACCOUNT_TOOL_CATALOG: Record<AccountToolName, ToolDescriptor> = {
   },
   get_account_profile_action_url: {
     title: "本人確認が必要なアカウント操作を開く",
-    description: "メールアドレス変更またはアカウント削除を本人がaccount.aritoで完了するためのURLを取得します。",
+    description: "メールアドレス変更またはアカウント削除を本人がReleaseKitで完了するためのURLを取得します。",
     readOnly: true,
   },
   get_account_security_action_url: {
     title: "端末認証が必要なセキュリティ操作を開く",
-    description: "パスキーや外部ログイン連携の変更を本人がaccount.aritoで完了するためのURLを取得します。",
+    description: "パスキーや外部ログイン連携の変更を本人がReleaseKitで完了するためのURLを取得します。",
     readOnly: true,
   },
   rename_passkey: {

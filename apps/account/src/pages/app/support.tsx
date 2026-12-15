@@ -7,7 +7,7 @@ import { ChatCircleText, EnvelopeSimple, ArrowSquareOut } from "@phosphor-icons/
 import { useEffect, useRef, useState } from "react";
 import { Outlet, useLocation, useSearchParams } from "react-router-dom";
 import { getService } from "@service-arito/brand";
-import type { UnifiedServiceId } from "@service-arito/brand/contracts";
+import { SUPPORT_EMAIL, type UnifiedServiceId } from "@service-arito/brand/contracts";
 import { Button, LoadErrorScreen, OutsideLayout, PageHeading, ServiceGlyph } from "@service-arito/ui";
 import { AccountProvider } from "../../context/account-context";
 import { AppShell } from "../../layouts/app-shell";
@@ -34,7 +34,7 @@ const faq: { service: UnifiedServiceId; question: string; answer: string }[] = [
   { service: "account", question: "ログインはどのくらい保たれますか？", answer: "最後に使ってから30日間有効です。リンク・バナー・更新履歴・エラー監視を使っても延長されます。使い続けていても、ログインから180日たつともう一度ログインが必要です。" },
   { service: "account", question: "ほかのサービスでも同じサークル・作品が選ばれているのはなぜですか？", answer: "作業対象（サークルと作品）はすべてのサービスで共有されます。どのサービスで切り替えても、次に開いたサービスに引き継がれます。" },
   { service: "li1", question: "リンク先を変えると、固定URLも変わりますか？", answer: "変わりません。links.releasekit.example.com/コード のまま、転送先だけが変わります。変更から通常1分ほどは、以前の転送先が返ることがあります。" },
-  { service: "li1", question: "「運営者が停止中」と表示されたリンクは？", answer: "リンク先が利用規約の禁止事項にあたるため、運営者が転送を止めています。編集しても再開しません。support@releasekit.app へお問い合わせください。" },
+  { service: "li1", question: "「運営者が停止中」と表示されたリンクは？", answer: `リンク先が利用規約の禁止事項にあたるため、運営者が転送を止めています。編集しても再開しません。${SUPPORT_EMAIL} へお問い合わせください。` },
   { service: "banner", question: "保存したバナーがゲームや配信に反映されるまでの時間は？", answer: "保存したときに配信のキャッシュを消すため、通常はすぐに反映されます。ブラウザーには最大60秒キャッシュされます。" },
   { service: "banner", question: "点線の枠の言語は何ですか？", answer: "その言語では、作品の基準言語と同じ画像と遷移先を表示します。" },
   { service: "logset", question: "公開予約した更新履歴はいつ公開されますか？", answer: "公開日時を過ぎた最初の取得で公開ページおよび公開 JSON に含まれます。それまでは管理画面に「公開予約」と表示されます。" },
@@ -82,7 +82,7 @@ export function SupportPage() {
         <Surface padding={0} className="panel" aria-labelledby="support-contact-title">
           <div className="panel__head"><Heading level={2} id="support-contact-title">お問い合わせ</Heading></div>
           <div className="panel__body support-contact__actions">
-            <ActionLink variant={"secondary"} block={true} start href="mailto:support@releasekit.app"><EnvelopeSimple size={16} aria-hidden="true" />support@releasekit.app</ActionLink>
+            <ActionLink variant={"secondary"} block={true} start href={`mailto:${SUPPORT_EMAIL}`}><EnvelopeSimple size={16} aria-hidden="true" />{SUPPORT_EMAIL}</ActionLink>
             {feedback.show && <Button block start onClick={feedback.show}><ChatCircleText size={16} aria-hidden="true" />不具合の報告・ご意見</Button>}
           </div>
         </Surface>
@@ -110,6 +110,6 @@ export function SupportEntry() {
     return () => abort.abort();
   }, [attempt]);
   if (state === "loading") return <LoadingScreen label="サポートを読み込んでいます" />;
-  if (state === "failed") return <LoadErrorScreen service="account" termsHref="/terms" privacyHref="/privacy" supportHref="mailto:support@releasekit.app" onPrimary={() => setAttempt(n => n + 1)} />;
+  if (state === "failed") return <LoadErrorScreen service="account" termsHref="/terms" privacyHref="/privacy" supportHref={`mailto:${SUPPORT_EMAIL}`} onPrimary={() => setAttempt(n => n + 1)} />;
   return state === "signed-in" ? <AccountProvider><AppShell /></AccountProvider> : <OutsideLayout service="account" termsHref="/terms" privacyHref="/privacy"><div className="public-support"><Outlet /></div></OutsideLayout>;
 }

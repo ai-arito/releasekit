@@ -40,7 +40,7 @@ shared.use("*", async (c, next) => {
       throw new ApiError(
         503,
         "SERVICE_UNAVAILABLE",
-        "account.aritoへ接続できませんでした。",
+        "ReleaseKitへ接続できませんでした。",
       );
     throw error;
   }

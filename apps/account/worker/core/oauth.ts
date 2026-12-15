@@ -124,7 +124,7 @@ export async function exchangeOAuthCode(
     headers: {
       Accept: "application/json",
       "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": "account.arito OAuth client",
+      "User-Agent": "ReleaseKit OAuth client",
     },
     body,
   });
@@ -144,7 +144,7 @@ async function fetchProfileJson(url: string, accessToken: string): Promise<unkno
     headers: {
       Authorization: `Bearer ${accessToken}`,
       Accept: "application/json",
-      "User-Agent": "account.arito OAuth client",
+      "User-Agent": "ReleaseKit OAuth client",
     },
   });
   if (!response.ok) {

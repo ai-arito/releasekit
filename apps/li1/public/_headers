@@ -13,7 +13,7 @@
 # Workerが付けていたセキュリティヘッダーをここで付ける。値は `worker/index.ts` の `secureHeaders` と揃えること
 # （CSPは secureHeaders が生成する文字列と同じでなければならない）。
 /app
-  Content-Security-Policy: default-src 'self'; connect-src 'self' https://logset.releasekit.example.com https://cloudflareinsights.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com https://clip.releasekit.example.com; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https://account.releasekit.example.com https://*.google-analytics.com https://www.googletagmanager.com; object-src 'none'; script-src 'self' https://static.cloudflareinsights.com https://www.googletagmanager.com; style-src 'self'; worker-src 'self' blob:
+  Content-Security-Policy: default-src 'self'; connect-src 'self' https://logset.releasekit.example.com https://cloudflareinsights.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com https://clip.releasekit.example.com; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https://releasekit.app https://*.google-analytics.com https://www.googletagmanager.com; object-src 'none'; script-src 'self' https://static.cloudflareinsights.com https://www.googletagmanager.com; style-src 'self'; worker-src 'self' blob:
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Resource-Policy: same-origin
   Origin-Agent-Cluster: ?1
@@ -32,7 +32,7 @@ https://links.releasekit.example.com/app
   X-Robots-Tag: noindex
 
 /index.html
-  Content-Security-Policy: default-src 'self'; connect-src 'self' https://logset.releasekit.example.com https://cloudflareinsights.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com https://clip.releasekit.example.com; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https://account.releasekit.example.com https://*.google-analytics.com https://www.googletagmanager.com; object-src 'none'; script-src 'self' https://static.cloudflareinsights.com https://www.googletagmanager.com; style-src 'self'; worker-src 'self' blob:
+  Content-Security-Policy: default-src 'self'; connect-src 'self' https://logset.releasekit.example.com https://cloudflareinsights.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com https://clip.releasekit.example.com; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https://releasekit.app https://*.google-analytics.com https://www.googletagmanager.com; object-src 'none'; script-src 'self' https://static.cloudflareinsights.com https://www.googletagmanager.com; style-src 'self'; worker-src 'self' blob:
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Resource-Policy: same-origin
   Origin-Agent-Cluster: ?1

@@ -157,11 +157,11 @@ async function internalRequest<T>(env: Bindings, path: string, input: Record<str
   if (!response.ok) {
     const internal = payload as InternalErrorPayload;
     const code = typeof internal.error?.code === "string" ? internal.error.code : "ACCOUNT_UNAVAILABLE";
-    const message = typeof internal.error?.message === "string" ? internal.error.message : "account.aritoへ接続できませんでした。";
+    const message = typeof internal.error?.message === "string" ? internal.error.message : "ReleaseKitへ接続できませんでした。";
     throw new ApiError(response.status === 401 ? 401 : 503, code, message);
   }
   const wrapped = z.object({ data: schema }).safeParse(payload);
-  if (!wrapped.success) throw new ApiError(503, "INVALID_ACCOUNT_RESPONSE", "account.aritoからの応答を確認できませんでした。");
+  if (!wrapped.success) throw new ApiError(503, "INVALID_ACCOUNT_RESPONSE", "ReleaseKitからの応答を確認できませんでした。");
   return wrapped.data.data;
 }
 

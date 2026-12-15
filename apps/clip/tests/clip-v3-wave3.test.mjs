@@ -619,7 +619,7 @@ test("Wave 3 Integration (Miniflare): Bug A, Bug B, facets, search, deletions, 1
           },
           bindings: {
             APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+            ACCOUNT_ORIGIN: "https://releasekit.app",
             SSO_CLIENT_ID: "clip",
             SESSION_TTL_DAYS: "30",
             TOKEN_ENCRYPTION_KEY,
@@ -1394,7 +1394,7 @@ test("Wave 3 Rotation & Idempotency (Miniflare): old releases evicted before rel
           ratelimits: { SYMBOL_UPLOAD_LIMITER: { namespace_id: "7001", simple: { limit: 1000, period: 60 } } },
           bindings: {
             APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+            ACCOUNT_ORIGIN: "https://releasekit.app",
             SSO_CLIENT_ID: "clip",
             SESSION_TTL_DAYS: "30",
             TOKEN_ENCRYPTION_KEY,
@@ -1535,7 +1535,7 @@ test("Weekly Security Integration (Miniflare): workScoped, store/bomb limits, pr
           },
           bindings: {
             APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+            ACCOUNT_ORIGIN: "https://releasekit.app",
             SSO_CLIENT_ID: "clip",
             SESSION_TTL_DAYS: "30",
             TOKEN_ENCRYPTION_KEY,

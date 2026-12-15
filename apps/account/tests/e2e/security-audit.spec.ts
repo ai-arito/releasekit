@@ -1,3 +1,5 @@
+import { scopeFilteredServicePermissions } from '../../worker/core/hub-authorization';
+import { isAccountMcpScope } from '../../shared/mcp-scopes';
 import { buildSync } from 'esbuild';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -16,14 +18,6 @@ import {
   sanitizeSentryBreadcrumb,
   sanitizeSentryEvent,
 } from '../../shared/tracking';
-
-function openSqliteInDir(directory: string): DatabaseSync {
-  const files = readdirSync(directory).filter((file) => file.endsWith('.sqlite') && file !== 'metadata.sqlite');
-  if (files.length !== 1) throw new Error(`D1 ファイル数が不正 (${directory}): ${files.length}`);
-  const db = new DatabaseSync(path.join(directory, files[0]!));
-  db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  return db;
-}
 
 function openLocalDb(): DatabaseSync {
   const directory = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results', 'state/v3/d1/miniflare-D1DatabaseObject');
@@ -66,7 +60,7 @@ async function callMcpToolViaMiniflare(
   circleId: string,
   id: number,
 ) {
-  const response = await mf.dispatchFetch('https://account.releasekit.example.com/mcp', {
+  const response = await mf.dispatchFetch('https://releasekit.app/mcp', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -103,88 +97,33 @@ async function callMcpToolViaMiniflare(
   };
 }
 
-test('Remote MCP /oauth/token downscope narrows props.scopes and hub permissions sent to sister services', async () => {
+test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes', async () => {
   const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
-  const mcpPersistenceDir = path.join(outputDir, 'mcp-audit-state');
-  rmSync(mcpPersistenceDir, { recursive: true, force: true });
-  mkdirSync(mcpPersistenceDir, { recursive: true });
-
-  const builtConfig = JSON.parse(
-    readFileSync(path.resolve('dist/releasekit_account/wrangler.json'), 'utf8'),
-  ) as { vars: Record<string, string> };
-
-  const mf = new Miniflare(convertV4MiniflareOptions({
-    resourcePersistencePath: mcpPersistenceDir,
-    logRequests: false,
-    workers: [
-      {
-        name: 'releasekit-account',
-        scriptPath: path.resolve('dist/releasekit_account/index.js'),
-        modules: true,
-        compatibilityDate: '2026-08-08',
-        compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
-        bindings: {
-          ...builtConfig.vars,
-          APP_ORIGIN: 'https://account.releasekit.example.com',
-          INTENT_NAVIGATION_ENABLED: 'false',
-        },
-        kvNamespaces: { OAUTH_KV: 'oauth-kv' },
-        d1Databases: { DB: 'mcp-audit-db' },
-        r2Buckets: ['MEDIA'],
-        versionMetadata: 'CF_VERSION_METADATA',
-        serviceBindings: {
-          LI1: { name: 'account-e2e-sister-services', entrypoint: 'AccountHubInternalApi' },
-          BANNER: { name: 'account-e2e-sister-services', entrypoint: 'AccountHubInternalApi' },
-          LOGSET: { name: 'account-e2e-sister-services', entrypoint: 'AccountHubInternalApi' },
-          CLIP: { name: 'account-e2e-sister-services', entrypoint: 'AccountHubInternalApi' },
-        },
-        ratelimits: {
-          AUTH_IP_LIMITER: { namespace_id: '1', simple: { limit: 20, period: 60 } },
-          OAUTH_REGISTER_IP_LIMITER: { namespace_id: '2', simple: { limit: 5, period: 60 } },
-          OAUTH_REGISTER_GLOBAL_LIMITER: { namespace_id: '3', simple: { limit: 60, period: 60 } },
-          SSO_TOKEN_IP_LIMITER: { namespace_id: '4', simple: { limit: 120, period: 60 } },
-          INTEGRATION_TOKEN_IP_LIMITER: { namespace_id: '5', simple: { limit: 10, period: 60 } },
-          INTENT_NAV_USER_LIMITER: { namespace_id: '6', simple: { limit: 10, period: 60 } },
-        },
-      },
-      {
-        name: 'account-e2e-sister-services',
-        scriptPath: path.resolve('tests/e2e/sister-services/worker.js'),
-        modules: true,
-        compatibilityDate: '2026-08-08',
-      },
-    ],
-  }));
-
+  const { mf, accountDb } = await createInProcessAccountMiniflare(path.join(outputDir, 'mcp-audit-state'));
   try {
-    const d1 = await mf.getD1Database('DB');
-    await d1.prepare('SELECT 1').first();
-
-    const db = openSqliteInDir(path.join(mcpPersistenceDir, 'd1/miniflare-D1DatabaseObject'));
-    db.exec(readFileSync(path.join(outputDir, 'schema.sql'), 'utf8'));
     const userId = randomUUID();
     const sessionId = randomUUID();
     const circleId = randomUUID();
     const rawSessionToken = randomBytes(32).toString('base64url');
     const now = Date.now();
-    db.prepare(
+    await accountDb.prepare(
       "INSERT INTO users(id, email, email_verified_at, display_name, theme, status, webauthn_user_id, created_at, updated_at) VALUES(?, ?, ?, 'MCP 検証ユーザー', 'dark', 'active', ?, ?, ?)",
-    ).run(userId, `${userId}@example.com`, now, userId, now, now);
-    db.prepare(
+    ).bind(userId, `${userId}@example.com`, now, userId, now, now).run();
+    await accountDb.prepare(
       "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
-    ).run(sessionId, userId, base64UrlSha256(rawSessionToken), now, now, now + 86_400_000, now + 86_400_000);
-    db.prepare(
+    ).bind(sessionId, userId, base64UrlSha256(rawSessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
+    await accountDb.prepare(
       "INSERT INTO circles(id, name, status, created_at, updated_at) VALUES(?, 'MCP 検証サークル', 'active', ?, ?)",
-    ).run(circleId, now, now);
-    db.prepare(
+    ).bind(circleId, now, now).run();
+    await accountDb.prepare(
       "INSERT INTO circle_entitlements(circle_id, external_integrations_enabled, updated_at) VALUES(?, 1, ?)",
-    ).run(circleId, now);
-    db.prepare(
+    ).bind(circleId, now).run();
+    await accountDb.prepare(
       "INSERT INTO circle_members(circle_id, user_id, role, joined_at) VALUES(?, ?, 'owner', ?)",
-    ).run(circleId, userId, now);
-    db.close();
+    ).bind(circleId, userId, now).run();
 
-    const origin = 'https://account.releasekit.example.com';
+
+    const origin = 'https://releasekit.app';
     const ipHeader = { 'CF-Connecting-IP': '198.51.100.42' };
     const redirectUri = `${origin}/oauth/e2e-callback`;
 
@@ -216,6 +155,13 @@ test('Remote MCP /oauth/token downscope narrows props.scopes and hub permissions
       resource: `${origin}/mcp`,
     });
 
+    const foreign = new URLSearchParams(authParams);
+    foreign.set('resource', 'https://example.org/mcp');
+    const rejected = await mf.dispatchFetch(`${origin}/api/v1/integrations/authorization-request?${foreign}`, {
+      headers: { Cookie: `__Host-account_session=${rawSessionToken}` },
+    });
+    expect(rejected.status).toBe(422);
+
     const consentRes = await mf.dispatchFetch(`${origin}/api/v1/integrations/authorization-request`, {
       method: 'POST',
       headers: {
@@ -232,6 +178,7 @@ test('Remote MCP /oauth/token downscope narrows props.scopes and hub permissions
     });
     expect(consentRes.status, await consentRes.clone().text()).toBe(200);
     const { data: consentData } = await consentRes.json() as { data: { redirectTo: string } };
+    expect(new URL(consentData.redirectTo).searchParams.get('iss')).toBe(origin);
     const code = new URL(consentData.redirectTo).searchParams.get('code');
     expect(code).toBeTruthy();
 
@@ -253,17 +200,40 @@ test('Remote MCP /oauth/token downscope narrows props.scopes and hub permissions
     const token1 = await tokenRes1.json() as { access_token: string; refresh_token: string; scope: string };
     expect(token1.scope).toBe('clip.read');
 
-    // Verify hub authorization sends ONLY ["clip.view"] (neither clip.raw.view nor clip.manage/billing.*)
+    for (const browserOrigin of [origin, 'https://releasekit.app.example.org']) {
+      const init = await mf.dispatchFetch(`${origin}/mcp`, {
+        method: 'POST',
+        headers: {
+          Origin: browserOrigin,
+          Authorization: `Bearer ${token1.access_token}`,
+          Accept: 'application/json, text/event-stream',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 1, method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'browser', version: '1' } },
+        }),
+      });
+      if (browserOrigin === origin) {
+        expect(init.status, browserOrigin).toBe(200);
+        expect(init.headers.get('Mcp-Session-Id')).toBeTruthy();
+      } else {
+        expect(init.status).toBe(403);
+      }
+    }
+
+    const permissions = (service: 'clip' | 'li1', scope: string) =>
+      scopeFilteredServicePermissions(service, new Set(scope.split(' ').filter(isAccountMcpScope))).sort();
     const clipReadOnly = await callMcpToolViaMiniflare(mf, token1.access_token, 'clip_list_projects', circleId, 1);
     expect(clipReadOnly.isError).toBe(false);
-    expect(clipReadOnly.payload.permissions).toEqual(['clip.view']);
+    expect(clipReadOnly.payload).toMatchObject({ circleId, projects: [] });
+    expect(permissions('clip', token1.scope)).toEqual(['clip.view']);
 
-    // Verify downscoped access token rejects li1_list_links and clip_update_settings
     const deniedLi1 = await callMcpToolViaMiniflare(mf, token1.access_token, 'li1_list_links', circleId, 2);
     expect(deniedLi1.isError).toBe(true);
     expect(deniedLi1.payload.code).toBe('OAUTH_SCOPE_REQUIRED');
 
-    const deniedClipWrite = await callMcpToolViaMiniflare(mf, token1.access_token, 'clip_update_settings', circleId, 3);
+    const deniedClipWrite = await callMcpToolViaMiniflare(mf, token1.access_token, 'clip_update_project_settings', circleId, 3);
     expect(deniedClipWrite.isError).toBe(true);
     expect(deniedClipWrite.payload.code).toBe('OAUTH_SCOPE_REQUIRED');
 
@@ -285,9 +255,9 @@ test('Remote MCP /oauth/token downscope narrows props.scopes and hub permissions
 
     const clipWithRaw = await callMcpToolViaMiniflare(mf, token2.access_token, 'clip_list_projects', circleId, 4);
     expect(clipWithRaw.isError).toBe(false);
-    expect((clipWithRaw.payload.permissions as string[]).sort()).toEqual(['clip.raw.view', 'clip.view']);
+    expect(clipWithRaw.payload).toMatchObject({ circleId, projects: [] });
+    expect(permissions('clip', token2.scope)).toEqual(['clip.raw.view', 'clip.view']);
 
-    // Refresh token with "links.read" — hub authorization for li1 sends ONLY ["link.view"] (no write permissions)
     const tokenRes3 = await mf.dispatchFetch(`${origin}/oauth/token`, {
       method: 'POST',
       headers: { ...ipHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -305,8 +275,10 @@ test('Remote MCP /oauth/token downscope narrows props.scopes and hub permissions
 
     const li1ReadOnly = await callMcpToolViaMiniflare(mf, token3.access_token, 'li1_list_links', circleId, 5);
     expect(li1ReadOnly.isError).toBe(false);
-    expect(li1ReadOnly.payload.permissions).toEqual(['link.view']);
-    expect(Object.hasOwn(li1ReadOnly.payload.circle as Record<string, unknown>, 'workScoped')).toBe(false);
+    expect(li1ReadOnly.payload).toEqual([]);
+    expect(permissions('li1', token3.scope)).toEqual(['link.view']);
+    const deniedCreate = await callMcpToolViaMiniflare(mf, token3.access_token, 'li1_create_link', circleId, 6);
+    expect(deniedCreate.payload.code).toBe('OAUTH_SCOPE_REQUIRED');
   } finally {
     await mf.dispose();
   }
@@ -337,28 +309,28 @@ test('GA4 and Sentry redaction helpers mask invitation tokens and OAuth query se
   expect(redactSensitivePath('/api/v1/invitations/secret-inv-token-123')).toBe('/api/v1/invitations/[redacted]');
   expect(redactSensitivePath('/api/v1/invitations/secret-inv-token-123/accept')).toBe('/api/v1/invitations/[redacted]/accept');
 
-  expect(redactSensitiveUrl('https://account.releasekit.example.com/oauth/callback?code=secCode&state=secState&foo=bar#frag'))
-    .toBe('https://account.releasekit.example.com/oauth/callback?code=[redacted]&state=[redacted]&foo=bar#frag');
-  expect(redactSensitiveUrl('https://account.releasekit.example.com/login?next=%2Finvite%2FsecretTok&token=mailTok'))
-    .toBe('https://account.releasekit.example.com/login?next=%2Finvite%2F%5Bredacted%5D&token=[redacted]');
+  expect(redactSensitiveUrl('https://releasekit.app/oauth/callback?code=secCode&state=secState&foo=bar#frag'))
+    .toBe('https://releasekit.app/oauth/callback?code=[redacted]&state=[redacted]&foo=bar#frag');
+  expect(redactSensitiveUrl('https://releasekit.app/login?next=%2Finvite%2FsecretTok&token=mailTok'))
+    .toBe('https://releasekit.app/login?next=%2Finvite%2F%5Bredacted%5D&token=[redacted]');
 
   const sanitizedEvent = sanitizeSentryEvent({
-    message: 'Failed GET https://account.releasekit.example.com/invite/tokABC?token=qTok&code=qCode&state=qState',
+    message: 'Failed GET https://releasekit.app/invite/tokABC?token=qTok&code=qCode&state=qState',
     transaction: 'GET /api/v1/invitations/tokABC/accept',
     request: {
-      url: 'https://account.releasekit.example.com/invite/tokABC?token=qTok&state=qState&keep=1',
+      url: 'https://releasekit.app/invite/tokABC?token=qTok&state=qState&keep=1',
       query_string: 'code=secretCode&token=secretToken&safe=ok',
       headers: {
-        referer: 'https://account.releasekit.example.com/invite/tokABC?code=refCode',
+        referer: 'https://releasekit.app/invite/tokABC?code=refCode',
       },
     },
     breadcrumbs: [
       {
         message: 'Navigated to /invite/tokABC?invitation=tokABC',
         data: {
-          from: 'https://account.releasekit.example.com/invite/pending',
-          to: 'https://account.releasekit.example.com/invite/tokABC?state=s1',
-          url: 'https://account.releasekit.example.com/api/v1/invitations/tokABC?token=t1',
+          from: 'https://releasekit.app/invite/pending',
+          to: 'https://releasekit.app/invite/tokABC?state=s1',
+          url: 'https://releasekit.app/api/v1/invitations/tokABC?token=t1',
           'url.query': '?code=c1&other=ok',
         },
       },
@@ -370,19 +342,19 @@ test('GA4 and Sentry redaction helpers mask invitation tokens and OAuth query se
   expect(sanitizedEvent.message).not.toContain('qCode');
   expect(sanitizedEvent.message).not.toContain('qState');
   expect(sanitizedEvent.transaction).toBe('GET /api/v1/invitations/[redacted]/accept');
-  expect(sanitizedEvent.request?.url).toBe('https://account.releasekit.example.com/invite/[redacted]?token=[redacted]&state=[redacted]&keep=1');
+  expect(sanitizedEvent.request?.url).toBe('https://releasekit.app/invite/[redacted]?token=[redacted]&state=[redacted]&keep=1');
   expect(sanitizedEvent.request?.query_string).toBe('code=[redacted]&token=[redacted]&safe=ok');
-  expect(sanitizedEvent.request?.headers?.referer).toBe('https://account.releasekit.example.com/invite/[redacted]?code=[redacted]');
+  expect(sanitizedEvent.request?.headers?.referer).toBe('https://releasekit.app/invite/[redacted]?code=[redacted]');
   expect(sanitizedEvent.breadcrumbs?.[0]?.message).toBe('Navigated to /invite/[redacted]?invitation=[redacted]');
-  expect(sanitizedEvent.breadcrumbs?.[0]?.data?.from).toBe('https://account.releasekit.example.com/invite/pending');
-  expect(sanitizedEvent.breadcrumbs?.[0]?.data?.to).toBe('https://account.releasekit.example.com/invite/[redacted]?state=[redacted]');
-  expect(sanitizedEvent.breadcrumbs?.[0]?.data?.url).toBe('https://account.releasekit.example.com/api/v1/invitations/[redacted]?token=[redacted]');
+  expect(sanitizedEvent.breadcrumbs?.[0]?.data?.from).toBe('https://releasekit.app/invite/pending');
+  expect(sanitizedEvent.breadcrumbs?.[0]?.data?.to).toBe('https://releasekit.app/invite/[redacted]?state=[redacted]');
+  expect(sanitizedEvent.breadcrumbs?.[0]?.data?.url).toBe('https://releasekit.app/api/v1/invitations/[redacted]?token=[redacted]');
   expect(sanitizedEvent.breadcrumbs?.[0]?.data?.['url.query']).toBe('?code=[redacted]&other=ok');
 
   const crumbTupleCheck = sanitizeSentryBreadcrumb({
-    data: { 'url.full': 'https://account.releasekit.example.com/invite/tokXYZ?code=c2' },
+    data: { 'url.full': 'https://releasekit.app/invite/tokXYZ?code=c2' },
   });
-  expect(crumbTupleCheck.data?.['url.full']).toBe('https://account.releasekit.example.com/invite/[redacted]?code=[redacted]');
+  expect(crumbTupleCheck.data?.['url.full']).toBe('https://releasekit.app/invite/[redacted]?code=[redacted]');
 
   // Case-insensitive invitation paths and fragment secret parameters
   expect(redactSensitivePath('/INVITE/pending')).toBe('/INVITE/pending');
@@ -392,31 +364,31 @@ test('GA4 and Sentry redaction helpers mask invitation tokens and OAuth query se
   expect(redactSensitivePath('/API/V1/INVITATIONS/secret-inv-token-123/accept')).toBe('/api/v1/invitations/[redacted]/accept');
   expect(redactSensitiveText('Visited /INVITE/secretTok and /API/V1/INVITATIONS/secretTok2 while keeping /INVITE/PENDING'))
     .toBe('Visited /invite/[redacted] and /api/v1/invitations/[redacted] while keeping /INVITE/PENDING');
-  expect(redactSensitiveText('Redirected to https://account.releasekit.example.com/callback#token=fragTok&code=fragCode&state=fragState&invitation=fragInv&keep=1'))
-    .toBe('Redirected to https://account.releasekit.example.com/callback#token=[redacted]&code=[redacted]&state=[redacted]&invitation=[redacted]&keep=1');
-  expect(redactSensitiveUrl('https://account.releasekit.example.com/INVITE/secretTok#code=fragCode&token=fragTok&keep=ok'))
-    .toBe('https://account.releasekit.example.com/invite/[redacted]#code=[redacted]&token=[redacted]&keep=ok');
+  expect(redactSensitiveText('Redirected to https://releasekit.app/callback#token=fragTok&code=fragCode&state=fragState&invitation=fragInv&keep=1'))
+    .toBe('Redirected to https://releasekit.app/callback#token=[redacted]&code=[redacted]&state=[redacted]&invitation=[redacted]&keep=1');
+  expect(redactSensitiveUrl('https://releasekit.app/INVITE/secretTok#code=fragCode&token=fragTok&keep=ok'))
+    .toBe('https://releasekit.app/invite/[redacted]#code=[redacted]&token=[redacted]&keep=ok');
 
   // Replay event urls[], feedback contexts.feedback.url, and exception message/stackframes
   const replayAndExceptionEvent = sanitizeSentryEvent({
     type: 'replay_event',
     urls: [
-      'https://account.releasekit.example.com/invite/tokReplay1?code=rCode1#token=rFrag1',
-      'https://account.releasekit.example.com/invite/pending',
-      'https://account.releasekit.example.com/INVITE/tokReplay2#state=rState2',
+      'https://releasekit.app/invite/tokReplay1?code=rCode1#token=rFrag1',
+      'https://releasekit.app/invite/pending',
+      'https://releasekit.app/INVITE/tokReplay2#state=rState2',
     ],
     request: {
-      url: 'https://account.releasekit.example.com/invite/tokReq#invitation=rInv',
+      url: 'https://releasekit.app/invite/tokReq#invitation=rInv',
     },
     exception: {
       values: [
         {
-          value: 'Failure at https://account.releasekit.example.com/INVITE/tokErr#token=errFrag&code=errCode',
+          value: 'Failure at https://releasekit.app/INVITE/tokErr#token=errFrag&code=errCode',
           stacktrace: {
             frames: [
               {
-                filename: 'https://account.releasekit.example.com/invite/tokFrame?state=frameState#code=frameCode',
-                abs_path: 'https://account.releasekit.example.com/api/v1/invitations/tokFrame2?token=frameTok',
+                filename: 'https://releasekit.app/invite/tokFrame?state=frameState#code=frameCode',
+                abs_path: 'https://releasekit.app/api/v1/invitations/tokFrame2?token=frameTok',
               },
             ],
           },
@@ -426,44 +398,44 @@ test('GA4 and Sentry redaction helpers mask invitation tokens and OAuth query se
     contexts: {
       trace: {
         data: {
-          url: 'https://account.releasekit.example.com/invite/tokTrace?code=tCode',
+          url: 'https://releasekit.app/invite/tokTrace?code=tCode',
         },
       },
       feedback: {
-        url: 'https://account.releasekit.example.com/invite/tokFb?token=fbTok#state=fbState',
+        url: 'https://releasekit.app/invite/tokFb?token=fbTok#state=fbState',
       },
     },
   });
 
   expect(replayAndExceptionEvent.urls).toEqual([
-    'https://account.releasekit.example.com/invite/[redacted]?code=[redacted]#token=[redacted]',
-    'https://account.releasekit.example.com/invite/pending',
-    'https://account.releasekit.example.com/invite/[redacted]#state=[redacted]',
+    'https://releasekit.app/invite/[redacted]?code=[redacted]#token=[redacted]',
+    'https://releasekit.app/invite/pending',
+    'https://releasekit.app/invite/[redacted]#state=[redacted]',
   ]);
-  expect(replayAndExceptionEvent.request?.url).toBe('https://account.releasekit.example.com/invite/[redacted]#invitation=[redacted]');
+  expect(replayAndExceptionEvent.request?.url).toBe('https://releasekit.app/invite/[redacted]#invitation=[redacted]');
   expect(replayAndExceptionEvent.exception?.values?.[0]?.value)
-    .toBe('Failure at https://account.releasekit.example.com/invite/[redacted]#token=[redacted]&code=[redacted]');
+    .toBe('Failure at https://releasekit.app/invite/[redacted]#token=[redacted]&code=[redacted]');
   expect(replayAndExceptionEvent.exception?.values?.[0]?.stacktrace?.frames?.[0]?.filename)
-    .toBe('https://account.releasekit.example.com/invite/[redacted]?state=[redacted]#code=[redacted]');
+    .toBe('https://releasekit.app/invite/[redacted]?state=[redacted]#code=[redacted]');
   expect(replayAndExceptionEvent.exception?.values?.[0]?.stacktrace?.frames?.[0]?.abs_path)
-    .toBe('https://account.releasekit.example.com/api/v1/invitations/[redacted]?token=[redacted]');
+    .toBe('https://releasekit.app/api/v1/invitations/[redacted]?token=[redacted]');
   expect((replayAndExceptionEvent.contexts?.trace as { data?: { url?: string } })?.data?.url)
-    .toBe('https://account.releasekit.example.com/invite/[redacted]?code=[redacted]');
+    .toBe('https://releasekit.app/invite/[redacted]?code=[redacted]');
   expect((replayAndExceptionEvent.contexts?.feedback as { url?: string })?.url)
-    .toBe('https://account.releasekit.example.com/invite/[redacted]?token=[redacted]#state=[redacted]');
+    .toBe('https://releasekit.app/invite/[redacted]?token=[redacted]#state=[redacted]');
 
   // Replay beforeAddRecordingEvent helpers
   expect(sanitizeReplaySpanData({ other: 'ok' })).toBeUndefined();
-  expect(sanitizeReplaySpanData({ previous: 'https://account.releasekit.example.com/INVITE/tokPrev?code=pCode#token=pFrag' }))
-    .toEqual({ previous: 'https://account.releasekit.example.com/invite/[redacted]?code=[redacted]#token=[redacted]' });
+  expect(sanitizeReplaySpanData({ previous: 'https://releasekit.app/INVITE/tokPrev?code=pCode#token=pFrag' }))
+    .toEqual({ previous: 'https://releasekit.app/invite/[redacted]?code=[redacted]#token=[redacted]' });
   expect(sanitizeBreadcrumbData({
-    from: 'https://account.releasekit.example.com/invite/tokFrom?state=sFrom',
-    to: 'https://account.releasekit.example.com/invite/pending',
+    from: 'https://releasekit.app/invite/tokFrom?state=sFrom',
+    to: 'https://releasekit.app/invite/pending',
     arguments: ['Opened /invite/tokArg#code=argCode'],
     node: { tagName: 'a', attributes: { href: '/invite/tokHref?token=hrefTok' } },
   })).toEqual({
-    from: 'https://account.releasekit.example.com/invite/[redacted]?state=[redacted]',
-    to: 'https://account.releasekit.example.com/invite/pending',
+    from: 'https://releasekit.app/invite/[redacted]?state=[redacted]',
+    to: 'https://releasekit.app/invite/pending',
     arguments: ['Opened /invite/[redacted]#code=[redacted]'],
     node: { tagName: 'a', attributes: { href: '/invite/[redacted]?token=[redacted]' } },
   });
@@ -768,65 +740,11 @@ test('Closed invitations redact circle details for non-members and render safely
   await anonContext.close();
 });
 
-test('Circle integration management prevents privilege escalation and HubCircle propagates workScoped', async () => {
+test('Circle integration management prevents privilege escalation and limits links and banners to granted works', async () => {
   const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
   const persistenceDir = path.join(outputDir, 'circle-integration-audit-state');
-  rmSync(persistenceDir, { recursive: true, force: true });
-  mkdirSync(persistenceDir, { recursive: true });
-
-  const builtConfig = JSON.parse(
-    readFileSync(path.resolve('dist/releasekit_account/wrangler.json'), 'utf8'),
-  ) as { vars: Record<string, string> };
-
-  const mf = new Miniflare(convertV4MiniflareOptions({
-    resourcePersistencePath: persistenceDir,
-    logRequests: false,
-    workers: [
-      {
-        name: 'releasekit-account',
-        scriptPath: path.resolve('dist/releasekit_account/index.js'),
-        modules: true,
-        compatibilityDate: '2026-08-08',
-        compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
-        bindings: {
-          ...builtConfig.vars,
-          APP_ORIGIN: 'https://account.releasekit.example.com',
-          INTENT_NAVIGATION_ENABLED: 'false',
-        },
-        kvNamespaces: { OAUTH_KV: 'oauth-kv' },
-        d1Databases: { DB: 'circle-integration-audit-db' },
-        r2Buckets: ['MEDIA'],
-        versionMetadata: 'CF_VERSION_METADATA',
-        serviceBindings: {
-          LI1: { name: 'account-e2e-sister-services', entrypoint: 'AccountHubInternalApi' },
-          BANNER: { name: 'account-e2e-sister-services', entrypoint: 'AccountHubInternalApi' },
-          LOGSET: { name: 'account-e2e-sister-services', entrypoint: 'AccountHubInternalApi' },
-          CLIP: { name: 'account-e2e-sister-services', entrypoint: 'AccountHubInternalApi' },
-        },
-        ratelimits: {
-          AUTH_IP_LIMITER: { namespace_id: '1', simple: { limit: 20, period: 60 } },
-          OAUTH_REGISTER_IP_LIMITER: { namespace_id: '2', simple: { limit: 5, period: 60 } },
-          OAUTH_REGISTER_GLOBAL_LIMITER: { namespace_id: '3', simple: { limit: 60, period: 60 } },
-          SSO_TOKEN_IP_LIMITER: { namespace_id: '4', simple: { limit: 120, period: 60 } },
-          INTEGRATION_TOKEN_IP_LIMITER: { namespace_id: '5', simple: { limit: 10, period: 60 } },
-          INTENT_NAV_USER_LIMITER: { namespace_id: '6', simple: { limit: 10, period: 60 } },
-        },
-      },
-      {
-        name: 'account-e2e-sister-services',
-        scriptPath: path.resolve('tests/e2e/sister-services/worker.js'),
-        modules: true,
-        compatibilityDate: '2026-08-08',
-      },
-    ],
-  }));
-
+  const { mf, accountDb: db, li1Db } = await createInProcessAccountMiniflare(persistenceDir);
   try {
-    const d1 = await mf.getD1Database('DB');
-    await d1.prepare('SELECT 1').first();
-
-    const db = openSqliteInDir(path.join(persistenceDir, 'd1/miniflare-D1DatabaseObject'));
-    db.exec(readFileSync(path.join(outputDir, 'schema.sql'), 'utf8'));
     const now = Date.now();
     const circleId = randomUUID();
     const workA = randomUUID();
@@ -842,46 +760,50 @@ test('Circle integration management prevents privilege escalation and HubCircle 
     const insertUser = db.prepare(
       "INSERT INTO users(id, email, email_verified_at, display_name, theme, status, webauthn_user_id, created_at, updated_at) VALUES(?, ?, ?, ?, 'dark', 'active', ?, ?, ?)",
     );
-    insertUser.run(ownerId, `${ownerId}@example.com`, now, 'Circle Owner', ownerId, now, now);
-    insertUser.run(adminId, `${adminId}@example.com`, now, 'Circle Admin', adminId, now, now);
-    insertUser.run(memberId, `${memberId}@example.com`, now, 'Scoped Member', memberId, now, now);
+    await insertUser.bind(ownerId, `${ownerId}@example.com`, now, 'Circle Owner', ownerId, now, now).run();
+    await insertUser.bind(adminId, `${adminId}@example.com`, now, 'Circle Admin', adminId, now, now).run();
+    await insertUser.bind(memberId, `${memberId}@example.com`, now, 'Scoped Member', memberId, now, now).run();
 
     const insertSession = db.prepare(
       "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
     );
-    insertSession.run(randomUUID(), ownerId, base64UrlSha256(ownerSessionToken), now, now, now + 86_400_000, now + 86_400_000);
-    insertSession.run(randomUUID(), adminId, base64UrlSha256(adminSessionToken), now, now, now + 86_400_000, now + 86_400_000);
-    insertSession.run(randomUUID(), memberId, base64UrlSha256(memberSessionToken), now, now, now + 86_400_000, now + 86_400_000);
+    await insertSession.bind(randomUUID(), ownerId, base64UrlSha256(ownerSessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
+    await insertSession.bind(randomUUID(), adminId, base64UrlSha256(adminSessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
+    await insertSession.bind(randomUUID(), memberId, base64UrlSha256(memberSessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
 
-    db.prepare(
+    await db.prepare(
       "INSERT INTO circles(id, name, status, created_at, updated_at) VALUES(?, 'Integration Security Circle', 'active', ?, ?)",
-    ).run(circleId, now, now);
-    db.prepare(
+    ).bind(circleId, now, now).run();
+    await db.prepare(
       "INSERT INTO circle_entitlements(circle_id, external_integrations_enabled, external_integration_limit, updated_at) VALUES(?, 1, NULL, ?)",
-    ).run(circleId, now);
+    ).bind(circleId, now).run();
 
     const insertMember = db.prepare(
       "INSERT INTO circle_members(circle_id, user_id, role, joined_at) VALUES(?, ?, ?, ?)",
     );
-    insertMember.run(circleId, ownerId, 'owner', now);
-    insertMember.run(circleId, adminId, 'admin', now);
-    insertMember.run(circleId, memberId, 'member', now);
+    await insertMember.bind(circleId, ownerId, 'owner', now).run();
+    await insertMember.bind(circleId, adminId, 'admin', now).run();
+    await insertMember.bind(circleId, memberId, 'member', now).run();
 
-    db.prepare(
+    await db.prepare(
       "INSERT INTO permission_groups(id, circle_id, name, description, is_default, is_system, created_at, updated_at) VALUES(?, ?, 'Integrations Only', '', 0, 0, ?, ?)",
-    ).run(groupId, circleId, now, now);
-    db.prepare("INSERT INTO permission_group_permissions(group_id, permission) VALUES(?, ?)").run(groupId, 'circle.view');
-    db.prepare("INSERT INTO permission_group_permissions(group_id, permission) VALUES(?, ?)").run(groupId, 'integration.manage');
-    db.prepare("INSERT INTO member_permission_groups(circle_id, user_id, group_id, assigned_at) VALUES(?, ?, ?, ?)").run(circleId, memberId, groupId, now);
+    ).bind(groupId, circleId, now, now).run();
+    await db.prepare("INSERT INTO permission_group_permissions(group_id, permission) VALUES(?, ?)").bind(groupId, 'circle.view').run();
+    await db.prepare("INSERT INTO permission_group_permissions(group_id, permission) VALUES(?, ?)").bind(groupId, 'integration.manage').run();
+    await db.prepare("INSERT INTO member_permission_groups(circle_id, user_id, group_id, assigned_at) VALUES(?, ?, ?, ?)").bind(circleId, memberId, groupId, now).run();
 
     const insertWork = db.prepare(
       "INSERT INTO works(id, circle_id, name, status, created_at, updated_at) VALUES(?, ?, ?, 'active', ?, ?)",
     );
-    insertWork.run(workA, circleId, 'Work Alpha', now, now);
-    insertWork.run(workB, circleId, 'Work Beta', now, now);
-    db.close();
+    await insertWork.bind(workA, circleId, 'Work Alpha', now, now).run();
+    await insertWork.bind(workB, circleId, 'Work Beta', now, now).run();
+    for (const [work, code] of [[workA, 'worka01'], [workB, 'workb01']] as const) {
+      await li1Db.prepare(
+        "INSERT INTO links(id, circle_id, work_id, code, destination_url, forward_query, memo, source, created_by_user_id, created_at, updated_at) VALUES(?, ?, ?, ?, 'https://example.org/', 0, '', 'manual', ?, ?, ?)",
+      ).bind(randomUUID(), circleId, work, code, ownerId, now, now).run();
+    }
 
-    const origin = 'https://account.releasekit.example.com';
+    const origin = 'https://releasekit.app';
 
     async function httpCall(sessionToken: string, method: string, pathname: string, body?: unknown) {
       const response = await mf.dispatchFetch(`${origin}${pathname}`, {
@@ -1190,23 +1112,17 @@ test('Circle integration management prevents privilege escalation and HubCircle 
     expect(allWorksTokenRes.status).toBe(200);
     const allWorksToken = allWorksTokenRes.json.access_token!;
 
-    for (const toolName of ['li1_list_links', 'banner_list_works'] as const) {
-      const scopedHubRes = await callIntegrationTool(scopedToken, toolName, { circleId });
-      expect(scopedHubRes.status, JSON.stringify(scopedHubRes.json)).toBe(200);
-      const scopedCircle = scopedHubRes.json.data?.circle as {
-        workScoped?: boolean;
-        works: Array<{ id: string }>;
-      };
-      expect(scopedCircle.workScoped).toBe(true);
-      expect(scopedCircle.works.map((work) => work.id)).toEqual([workA]);
-
-      const allWorksHubRes = await callIntegrationTool(allWorksToken, toolName, { circleId });
-      expect(allWorksHubRes.status, JSON.stringify(allWorksHubRes.json)).toBe(200);
-      const allWorksCircle = allWorksHubRes.json.data?.circle as Record<string, unknown> & {
-        works: Array<{ id: string }>;
-      };
-      expect(Object.hasOwn(allWorksCircle, 'workScoped')).toBe(false);
-      expect(allWorksCircle.works.map((work) => work.id).sort()).toEqual([workA, workB].sort());
+    for (const [token, workIds] of [[scopedToken, [workA]], [allWorksToken, [workA, workB]]] as const) {
+      for (const toolName of ['li1_list_links', 'banner_list_works']) {
+        const result = await callIntegrationTool(token, toolName, { circleId });
+        expect(result.status, JSON.stringify(result.json)).toBe(200);
+        expect(result.json.data).toHaveLength(workIds.length);
+        for (const id of workIds) {
+          expect(result.json.data).toContainEqual(expect.objectContaining(
+            toolName === 'li1_list_links' ? { work: expect.objectContaining({ id }) } : { id },
+          ));
+        }
+      }
     }
   } finally {
     await mf.dispose();
@@ -1267,7 +1183,6 @@ async function createInProcessAccountMiniflare(stateDir: string, aiPrompts?: str
         compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
         bindings: {
           ...builtConfig.vars,
-          APP_ORIGIN: 'https://account.releasekit.example.com',
           INTENT_NAVIGATION_ENABLED: 'false',
           LI1_AI_SEARCH_ENABLED: 'true',
         },
@@ -1285,18 +1200,18 @@ async function createInProcessAccountMiniflare(stateDir: string, aiPrompts?: str
           AI: { scriptName: 'ai-spy' },
         },
         ratelimits: {
-          AUTH_IP_LIMITER: { namespace_id: '7', simple: { limit: 200, period: 60 } },
-          OAUTH_REGISTER_IP_LIMITER: { namespace_id: '8', simple: { limit: 200, period: 60 } },
-          OAUTH_REGISTER_GLOBAL_LIMITER: { namespace_id: '9', simple: { limit: 200, period: 60 } },
-          SSO_TOKEN_IP_LIMITER: { namespace_id: '10', simple: { limit: 200, period: 60 } },
-          INTEGRATION_TOKEN_IP_LIMITER: { namespace_id: '11', simple: { limit: 200, period: 60 } },
-          INTENT_NAV_USER_LIMITER: { namespace_id: '12', simple: { limit: 200, period: 60 } },
-          LOGSET_OPERATION_LIMITER: { namespace_id: '13', simple: { limit: 200, period: 60 } },
-          BANNER_OPERATION_LIMITER: { namespace_id: '14', simple: { limit: 200, period: 60 } },
-          LI1_OPERATION_LIMITER: { namespace_id: '15', simple: { limit: 200, period: 60 } },
-          LI1_READ_LIMITER: { namespace_id: '16', simple: { limit: 200, period: 60 } },
-          LI1_AI_SEARCH_LIMITER: { namespace_id: '17', simple: { limit: 200, period: 60 } },
-          CLIP_SYMBOL_UPLOAD_LIMITER: { namespace_id: '18', simple: { limit: 200, period: 60 } },
+          AUTH_IP_LIMITER: { namespace_id: '1', simple: { limit: 200, period: 60 } },
+          OAUTH_REGISTER_IP_LIMITER: { namespace_id: '2', simple: { limit: 200, period: 60 } },
+          OAUTH_REGISTER_GLOBAL_LIMITER: { namespace_id: '3', simple: { limit: 200, period: 60 } },
+          SSO_TOKEN_IP_LIMITER: { namespace_id: '4', simple: { limit: 200, period: 60 } },
+          INTEGRATION_TOKEN_IP_LIMITER: { namespace_id: '5', simple: { limit: 200, period: 60 } },
+          INTENT_NAV_USER_LIMITER: { namespace_id: '6', simple: { limit: 200, period: 60 } },
+          LOGSET_OPERATION_LIMITER: { namespace_id: '7', simple: { limit: 200, period: 60 } },
+          BANNER_OPERATION_LIMITER: { namespace_id: '8', simple: { limit: 200, period: 60 } },
+          LI1_OPERATION_LIMITER: { namespace_id: '9', simple: { limit: 200, period: 60 } },
+          LI1_READ_LIMITER: { namespace_id: '10', simple: { limit: 200, period: 60 } },
+          LI1_AI_SEARCH_LIMITER: { namespace_id: '11', simple: { limit: 200, period: 60 } },
+          CLIP_SYMBOL_UPLOAD_LIMITER: { namespace_id: '12', simple: { limit: 200, period: 60 } },
         },
       },
       {
@@ -1351,7 +1266,7 @@ async function createInProcessAccountMiniflare(stateDir: string, aiPrompts?: str
 test('[PR2-1] user_authorized circle integration redacts unconsented account PII and revokes tokens on member departure', async () => {
   const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
   const { mf, accountDb } = await createInProcessAccountMiniflare(path.join(outputDir, 'pr2-1-state'));
-  const origin = 'https://account.releasekit.example.com';
+  const origin = 'https://releasekit.app';
 
   try {
     const now = Date.now();
@@ -1541,7 +1456,7 @@ test('[PR2-1] user_authorized circle integration redacts unconsented account PII
 test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent and live tool execution without breaking WebMCP', async () => {
   const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
   const { mf, accountDb, li1Db } = await createInProcessAccountMiniflare(path.join(outputDir, 'pr2-2-state'));
-  const origin = 'https://account.releasekit.example.com';
+  const origin = 'https://releasekit.app';
 
   try {
     const now = Date.now();
@@ -1722,7 +1637,7 @@ test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent a
 test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot leak out-of-scope integrations, guides, member usage PII, or mutate circle settings', async () => {
   const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
   const { mf, accountDb } = await createInProcessAccountMiniflare(path.join(outputDir, 'pr2-3-state'));
-  const origin = 'https://account.releasekit.example.com';
+  const origin = 'https://releasekit.app';
 
   try {
     const now = Date.now();
@@ -1904,7 +1819,7 @@ test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot 
 test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 assistLinkSearch enforces workScoped', async () => {
   const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
   const { mf, accountDb, bannerDb, li1Db } = await createInProcessAccountMiniflare(path.join(outputDir, 'pr2-4-state'));
-  const origin = 'https://account.releasekit.example.com';
+  const origin = 'https://releasekit.app';
 
   try {
     const now = Date.now();
@@ -2119,7 +2034,7 @@ test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 
     const scopedAuth = {
       account: {
         id: 'int-work-a',
-        email: 'integration@account.releasekit.example.com',
+        email: 'integration@releasekit.app',
         displayName: 'Work A LI1 Assist',
         avatarUrl: null,
         theme: 'system' as const,

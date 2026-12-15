@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "name": "@service-arito/brand",
-  "version": "5.2.1",
-  "sourceIntegrity": "d0ee6654ee2f766f2505d2dc38b1de1a28d6ae492fecd0631bbb6a7c7951d88a",
+  "version": "5.3.0",
+  "sourceIntegrity": "ef75cb2f110eddedb503144cf9350c9c404b87779899c9ff243516c58cc956a7",
   "files": {
     "assets/account.svg": "273f967ff0ebc0a34ab8ad33e525d084753d33d96b7e6413db4131ad4e216dba",
     "assets/banner.svg": "24494817efb747c62895146c8371b107ac9510e3bb2778d43f5c8ead95953bcb",
@@ -11,10 +11,10 @@
     "assets/li1.svg": "85eb9d96ec7507fc3fc27e6dc9d4b884b928d15b53f20deff995c6fb0ff6a894",
     "assets/logset.svg": "a0d02a7856a8b2a583da29d598adc7d6471076ef8c335c01da5984751f5304f7",
     "icon-outlines.json": "7e4be95c4e9eca2684708353e41ed15f0c3c3328a801deb65026730b37d48633",
-    "package.json": "0984328a7e56a9da03aa2a142b43c7ee40230aa49720319e4f606a6792c67eec",
+    "package.json": "c4508f49d6727faf85b518d46a738e512603a8cb64c5944c2343ae22d405d41d",
     "src/context.ts": "067735a6b0a3f0ffac85b6e52e217bad30e3122e91504d28bf1023d7f90b68b5",
-    "src/contracts.ts": "da7cdc57c91931f6aa4da6c06efa87ee21801484b5f5a41c7047e4061c153765",
-    "src/index.ts": "b11d845d9a6398103ef95c9adf7c904dc019f1ee62835189b641b877ce2cfefd",
+    "src/contracts.ts": "ca62608f7dfac7d98ca34c26914abb08c2c078174418259eb55f6c297bb4e370",
+    "src/index.ts": "736676104d0c42741baa52fa33f953dd4d2b5b98d6c8af3af0a685614fcf5e9b",
     "src/layout.ts": "928553d41bbf1832e5e457a4855498fdf58cd32eae526ce57428720b5a038cf8",
     "tokens.css": "b23a42589e590e08841ee857ba2a453cc08edf4684faf31cb7d07f49c421f2a9",
     "tsconfig.json": "f0b8ff044f2c1a4cd97d91a0e292232725a30996d04e837e480a46d9aad1c7cb"
@@ -24,13 +24,13 @@
       "id": "account",
       "name": "アカウント",
       "icon": "account",
-      "href": "https://account.releasekit.example.com/app",
+      "href": "https://releasekit.app/app",
       "listed": true,
       "productName": "ReleaseKit",
       "pageTitle": "ReleaseKit",
       "faviconFile": "account.svg",
-      "settingsHref": "https://account.releasekit.example.com/app/account",
-      "helpHref": "https://account.releasekit.example.com/docs/integrations/setup.md"
+      "settingsHref": "https://releasekit.app/app/account",
+      "helpHref": "https://releasekit.app/docs/integrations/setup.md"
     },
     {
       "id": "li1",
@@ -41,7 +41,7 @@
       "productName": "ReleaseKit",
       "pageTitle": "リンク | ReleaseKit",
       "faviconFile": "li1.svg",
-      "settingsHref": "https://account.releasekit.example.com/app/account",
+      "settingsHref": "https://releasekit.app/app/account",
       "helpHref": null
     },
     {
@@ -53,7 +53,7 @@
       "productName": "ReleaseKit",
       "pageTitle": "バナー | ReleaseKit",
       "faviconFile": "banner.svg",
-      "settingsHref": "https://account.releasekit.example.com/app/account",
+      "settingsHref": "https://releasekit.app/app/account",
       "helpHref": null
     },
     {
@@ -65,7 +65,7 @@
       "productName": "ReleaseKit",
       "pageTitle": "更新履歴 | ReleaseKit",
       "faviconFile": "logset.svg",
-      "settingsHref": "https://account.releasekit.example.com/app/account",
+      "settingsHref": "https://releasekit.app/app/account",
       "helpHref": null
     },
     {
@@ -77,7 +77,7 @@
       "productName": "ReleaseKit",
       "pageTitle": "エラー監視 | ReleaseKit",
       "faviconFile": "clip.svg",
-      "settingsHref": "https://account.releasekit.example.com/app/account",
+      "settingsHref": "https://releasekit.app/app/account",
       "helpHref": null
     },
     {
@@ -89,7 +89,7 @@
       "productName": "ReleaseKit",
       "pageTitle": "漫画 | ReleaseKit",
       "faviconFile": "comic.svg",
-      "settingsHref": "https://account.releasekit.example.com/app/account",
+      "settingsHref": "https://releasekit.app/app/account",
       "helpHref": null
     }
   ]

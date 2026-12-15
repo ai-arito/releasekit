@@ -14,7 +14,7 @@ import {
 
 const ENABLED = false;
 
-const INTERNAL_REFERRERS = ["https://account.releasekit.example.com/"];
+const INTERNAL_REFERRERS = ["https://releasekit.app/"];
 
 declare global {
   interface Window {

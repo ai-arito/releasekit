@@ -1,4 +1,4 @@
-import { safeReturnUrl } from "@service-arito/brand";
+import { ACCOUNT_ORIGIN, safeReturnUrl } from "@service-arito/brand";
 import { z } from "zod";
 import { CROSS_SERVICE_LIMITS, HUB_SERVICES, SETTINGS_SCREEN_IDS, safeSearchResultUrl } from "@service-arito/brand/contracts";
 
@@ -47,7 +47,7 @@ export const intentSelectionRequestSchema = z.object({ screenId: z.enum(SETTINGS
 export const intentResultSchema = z.object({ requestId: z.uuid(), outcome: z.enum(["screen", "none", "undetermined"]), screenIds: z.array(z.enum(SETTINGS_SCREEN_IDS)).max(12) }).strict().refine(value =>
   new Set(value.screenIds).size === value.screenIds.length && (value.outcome === "screen" ? value.screenIds.length > 0 : value.screenIds.length === 0));
 export const intentSelectionSchema = z.object({ screenId: z.enum(SETTINGS_SCREEN_IDS), path: z.string().regex(/^\/app(?:\/|$)/u) }).strict().refine(value => {
-  try { return safeReturnUrl(`https://account.releasekit.example.com${value.path}`) !== undefined; } catch { return false; }
+  try { return safeReturnUrl(`${ACCOUNT_ORIGIN}${value.path}`) !== undefined; } catch { return false; }
 });
 export const logsetReadAuthorizationSchema = z.object({ account: z.object({ id: z.uuid() }).strict(), circles: z.array(z.object({ id: z.uuid(), permissions: z.array(z.literal("logset.view")).max(1), works: z.array(z.object({ id: z.uuid() }).strict()).refine(uniqueIds) }).strict()).max(100).refine(uniqueIds) }).strict();
 export const logsetServiceSummaryRequestSchema = workSummaryRequestSchema.safeExtend({ authorization: logsetReadAuthorizationSchema, asOf: z.number().int().nonnegative().safe() });

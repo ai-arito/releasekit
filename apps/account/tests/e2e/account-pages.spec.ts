@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Locator, Page } from '@playwright/test';
 import { expect, openTestDatabase, seedWorkPages, test } from './support/fixtures';
@@ -364,4 +367,42 @@ test('サークル詳細は初期・保存・復帰時の権限を共有し、�
   await expect(name).toHaveCount(0);
   await expect(page.getByText(/サークル設定の変更/).first()).toBeVisible();
   await page.screenshot({ path: info.outputPath('revoked.png') });
+});
+
+test('ReleaseKit の認可画面と MCP の接続先を確認する', async () => {
+  const config = JSON.parse(readFileSync('dist/releasekit_account/wrangler.json', 'utf8'));
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    workers: [{
+      name: 'releasekit-account',
+      modules: true,
+      scriptPath: path.resolve('dist/releasekit_account/index.js'),
+      compatibilityDate: config.compatibility_date,
+      compatibilityFlags: config.compatibility_flags,
+      bindings: config.vars,
+      kvNamespaces: ['OAUTH_KV'],
+      assets: {
+        directory: path.resolve('dist/client'),
+        binding: 'ASSETS',
+        run_worker_first: config.assets.run_worker_first,
+        routerConfig: { has_user_worker: true },
+      },
+    }],
+  }));
+  const origin = 'https://releasekit.app';
+  try {
+    for (const route of ['/authorize?state=a%2Bb', '/integration/authorize', '/login', '/api/health', '/login/email']) {
+      const response = await mf.dispatchFetch(origin + route, { redirect: 'manual' });
+      expect(response.status, route).toBe(200);
+    }
+    const server = await mf.dispatchFetch(origin + '/.well-known/oauth-authorization-server', { redirect: 'manual' });
+    expect(await server.json()).toMatchObject({ issuer: origin, authorization_endpoint: origin + '/authorize', token_endpoint: origin + '/oauth/token' });
+    for (const suffix of ['', '/mcp']) {
+      const metadata = await mf.dispatchFetch(origin + '/.well-known/oauth-protected-resource' + suffix, { redirect: 'manual' });
+      expect(metadata.status).toBe(200);
+      expect(await metadata.json()).toMatchObject({ resource: origin + '/mcp', authorization_servers: [origin] });
+    }
+    expect((await mf.dispatchFetch(origin + '/mcp', { redirect: 'manual' })).status).toBe(401);
+  } finally {
+    await mf.dispose();
+  }
 });

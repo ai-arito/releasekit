@@ -378,14 +378,14 @@ public class ChangelogLoader : MonoBehaviour
 
 ## 更新履歴をCIから自動で登録する
 
-更新履歴の登録・編集は、account.arito の API または Remote MCP から行えます。リリースのパイプラインから登録する場合はサークル連携（サービス間API）を使います。
+更新履歴の登録・編集は、ReleaseKit の API または Remote MCP から行えます。リリースのパイプラインから登録する場合はサークル連携（サービス間API）を使います。
 
-1. account.arito でサークルの「連携」を開き、logset の権限と対象の作品を選んで連携を作成します。表示された Client ID と Client secret を CI のシークレットに保存します。
-2. `https://account.releasekit.example.com/integration/v1/token` に `grant_type=client_credentials` でアクセストークンを取得します。
-3. `https://account.releasekit.example.com/integration/v1/tools/call` で `logset_list_changelog_outputs` を呼んで出力の `id`（`outputId`）を確かめ、`logset_create_changelog_entry` で登録します。`publishedAt` はミリ秒のUNIX時刻です。
+1. ReleaseKit でサークルの「連携」を開き、logset の権限と対象の作品を選んで連携を作成します。表示された Client ID と Client secret を CI のシークレットに保存します。
+2. `https://releasekit.app/integration/v1/token` に `grant_type=client_credentials` でアクセストークンを取得します。
+3. `https://releasekit.app/integration/v1/tools/call` で `logset_list_changelog_outputs` を呼んで出力の `id`（`outputId`）を確かめ、`logset_create_changelog_entry` で登録します。`publishedAt` はミリ秒のUNIX時刻です。
 
 ```sh
-curl https://account.releasekit.example.com/integration/v1/tools/call \
+curl https://releasekit.app/integration/v1/tools/call \
   --request POST \
   --header "Authorization: Bearer $ACCOUNT_ARITO_ACCESS_TOKEN" \
   --header 'Content-Type: application/json' \
@@ -433,5 +433,5 @@ async function upsertEntry(circleId: string, outputId: string, next: EntryInput)
   return callTool("logset_update_changelog_entry", { circleId, entryId: existing.id, ...merged });
 }
 ```
-- 入力の最新のスキーマは `https://account.releasekit.example.com/integration/v1/tools/list` で確認できます。
-- 手順の詳細: [account.arito 連携の設定](https://account.releasekit.example.com/docs/integrations/setup.md)、[logset の MCP・API](https://logset.releasekit.example.com/docs/mcp/setup.md)
+- 入力の最新のスキーマは `https://releasekit.app/integration/v1/tools/list` で確認できます。
+- 手順の詳細: [ReleaseKit 連携の設定](https://releasekit.app/docs/integrations/setup.md)、[logset の MCP・API](https://logset.releasekit.example.com/docs/mcp/setup.md)

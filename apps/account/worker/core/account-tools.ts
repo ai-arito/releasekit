@@ -320,7 +320,7 @@ function auditSource(actor: AccountToolActor): Record<string, unknown> {
 
 function requireDirectUser(actor: AccountToolActor): string {
   if (actor.kind !== "user") {
-    throw new ApiError(403, "USER_ACCOUNT_REQUIRED", "この操作は本人が許可したaccount.arito MCPから実行してください。");
+    throw new ApiError(403, "USER_ACCOUNT_REQUIRED", "この操作は本人が許可したReleaseKit MCPから実行してください。");
   }
   return actor.userId;
 }

@@ -511,8 +511,8 @@ function Sample() {
       version={VERSIONS[service]}
       onChangelog={() => setModal("changelog")}
       docs={[
-        { id: "integrations", label: "API 連携ガイド", href: "https://account.releasekit.example.com/docs/integrations/setup.md", external: true },
-        { id: "ai-search", label: "AI 検索について", href: "https://account.releasekit.example.com/ai-search", external: true },
+        { id: "integrations", label: "API 連携ガイド", href: "https://releasekit.app/docs/integrations/setup.md", external: true },
+        { id: "ai-search", label: "AI 検索について", href: "https://releasekit.app/ai-search", external: true },
       ]}
       supportHref="?start=support"
       onFeedback={() => setModal("feedback")}
@@ -525,9 +525,9 @@ function Sample() {
         setTheme(t);
         document.documentElement.dataset.theme = t;
       }}
-      termsHref="https://account.releasekit.example.com/terms"
-      privacyHref="https://account.releasekit.example.com/privacy"
-      legalExtra={<a href="https://account.releasekit.example.com/tokushoho">特定商取引法</a>}
+      termsHref="https://releasekit.app/terms"
+      privacyHref="https://releasekit.app/privacy"
+      legalExtra={<a href="https://releasekit.app/tokushoho">特定商取引法</a>}
     />
   );
   const workspaceNode = screen === "support" ? (
@@ -563,7 +563,7 @@ function Sample() {
       switchAction={
         footerSwitchMode === "account" ? (
           <SidebarSwitchButton
-            href="https://account.releasekit.example.com/"
+            href="https://releasekit.app/"
             label="ReleaseKit"
             icon="account"
           />
@@ -580,8 +580,8 @@ function Sample() {
   const outsideProps = {
     service,
     supportHref: supportHref(service),
-    termsHref: "https://account.releasekit.example.com/terms",
-    privacyHref: "https://account.releasekit.example.com/privacy",
+    termsHref: "https://releasekit.app/terms",
+    privacyHref: "https://releasekit.app/privacy",
     onFeedback: () => setModal("feedback"),
   };
   const dialogs = (

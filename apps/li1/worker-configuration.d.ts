@@ -13,7 +13,7 @@ interface __BaseEnv_Env {
 	ASSETS: Fetcher;
 	APP_ORIGIN: "https://li1.releasekit.example.com";
 	SHORT_ORIGIN: "https://links.releasekit.example.com";
-	ACCOUNT_ORIGIN: "https://account.releasekit.example.com";
+	ACCOUNT_ORIGIN: "https://releasekit.app";
 	SSO_CLIENT_ID: "li1";
 	SESSION_TTL_DAYS: "30";
 	SESSION_MAX_LIFETIME_DAYS: "90";

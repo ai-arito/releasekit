@@ -13,7 +13,7 @@ interface __BaseEnv_Env {
 	ASSETS: Fetcher;
 	APP_ORIGIN: "https://banner.releasekit.example.com";
 	LOGSET_PUBLIC_ORIGIN: "https://logset.releasekit.example.com";
-	ACCOUNT_ORIGIN: "https://account.releasekit.example.com";
+	ACCOUNT_ORIGIN: "https://releasekit.app";
 	SSO_CLIENT_ID: "banner";
 	SESSION_TTL_DAYS: "30";
 	MAX_MEDIA_BYTES: "5242880";

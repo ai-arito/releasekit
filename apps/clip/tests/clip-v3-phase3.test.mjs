@@ -189,7 +189,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
           },
           bindings: {
             APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+            ACCOUNT_ORIGIN: "https://releasekit.app",
             SSO_CLIENT_ID: "clip",
             SESSION_TTL_DAYS: "30",
             TOKEN_ENCRYPTION_KEY,

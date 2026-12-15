@@ -35,7 +35,7 @@ import {
 import {
   requirePermission,
 } from "../core/permissions";
-import { ACCOUNT_MCP_RESOURCE } from "../mcp/account-mcp";
+import { ACCOUNT_ORIGIN } from "../../shared/services";
 import type { AppEnv } from "../types";
 
 const integrations = new Hono<AppEnv>();
@@ -71,35 +71,37 @@ const FOLDED_AUTHORIZATION_PARAMETERS = new Set([
  * 畳み込まれたパラメーターを元の位置へ戻す。resource は account の MCP に固定し、
  * それ以外の URL や resource は provider の検証にそのまま渡す。
  */
-function foldedAuthorizationParameters(value: string): URLSearchParams | null {
-  const resource = new URL(ACCOUNT_MCP_RESOURCE);
+function foldedAuthorizationParameters(value: string, resourceUrl: string): URLSearchParams | null {
+  const resource = new URL(resourceUrl);
   if (value.startsWith(`${resource.origin}/authorize?`)) {
     try {
       const authorizationUrl = new URL(value);
       if (authorizationUrl.origin !== resource.origin || authorizationUrl.pathname !== "/authorize"
         || authorizationUrl.hash
-        || authorizationUrl.searchParams.get("resource") !== ACCOUNT_MCP_RESOURCE) return null;
+        || authorizationUrl.searchParams.get("resource") !== resourceUrl) return null;
       return authorizationUrl.searchParams;
     } catch {
       return null;
     }
   }
-  if (value.startsWith(`${ACCOUNT_MCP_RESOURCE}?`)) {
-    return new URLSearchParams(value.slice(ACCOUNT_MCP_RESOURCE.length + 1));
+  if (value.startsWith(`${resourceUrl}?`)) {
+    return new URLSearchParams(value.slice(resourceUrl.length + 1));
   }
   return null;
 }
+
+const canonicalMcp = `${ACCOUNT_ORIGIN}/mcp`;
 
 function unfoldedAuthorizationQuery(query: string): string {
   if (!query.startsWith("?")) return query;
   const parameters = new URLSearchParams(query);
   const resources = parameters.getAll("resource");
   if (resources.length !== 1) return query;
-  const folded = foldedAuthorizationParameters(resources[0]!);
+  const folded = foldedAuthorizationParameters(resources[0]!, canonicalMcp);
   if (!folded) return query;
   const unfolded = new URLSearchParams(query);
   unfolded.delete("resource");
-  unfolded.set("resource", ACCOUNT_MCP_RESOURCE);
+  unfolded.set("resource", canonicalMcp);
   for (const [name, value] of folded) {
     if (!FOLDED_AUTHORIZATION_PARAMETERS.has(name)) continue;
     const existing = unfolded.getAll(name);
@@ -122,9 +124,9 @@ async function parseAuthorizationRequest(c: import("hono").Context<AppEnv>, quer
   if (query.length > 8_000) {
     throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "連携リクエストを確認できませんでした。");
   }
-  const unfolded = unfoldedAuthorizationQuery(query);
+  const request = authorizationRequest(c, unfoldedAuthorizationQuery(query));
   try {
-    return await c.env.OAUTH_PROVIDER.parseAuthRequest(authorizationRequest(c, unfolded));
+    return await c.env.OAUTH_PROVIDER.parseAuthRequest(request);
   } catch (error) {
     if (error instanceof AuthorizationError) {
       throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "連携リクエストを確認できませんでした。");

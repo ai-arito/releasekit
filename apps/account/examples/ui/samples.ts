@@ -444,7 +444,7 @@ export const FAQ = [
 export const GUIDES = [
   {
     label: "外部連携（API・MCP）",
-    url: "account.releasekit.example.com/docs/integrations/setup.md",
+    url: "releasekit.app/docs/integrations/setup.md",
   },
   { label: "バナーの公開JSON", url: "banner.releasekit.example.com/docs/public-json.md" },
   {

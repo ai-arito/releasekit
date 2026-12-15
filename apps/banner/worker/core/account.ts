@@ -278,7 +278,7 @@ async function internalRequest<T>(
         new ApiError(
           503,
           "ACCOUNT_UNAVAILABLE",
-          "account.aritoへ接続できませんでした。",
+          "ReleaseKitへ接続できませんでした。",
         ),
       );
     }, CROSS_SERVICE_LIMITS.timeoutMs);
@@ -307,7 +307,7 @@ async function internalRequest<T>(
           throw new ApiError(
             503,
             "INVALID_ACCOUNT_RESPONSE",
-            "account.aritoからの応答を確認できませんでした。",
+            "ReleaseKitからの応答を確認できませんでした。",
           );
         }
         if (!response.ok) {
@@ -319,7 +319,7 @@ async function internalRequest<T>(
           const message =
             typeof internal.error?.message === "string"
               ? internal.error.message
-              : "account.aritoへ接続できませんでした。";
+              : "ReleaseKitへ接続できませんでした。";
           throw new ApiError(
             internalErrorStatus(response.status),
             code,
@@ -340,7 +340,7 @@ async function internalRequest<T>(
           throw new ApiError(
             503,
             "INVALID_ACCOUNT_RESPONSE",
-            "account.aritoからの応答を確認できませんでした。",
+            "ReleaseKitからの応答を確認できませんでした。",
           );
         }
         return wrapped.data.data;
@@ -351,7 +351,7 @@ async function internalRequest<T>(
     throw new ApiError(
       503,
       "ACCOUNT_UNAVAILABLE",
-      "account.aritoへ接続できませんでした。",
+      "ReleaseKitへ接続できませんでした。",
     );
   } finally {
     clearTimeout(timer!);

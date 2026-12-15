@@ -53,7 +53,7 @@ const appSecureHeaders = secureHeaders({
     connectSrc: ["'self'", "https://logset.releasekit.example.com", "https://clip.releasekit.example.com", "https://*.google-analytics.com", "https://*.analytics.google.com", "https://www.googletagmanager.com", "https://www.google.com"],
     fontSrc: ["'self'"],
     frameAncestors: ["'none'"],
-    imgSrc: ["'self'", "data:", "blob:", "https://account.releasekit.example.com", "https://*.google-analytics.com", "https://www.googletagmanager.com"],
+    imgSrc: ["'self'", "data:", "blob:", "https://releasekit.app", "https://*.google-analytics.com", "https://www.googletagmanager.com"],
     mediaSrc: ["'self'", "blob:"],
     objectSrc: ["'none'"],
     // Vite injects the React Refresh bootstrap and HMR styles only during development.

@@ -16,10 +16,10 @@ interface __BaseEnv_Env {
 	AI: Ai;
 	CF_VERSION_METADATA: WorkerVersionMetadata;
 	ASSETS: Fetcher;
-	APP_ORIGIN: "https://account.releasekit.example.com";
-	RP_ID: "account.releasekit.example.com";
-	RP_NAME: "account.arito";
-	EMAIL_FROM: "noreply@account.releasekit.example.com";
+	APP_ORIGIN: "https://releasekit.app";
+	RP_ID: "releasekit.app";
+	RP_NAME: "ReleaseKit";
+	EMAIL_FROM: "noreply@releasekit.app";
 	CLIP_INBOUND_EMAIL_DOMAIN: "clip.releasekit.example.com";
 	SESSION_TTL_DAYS: "30";
 	SESSION_ABSOLUTE_TTL_DAYS: "180";

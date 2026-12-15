@@ -37,7 +37,6 @@ import {
   fetchProjectSetup,
   peekProjectSetup,
   rotateProjectDsn,
-  rotateProjectToken,
   saveProjectSettings,
   triggerTestError,
   uploadDebugFile,
@@ -63,7 +62,6 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
   const [attempt, setAttempt] = useState(0);
   const [sampleEngine, setSampleEngine] = useState<EngineId>("rpgmaker");
   const [busy, setBusy] = useState<string | null>(null);
-  const [rotateOpen, setRotateOpen] = useState(false);
   const [rotateDsnOpen, setRotateDsnOpen] = useState(false);
   const [promptOpen, setPromptOpen] = useState(false);
   const [devDetailsOpen, setDevDetailsOpen] = useState(false);
@@ -283,20 +281,6 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
     }
   }
 
-  async function confirmRotate() {
-    setBusy("rotate");
-    try {
-      const updated = await rotateProjectToken(project.id);
-      setSetup(updated);
-      setRotateOpen(false);
-      showToast("送信専用トークンを再発行しました");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "再発行できませんでした", "danger");
-    } finally {
-      setBusy(null);
-    }
-  }
-
   async function copyFullDsn() {
     setBusy("dsn-copy");
     try {
@@ -452,45 +436,6 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
                     </dd>
                   </div>
                 </dl>
-              </div>
-
-              <div className="clip-dev-row">
-                <details className="clip-dev-subdetails">
-                  <summary>旧プラグイン互換</summary>
-                  <div className="clip-dev-subdetails__body">
-                    <dl className="clip-kv">
-                      <div>
-                        <dt>旧送信先 URL</dt>
-                        <dd className="clip-inline-copy">
-                          <code className="clip-num">{setup.ingestEndpoint}</code>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            aria-label="旧送信先 URL をコピー"
-                            onClick={() => void copyText("旧送信先 URL", setup.ingestEndpoint)}
-                          >
-                            <Copy size={15} aria-hidden="true" />
-                          </Button>
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>送信専用トークン</dt>
-                        <dd className="clip-actions">
-                          <code className="clip-num">clip_tok_…{setup.tokenHint}</code>
-                          <span className="clip-muted">発行 {formatDateTime(setup.tokenRotatedAt)}</span>
-                        </dd>
-                      </div>
-                    </dl>
-                    {canManage && (
-                      <div className="clip-actions">
-                        <Button variant="danger" size="sm" onClick={() => setRotateOpen(true)}>
-                          <ArrowsClockwise size={15} aria-hidden="true" />
-                          トークンを再発行
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                </details>
               </div>
             </div>
           ) : null}
@@ -1030,20 +975,6 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
           <div className="form-actions">
             <Button variant="secondary" onClick={() => setRotateDsnOpen(false)}>キャンセル</Button>
             <Button variant="danger-solid" busy={busy === "rotate-dsn"} onClick={() => void confirmRotateDsn()}>
-              再発行する
-            </Button>
-          </div>
-        </div>
-      </Modal>
-
-      <Modal open={rotateOpen} title="トークンを再発行" onClose={() => setRotateOpen(false)}>
-        <div className="form-stack">
-          <Notice tone="warning">
-            旧トークンが埋め込まれたプラグインからの送信は直ちに停止します。再発行後に AI または設定画面から更新してください。
-          </Notice>
-          <div className="form-actions">
-            <Button variant="secondary" onClick={() => setRotateOpen(false)}>キャンセル</Button>
-            <Button variant="danger-solid" busy={busy === "rotate"} onClick={() => void confirmRotate()}>
               再発行する
             </Button>
           </div>

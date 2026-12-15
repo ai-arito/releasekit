@@ -9,7 +9,7 @@ interface __BaseEnv_Env {
 	OPERATION_LIMITER: RateLimit;
 	ASSETS: Fetcher;
 	APP_ORIGIN: "https://logset.releasekit.example.com";
-	ACCOUNT_ORIGIN: "https://account.releasekit.example.com";
+	ACCOUNT_ORIGIN: "https://releasekit.app";
 	SSO_CLIENT_ID: "logset";
 	SESSION_TTL_DAYS: "30";
 	ACCOUNT: Service /* entrypoint LogsetInternalApi from releasekit-account */;

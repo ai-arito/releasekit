@@ -54,7 +54,7 @@ async function createInternalNavMiniflare(
         compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
         bindings: {
           ...builtVars,
-          APP_ORIGIN: 'https://account.releasekit.example.com',
+          APP_ORIGIN: 'https://releasekit.app',
           INTENT_NAVIGATION_ENABLED: 'false',
           ...extraEnv,
         },
@@ -447,7 +447,7 @@ test('dynamic internal navigation is returned only to active staff circle member
   });
 
   try {
-    const origin = 'https://account.releasekit.example.com';
+    const origin = 'https://releasekit.app';
 
     // (a) GET /api/v1/account/bootstrap — returns ONLY workspaceSwitch (omits extraNavSections) for staff, omits both for non-staff
     const staffBootstrap = await mf.dispatchFetch(`${origin}/api/v1/account/bootstrap`, {
@@ -585,7 +585,7 @@ test('all 3 dynamic navigation routes fail closed when env vars are unset or mal
   for (const envVars of scenarios) {
     const mf = await createInternalNavMiniflare(stateDir, envVars);
     try {
-      const origin = 'https://account.releasekit.example.com';
+      const origin = 'https://releasekit.app';
 
       const bootstrapRes = await mf.dispatchFetch(`${origin}/api/v1/account/bootstrap`, {
         headers: { Cookie: `__Host-account_session=${seeded.staffSessionToken}` },

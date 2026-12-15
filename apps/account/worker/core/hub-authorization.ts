@@ -202,7 +202,7 @@ async function integrationAuthorization(
 
   const account = {
     id: actor.integrationId,
-    email: "integration@account.releasekit.example.com",
+    email: "integration@releasekit.app",
     displayName: integration.name,
     avatarUrl: null,
     theme: "system" as const,

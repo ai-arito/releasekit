@@ -10,5 +10,5 @@ export function LoggedOutPage() {
   const [params] = useSearchParams();
   let next = '/app';
   try { const value = params.get('next'); if (value) { const url = new URL(safeReturnUrl(`https://logset.releasekit.example.com${value}`)); next = url.pathname + url.search; } } catch { return <StatusLayout icon={<WarningCircle size={26} />} title="ログアウトしました" message="ログアウト前の画面を確認できませんでした。"><Link className={buttonClass({ size: 'lg', block: true })} to="/app">更新履歴を開く</Link></StatusLayout>; }
-  return <SignedOutScreen service="logset" termsHref="https://account.releasekit.example.com/terms/logset" privacyHref="https://account.releasekit.example.com/privacy/logset" supportHref={supportHref('logset')} onPrimary={() => { try { sessionStorage.removeItem(LOGGED_OUT_KEY); sessionStorage.removeItem(SSO_ATTEMPT_KEY); sessionStorage.removeItem(SSO_FAILED_KEY); } catch {} window.location.assign(loginHref(next)); }} />;
+  return <SignedOutScreen service="logset" termsHref="https://releasekit.app/terms/logset" privacyHref="https://releasekit.app/privacy/logset" supportHref={supportHref('logset')} onPrimary={() => { try { sessionStorage.removeItem(LOGGED_OUT_KEY); sessionStorage.removeItem(SSO_ATTEMPT_KEY); sessionStorage.removeItem(SSO_FAILED_KEY); } catch {} window.location.assign(loginHref(next)); }} />;
 }

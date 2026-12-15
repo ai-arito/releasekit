@@ -8,11 +8,11 @@ Follow these steps once to add the ReleaseKit Remote MCP server to the current C
 2. If it is not registered, add the Streamable HTTP MCP server with the following command:
 
    ```sh
-   codex mcp add arito --url https://account.releasekit.example.com/mcp
+   codex mcp add arito --url https://releasekit.app/mcp
    ```
 
    Wait for this command to finish before continuing. If adding the server opens an authorization page, do not run another OAuth command. Ask the user to complete that authorization and wait for it to finish.
-3. If the registered URL is not `https://account.releasekit.example.com/mcp`, do not change it. Tell the user which URL is currently configured and ask for confirmation.
+3. If the registered URL is not `https://releasekit.app/mcp`, do not change it. Tell the user which URL is currently configured and ask for confirmation.
 4. Run `codex mcp list` and inspect the `Auth` value for `arito`.
    - If it is `OAuth`, do not start another authorization. Continue to verification.
    - If an authorization page or OAuth login command is already open, wait for it to finish. Do not retry the command.
@@ -37,7 +37,7 @@ Follow these steps once to add the ReleaseKit Remote MCP server to the current C
 
 ## Connection details
 
-- MCP URL: `https://account.releasekit.example.com/mcp`
-- OAuth protected resource metadata: `https://account.releasekit.example.com/.well-known/oauth-protected-resource/mcp`
-- OAuth authorization server metadata: `https://account.releasekit.example.com/.well-known/oauth-authorization-server`
-- ReleaseKit integration documentation: `https://account.releasekit.example.com/docs/integrations/setup.md`
+- MCP URL: `https://releasekit.app/mcp`
+- OAuth protected resource metadata: `https://releasekit.app/.well-known/oauth-protected-resource/mcp`
+- OAuth authorization server metadata: `https://releasekit.app/.well-known/oauth-authorization-server`
+- ReleaseKit integration documentation: `https://releasekit.app/docs/integrations/setup.md`

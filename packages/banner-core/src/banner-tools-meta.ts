@@ -18,11 +18,11 @@ export const BANNER_TOOL_USAGE_SCOPE = "circle" as const;
 export const BANNER_TOOL_CATALOG = {
   list_works: {
     title: "作品一覧",
-    description: "account.aritoでバナー閲覧を許可されている作品と公開JSON URLを取得します。管理画面で発行済みのli1固定URLがあれば言語ごとにli1Linkで返します。",
+    description: "ReleaseKitでバナー閲覧を許可されている作品と公開JSON URLを取得します。管理画面で発行済みのli1固定URLがあれば言語ごとにli1Linkで返します。",
   },
   list_circles: {
     title: "サークル一覧",
-    description: "account.aritoでバナー閲覧を許可されているサークルを取得します。",
+    description: "ReleaseKitでバナー閲覧を許可されているサークルを取得します。",
   },
   list_banners: {
     title: "バナー一覧",

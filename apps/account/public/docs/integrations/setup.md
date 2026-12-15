@@ -22,7 +22,7 @@ ReleaseKit は、アカウント・リンク・バナー・更新履歴・エラ
 画面では、アカウントの「AI・アプリの連携」→「AIと連携（MCP）」に同じ手順があります。MCP の URL は次のとおりです。
 
 ```text
-https://account.releasekit.example.com/mcp
+https://releasekit.app/mcp
 ```
 
 接続すると、ブラウザで ReleaseKit にログインし、許可するサークルと権限を選ぶ画面が開きます。OAuth の認可URLやトークンURLを手で設定する必要はありません。
@@ -32,7 +32,7 @@ https://account.releasekit.example.com/mcp
 ターミナルで次のコマンドを実行します。
 
 ```sh
-claude mcp add --transport http arito https://account.releasekit.example.com/mcp
+claude mcp add --transport http arito https://releasekit.app/mcp
 ```
 
 そのあと Claude Code で `/mcp` を開き、「arito」を選んで認証します。ブラウザで ReleaseKit にログインし、許可するサークルと権限を選んでください。
@@ -40,7 +40,7 @@ claude mcp add --transport http arito https://account.releasekit.example.com/mcp
 ### Claude Desktop・claude.ai
 
 1. 「設定」→「コネクタ」を開き、「カスタムコネクタを追加」を選びます。
-2. 名前に「ReleaseKit」、URLに `https://account.releasekit.example.com/mcp` を入力して追加します。
+2. 名前に「ReleaseKit」、URLに `https://releasekit.app/mcp` を入力して追加します。
 3. 追加したコネクタの「連携」を押し、ブラウザで ReleaseKit にログインして、許可するサークルと権限を選びます。
 
 ### Codex
@@ -116,7 +116,7 @@ ACCOUNT_ARITO_CLIENT_SECRET=
 ### 1. アクセストークンを取得する
 
 ```sh
-curl -sS https://account.releasekit.example.com/integration/v1/token \
+curl -sS https://releasekit.app/integration/v1/token \
   --request POST \
   --header 'Content-Type: application/x-www-form-urlencoded' \
   --data-urlencode 'grant_type=client_credentials' \
@@ -128,7 +128,7 @@ curl -sS https://account.releasekit.example.com/integration/v1/token \
 
 ```sh
 : "${ACCOUNT_ARITO_CLIENT_SECRET:?ACCOUNT_ARITO_CLIENT_SECRET に Client secret を入れてください}"
-ACCOUNT_ARITO_ACCESS_TOKEN="$(curl -sS https://account.releasekit.example.com/integration/v1/token \
+ACCOUNT_ARITO_ACCESS_TOKEN="$(curl -sS https://releasekit.app/integration/v1/token \
   --data-urlencode 'grant_type=client_credentials' \
   --data-urlencode "client_id=$ACCOUNT_ARITO_CLIENT_ID" \
   --data-urlencode "client_secret=$ACCOUNT_ARITO_CLIENT_SECRET" | jq -er '.access_token')" \
@@ -140,7 +140,7 @@ ACCOUNT_ARITO_ACCESS_TOKEN="$(curl -sS https://account.releasekit.example.com/in
 作品の一覧（`work.view` の権限が必要です）：
 
 ```sh
-curl https://account.releasekit.example.com/integration/v1/tools/call \
+curl https://releasekit.app/integration/v1/tools/call \
   --request POST \
   --header "Authorization: Bearer $ACCOUNT_ARITO_ACCESS_TOKEN" \
   --header 'Content-Type: application/json' \
@@ -150,7 +150,7 @@ curl https://account.releasekit.example.com/integration/v1/tools/call \
 バナーの作成（「バナーの作成」の権限が必要です）。`media.dataBase64` には画像や動画を Base64 にしたものを入れます。
 
 ```sh
-curl https://account.releasekit.example.com/integration/v1/tools/call \
+curl https://releasekit.app/integration/v1/tools/call \
   --request POST \
   --header "Authorization: Bearer $ACCOUNT_ARITO_ACCESS_TOKEN" \
   --header 'Content-Type: application/json' \
@@ -179,7 +179,7 @@ echo
 更新履歴の追加（「更新履歴の作成」の権限が必要です）。`outputId` は `logset_list_changelog_outputs` で確認できます。`publishedAt` は UTC のミリ秒で、今より前なら保存と同時に公開JSONへ反映されます。
 
 ```sh
-curl https://account.releasekit.example.com/integration/v1/tools/call \
+curl https://releasekit.app/integration/v1/tools/call \
   --request POST \
   --header "Authorization: Bearer $ACCOUNT_ARITO_ACCESS_TOKEN" \
   --header 'Content-Type: application/json' \
@@ -197,7 +197,7 @@ Authorization Code と PKCE（S256）を使います。
 3. 利用者を認可URLへ移動します。
 
 ```text
-https://account.releasekit.example.com/integration/authorize
+https://releasekit.app/integration/authorize
   ?response_type=code
   &client_id=<client_id>
   &redirect_uri=<登録したリダイレクトURL>
@@ -210,7 +210,7 @@ https://account.releasekit.example.com/integration/authorize
 5. 返ってきた `code` をトークンURLで交換します。
 
 ```sh
-curl https://account.releasekit.example.com/integration/v1/token \
+curl https://releasekit.app/integration/v1/token \
   --request POST \
   --header 'Content-Type: application/x-www-form-urlencoded' \
   --data-urlencode 'grant_type=authorization_code' \
@@ -228,7 +228,7 @@ curl https://account.releasekit.example.com/integration/v1/token \
 トークンの組はサーバーへ安全に保存し、同じClient ID・Client secretで更新します。
 
 ```sh
-curl https://account.releasekit.example.com/integration/v1/token \
+curl https://releasekit.app/integration/v1/token \
   --request POST \
   --header 'Content-Type: application/x-www-form-urlencoded' \
   --data-urlencode 'grant_type=refresh_token' \
@@ -266,7 +266,7 @@ curl https://account.releasekit.example.com/integration/v1/token \
 組み込む前に、最新のツール一覧を取得してください（認証は不要です）。
 
 ```sh
-curl -sS https://account.releasekit.example.com/integration/v1/tools/list; echo
+curl -sS https://releasekit.app/integration/v1/tools/list; echo
 ```
 
 応答は `{ "data": { "catalogVersion": "...", "tools": [...] } }` です。各ツールの入力 JSON Schema、必要な OAuth scope と権限、利用数の数え方、サービス、読み取り専用かどうか、削除などの取り消せない操作かどうかが入っています。応答の ETag を保存し、保存したスキーマを使う前に再確認してください。`catalogVersion` が変わったら、保存したツール定義をすべて捨てて取り直してください。
@@ -279,7 +279,7 @@ curl -sS https://account.releasekit.example.com/integration/v1/tools/list; echo
 - `403`：許可したサークル、権限、作品、メンバー限定、プランの範囲の外です。
 - `429`：サークルの API・MCP の月の上限に達しました。
 
-通信の形式は [OpenAPI](https://account.releasekit.example.com/docs/integrations/openapi.json) を、各操作の入力はツール一覧を参照してください。
+通信の形式は [OpenAPI](https://releasekit.app/docs/integrations/openapi.json) を、各操作の入力はツール一覧を参照してください。
 
 ## セキュリティと応答の上限
 

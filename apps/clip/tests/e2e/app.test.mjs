@@ -52,7 +52,7 @@ function buildFakeAccountWorkerScript(appOrigin) {
     },
     accountSessionId: ACCOUNT_SESSION_ID,
     services: [
-      { id: "account", name: "アカウント", href: "https://account.releasekit.example.com", icon: "account" },
+      { id: "account", name: "アカウント", href: "https://releasekit.app", icon: "account" },
       { id: "clip", name: "クリップ", href: appOrigin, icon: "clip" },
     ],
     circles: [
@@ -215,7 +215,7 @@ test("Clip v2 full-stack E2E: UI + zero-config plugin download + real engines + 
         },
         bindings: {
           APP_ORIGIN: "https://clip.releasekit.example.com",
-          ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+          ACCOUNT_ORIGIN: "https://releasekit.app",
           SSO_CLIENT_ID: "clip",
           SESSION_TTL_DAYS: "30",
           TOKEN_ENCRYPTION_KEY,

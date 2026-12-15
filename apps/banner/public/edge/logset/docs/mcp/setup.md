@@ -1,32 +1,32 @@
 # logset.arito の MCP・API 連携
 
-更新履歴出力と更新履歴は、account.arito の Remote MCP または API から操作できます。AIクライアントからの操作には Remote MCP、CIなどの自動処理にはサークル連携（サービス間API）を使います。
+更新履歴出力と更新履歴は、ReleaseKit の Remote MCP または API から操作できます。AIクライアントからの操作には Remote MCP、CIなどの自動処理にはサークル連携（サービス間API）を使います。
 
 ## Remote MCP に接続する
 
 リモートHTTPサーバーに対応した MCP クライアントに、次のURLを追加します。
 
 ```text
-https://account.releasekit.example.com/mcp
+https://releasekit.app/mcp
 ```
 
-OAuth はクライアントが自動で見つけます。account.arito にログインし、求められたスコープとサークルを許可してください。
+OAuth はクライアントが自動で見つけます。ReleaseKit にログインし、求められたスコープとサークルを許可してください。
 
 ## CI などから API で使う
 
-1. account.arito でサークルの「連携」を開き、logset の権限と対象の作品を選んで連携を作成します。
+1. ReleaseKit でサークルの「連携」を開き、logset の権限と対象の作品を選んで連携を作成します。
 2. 表示された Client ID と Client secret を CI のシークレットなど安全な場所に保存します。Client secret は作成時とローテーション時にしか表示されません。
-3. `https://account.releasekit.example.com/integration/v1/token` に `grant_type=client_credentials` でアクセストークンを取得します（有効期限1時間）。
-4. `https://account.releasekit.example.com/integration/v1/tools/call` に `{"name":"logset_...","input":{...}}` を送ります。`logset_*` のツールはすべて `circleId` が必要です。
+3. `https://releasekit.app/integration/v1/token` に `grant_type=client_credentials` でアクセストークンを取得します（有効期限1時間）。
+4. `https://releasekit.app/integration/v1/tools/call` に `{"name":"logset_...","input":{...}}` を送ります。`logset_*` のツールはすべて `circleId` が必要です。
 
-トークンの取得と呼び出しの例は [account.arito 連携の設定](https://account.releasekit.example.com/docs/integrations/setup.md) と [公開JSON仕様の「更新履歴をCIから自動で登録する」](https://logset.releasekit.example.com/docs/public-json.md) にあります。
+トークンの取得と呼び出しの例は [ReleaseKit 連携の設定](https://releasekit.app/docs/integrations/setup.md) と [公開JSON仕様の「更新履歴をCIから自動で登録する」](https://logset.releasekit.example.com/docs/public-json.md) にあります。
 
 ## スコープ
 
 - `changelogs.read`: 利用できる更新履歴出力と更新履歴の一覧を取得します。
 - `changelogs.write`: 出力の設定と、更新履歴の追加・編集・削除を行います。`changelogs.read` も必要です。
 
-操作ごとに、account.arito のサークルと作品の権限を確認します。
+操作ごとに、ReleaseKit のサークルと作品の権限を確認します。
 
 ## ツール
 
@@ -97,13 +97,13 @@ async function upsertEntry(circleId: string, outputId: string, next: EntryInput)
 ## 注意
 
 - 応答の形は [公開JSON仕様](https://logset.releasekit.example.com/docs/public-json.md) を参照してください。タイトルと本文は信頼できないプレーンテキストとして表示してください。
-- 最新の入力スキーマは MCP の `tools/list`（API では `https://account.releasekit.example.com/integration/v1/tools/list`）が正です。
+- 最新の入力スキーマは MCP の `tools/list`（API では `https://releasekit.app/integration/v1/tools/list`）が正です。
 - 2つの削除ツールは取り消せません。呼び出す前に必ず利用者に確認してください。
 - アクセストークンや Client secret を、ソースコード・コミット・ログ・公開文書・AIとの会話に書かないでください。
 
 ## 動作の確認
 
-1. `https://account.releasekit.example.com/mcp` に接続します。
-2. ブラウザで account.arito の認可を完了します。
+1. `https://releasekit.app/mcp` に接続します。
+2. ブラウザで ReleaseKit の認可を完了します。
 3. `logset_list_changelog_outputs` を呼びます。
 4. 許可したサークル・作品・操作だけが使えることを確かめます。

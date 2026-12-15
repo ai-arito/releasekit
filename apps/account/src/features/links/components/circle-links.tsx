@@ -1,4 +1,5 @@
 import { WorkSelect } from "./work-select";
+import { SUPPORT_EMAIL } from "@service-arito/brand/contracts";
 import { contextSearch, getService, MOBILE_SHELL_QUERY } from "@service-arito/brand";
 import { forwardedLocation } from "@service-arito/li1-core/browser";
 import { Button, Checkbox, ConfirmDialog, EmptyState, IconButton, Input, Modal, Notice as SharedNotice, PageHeading, ServiceGlyph, Skeleton, Tag, useListKeyboardShortcuts, useNavigationGuard, useToast, useUnsavedChanges } from "@service-arito/ui";
@@ -85,8 +86,7 @@ function MiddleTruncated({ parts: [head, tail] }: { parts: [string, string] }) {
   return <span className="truncate-middle"><span className="truncate-middle__head">{head}</span><span className="truncate-middle__tail">{tail}</span></span>;
 }
 
-const REPORT_CONTACT = "support@releasekit.app";
-const SUSPENDED_EXPLANATION = `リンク先が利用規約の禁止事項にあたるため、運営者がこの固定 URL の転送を止めています。編集しても再開しません。お問い合わせは ${REPORT_CONTACT} へ`;
+const SUSPENDED_EXPLANATION = `リンク先が利用規約の禁止事項にあたるため、運営者がこの固定 URL の転送を止めています。編集しても再開しません。お問い合わせは ${SUPPORT_EMAIL} へ`;
 
 const PUBLISH_DELAY = "公開 URL への反映は通常5分以内です";
 const PAUSED_EFFECT = "固定 URL を開くと一時停止の案内（503）が表示されます";

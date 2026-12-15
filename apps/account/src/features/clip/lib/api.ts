@@ -345,17 +345,6 @@ export async function resymbolicateIssueApi(projectId: string, issueId: string) 
   return data;
 }
 
-export async function rotateProjectToken(projectId: string) {
-  const epoch = cacheEpoch;
-  const data = await requestJson<ProjectSetup>(`/api/v1/clip/projects/${encodeURIComponent(projectId)}/token/rotate`, {
-    method: "POST",
-  });
-  if (epoch === cacheEpoch) {
-    setupCache.set(projectId, { data, at: Date.now() });
-  }
-  return data;
-}
-
 export async function fetchProjectDsn(projectId: string, signal?: AbortSignal) {
   return requestJson<DsnSetupInfo>(`/api/v1/clip/projects/${encodeURIComponent(projectId)}/dsn`, { signal });
 }

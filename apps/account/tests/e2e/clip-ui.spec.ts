@@ -37,6 +37,11 @@ test('account integrated /app/clip supports SPA navigation across issues, feedba
   await expect(page).toHaveURL(new RegExp(`/app/clip/projects/${account.workId}/setup`));
   await expect(page.locator('.clip-page')).toBeVisible();
 
+  await page.getByText('開発者向け設定', { exact: true }).click();
+  const connection = page.getByRole('tabpanel');
+  await expect(connection.getByRole('button', { name: 'DSN をコピー' })).toBeVisible();
+  await expect(connection.getByText(/旧プラグイン互換|旧送信先 URL|送信専用トークン|トークンを再発行/)).toHaveCount(0);
+
   // Verify plugin download endpoint works via account
   const pluginRes = await page.request.get(`/api/v1/clip/projects/${account.workId}/plugins/rpgmaker?version=1.0.0`);
   expect(pluginRes.status()).toBe(200);

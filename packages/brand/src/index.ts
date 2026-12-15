@@ -5,7 +5,7 @@ export const SERVICE_IDS = ["account", "li1", "banner", "logset", "clip", "comic
 export const SERVICE_ICON_NAMES = ["account", "link", "banner", "history", "clip", "comic"] as const;
 export type ServiceId = (typeof SERVICE_IDS)[number];
 export type ServiceIconName = (typeof SERVICE_ICON_NAMES)[number];
-export const ACCOUNT_ORIGIN = "https://account.releasekit.example.com";
+export const ACCOUNT_ORIGIN = "https://releasekit.app";
 export const SERVICE_ICON_GLYPHS = {
   account: "account_circle", link: "link", banner: "photo_library", history: "history", clip: "assignment",
   comic: "menu_book",
@@ -23,7 +23,7 @@ export type ServiceCatalogItem = ServiceSummary & {
 };
 function service<T extends ServiceId>(id: T, name: string, icon: ServiceIconName, host: string, listed = true): ServiceCatalogItem {
   return {
-    id, name, icon, href: `https://${host}.releasekit.example.com/app`, listed,
+    id, name, icon, href: id === "account" ? `${ACCOUNT_ORIGIN}/app` : `https://${host}.releasekit.example.com/app`, listed,
     productName: BRAND_NAME, pageTitle: id === "account" ? BRAND_NAME : `${name} | ${BRAND_NAME}`, faviconFile: `${id}.svg`,
     settingsHref: `${ACCOUNT_ORIGIN}/app/account`,
     helpHref: id === "account" ? `${ACCOUNT_ORIGIN}/docs/integrations/setup.md` : null,

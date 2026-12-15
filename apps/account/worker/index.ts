@@ -40,7 +40,7 @@ import { retryWorkLanguageSynchronization } from "./core/work-language-sync";
 import { handleRegistrationEmailQueue, type EmailQueueJob } from "./core/registration-email-queue";
 import { handleBotInboundEmail } from "./core/bot-mail";
 import { cleanupMcpSessions } from "./mcp/account-mcp-store";
-import { ACCOUNT_MCP_RESOURCE, AccountMcpApiHandler, type AccountMcpGrantProps } from "./mcp/account-mcp";
+import { AccountMcpApiHandler, type AccountMcpGrantProps } from "./mcp/account-mcp";
 import accountRoutes from "./routes/account";
 import authRoutes from "./routes/auth";
 import bannerRoutes from "./routes/banner";
@@ -149,7 +149,7 @@ app.use("/api/*", (c, next) => c.req.path === SSO_TOKEN_PATH
   ? next()
   : requireSameOrigin(c, next));
 
-const healthPayload = { status: "ok", service: "account.arito" };
+const healthPayload = { status: "ok", service: "releasekit" };
 app.get("/api/health", (c) => c.json(healthPayload));
 app.route("/api/v1/auth", authRoutes);
 app.route("/api/v1", sharedAccountRoutes);
@@ -279,11 +279,11 @@ const oauthProviderOptions = {
   tokenEndpoint: "/oauth/token",
   scopesSupported: [...ACCOUNT_MCP_SCOPES],
   resourceMetadata: {
-    resource: ACCOUNT_MCP_RESOURCE,
+    resource: `${ACCOUNT_ORIGIN}/mcp`,
     authorization_servers: [ACCOUNT_ORIGIN],
     scopes_supported: [...ACCOUNT_MCP_SCOPES],
     bearer_methods_supported: ["header"],
-    resource_name: "account.arito",
+    resource_name: "releasekit",
   },
   clientIdMetadataDocumentEnabled: true,
   clientRegistrationEndpoint: "/oauth/register",

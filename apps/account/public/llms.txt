@@ -4,11 +4,11 @@
 
 ## External integrations
 
-- [Integration setup](https://account.releasekit.example.com/docs/integrations/setup.md): Canonical setup instructions for Remote MCP, user-authorized API integrations, and service-to-service API integrations.
-- [ReleaseKit link embedding and MCP](https://account.releasekit.example.com/docs/integrations/li1-mcp.md): Embedding `links.releasekit.example.com` fixed URLs in games and apps (302, CORS, caching, `forwardQuery`) and the `li1_*` tools.
-- [Integration OpenAPI](https://account.releasekit.example.com/docs/integrations/openapi.json): Machine-readable schema for the circle integration token and tool-call endpoints.
-- [Integration tool catalog](https://account.releasekit.example.com/integration/v1/tools/list): Live namespaced tool list and input JSON Schemas for accounts, links, banners, changelogs, and error monitoring.
-- [Remote MCP server](https://account.releasekit.example.com/mcp): Canonical Remote MCP endpoint for every service. OAuth authorization and circle selection are discovered and completed by the MCP client.
+- [Integration setup](https://releasekit.app/docs/integrations/setup.md): Canonical setup instructions for Remote MCP, user-authorized API integrations, and service-to-service API integrations.
+- [ReleaseKit link embedding and MCP](https://releasekit.app/docs/integrations/li1-mcp.md): Embedding `links.releasekit.example.com` fixed URLs in games and apps (302, CORS, caching, `forwardQuery`) and the `li1_*` tools.
+- [Integration OpenAPI](https://releasekit.app/docs/integrations/openapi.json): Machine-readable schema for the circle integration token and tool-call endpoints.
+- [Integration tool catalog](https://releasekit.app/integration/v1/tools/list): Live namespaced tool list and input JSON Schemas for accounts, links, banners, changelogs, and error monitoring.
+- [Remote MCP server](https://releasekit.app/mcp): Canonical Remote MCP endpoint for every service. OAuth authorization and circle selection are discovered and completed by the MCP client.
 
 ## Tool namespaces
 

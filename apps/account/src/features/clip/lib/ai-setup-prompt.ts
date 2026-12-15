@@ -1,4 +1,4 @@
-export const DEFAULT_ARITO_MCP_URL = "https://account.releasekit.example.com/mcp";
+export const DEFAULT_ARITO_MCP_URL = "https://releasekit.app/mcp";
 export const CHATGPT_LAUNCH_BASE = "https://chatgpt.com/";
 export const CLAUDE_LAUNCH_BASE = "https://claude.ai/new";
 export const GEMINI_APP_URL = "https://gemini.google.com/app";

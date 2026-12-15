@@ -7,7 +7,7 @@
   },
   "servers": [
     {
-      "url": "https://account.releasekit.example.com"
+      "url": "https://releasekit.app"
     }
   ],
   "paths": {

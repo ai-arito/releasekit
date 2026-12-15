@@ -783,7 +783,7 @@ function assertAllowedLocales(
   const allowed = new Set(configured.locales);
   const invalid = locales.filter((locale) => !allowed.has(locale));
   if (invalid.length > 0) {
-    throw new BannerApiError(422, "LOCALE_NOT_CONFIGURED", "account.aritoの作品に設定されていない言語が含まれています。", {
+    throw new BannerApiError(422, "LOCALE_NOT_CONFIGURED", "ReleaseKitの作品に設定されていない言語が含まれています。", {
       locales: invalid,
     });
   }

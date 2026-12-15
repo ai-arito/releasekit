@@ -43,7 +43,7 @@ const securityHeaders = secureHeaders({
     ],
     fontSrc: ["'self'"],
     frameAncestors: ["'none'"],
-    imgSrc: ["'self'", "data:", "blob:", "https://account.releasekit.example.com", "https://*.google-analytics.com", "https://www.googletagmanager.com"],
+    imgSrc: ["'self'", "data:", "blob:", "https://releasekit.app", "https://*.google-analytics.com", "https://www.googletagmanager.com"],
     objectSrc: ["'none'"],
     scriptSrc: ["'self'", "https://www.googletagmanager.com"],
     styleSrc: ["'self'"],

@@ -5,8 +5,8 @@ import type { Bindings } from "../types";
 export async function accountJson(env: Bindings, path: string, input: object): Promise<{ response: Response; payload: unknown }> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const unavailable = () => new ApiError(503, "ACCOUNT_UNAVAILABLE", "account.aritoへ接続できませんでした。");
-  const invalid = () => new ApiError(503, "INVALID_ACCOUNT_RESPONSE", "account.aritoからの応答を確認できませんでした。");
+  const unavailable = () => new ApiError(503, "ACCOUNT_UNAVAILABLE", "ReleaseKitへ接続できませんでした。");
+  const invalid = () => new ApiError(503, "INVALID_ACCOUNT_RESPONSE", "ReleaseKitからの応答を確認できませんでした。");
   try {
     return await Promise.race([
       (async () => {

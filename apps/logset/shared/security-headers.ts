@@ -4,7 +4,7 @@ const CONTENT_SECURITY_POLICY = [
   "connect-src 'self' https://clip.releasekit.example.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com",
   "font-src 'self'",
   "frame-ancestors 'none'",
-  "img-src 'self' data: blob: https://account.releasekit.example.com https://*.google-analytics.com https://www.googletagmanager.com",
+  "img-src 'self' data: blob: https://releasekit.app https://*.google-analytics.com https://www.googletagmanager.com",
   "object-src 'none'",
   // Hash of Vite's fixed React refresh preamble; production assets remain external.
   "script-src 'self' 'sha256-Z2/iFzh9VMlVkEOar1f/oSHWwQk3ve1qk/C2WdsC4Xk=' https://static.cloudflareinsights.com https://www.googletagmanager.com",

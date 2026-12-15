@@ -5,11 +5,11 @@
 ## Access
 
 - Web application: https://clip.releasekit.example.com/app
-- Remote MCP: https://account.releasekit.example.com/mcp
-- Integration API: https://account.releasekit.example.com/integration/v1
+- Remote MCP: https://releasekit.app/mcp
+- Integration API: https://releasekit.app/integration/v1
 - Developer guide: https://clip.releasekit.example.com/docs/api/
 
-All agent and API operations go through account.arito. clip.arito does not expose a service-specific MCP or external operation API.
+All agent and API operations go through ReleaseKit. clip.arito does not expose a service-specific MCP or external operation API.
 
 ## Main resources
 

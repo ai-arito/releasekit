@@ -23,7 +23,7 @@ const LOGSET_SECURITY_HEADERS: Readonly<Record<string, string>> = {
     "connect-src 'self' https://clip.releasekit.example.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com",
     "font-src 'self'",
     "frame-ancestors 'none'",
-    "img-src 'self' data: blob: https://account.releasekit.example.com https://*.google-analytics.com https://www.googletagmanager.com",
+    "img-src 'self' data: blob: https://releasekit.app https://*.google-analytics.com https://www.googletagmanager.com",
     "object-src 'none'",
     "script-src 'self' https://static.cloudflareinsights.com https://www.googletagmanager.com",
     "style-src 'self'",

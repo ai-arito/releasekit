@@ -42,7 +42,7 @@ ReleaseKit のリンクは、あとからリンク先を変えられる固定URL
 
 ## Remote MCP・外部連携から操作する
 
-固定リンクの一覧・作成・変更・削除は、ReleaseKit の Remote MCP（`https://account.releasekit.example.com/mcp`）と Integration API のツールで行います。接続と認可の手順は[外部連携の手順](./setup.md)を参照してください。
+固定リンクの一覧・作成・変更・削除は、ReleaseKit の Remote MCP（`https://releasekit.app/mcp`）と Integration API のツールで行います。接続と認可の手順は[外部連携の手順](./setup.md)を参照してください。
 
 ### 許可の範囲とサークルの権限
 
@@ -75,7 +75,7 @@ ReleaseKit のリンクは、あとからリンク先を変えられる固定URL
 
 ### 確認のしかた
 
-1. `https://account.releasekit.example.com/mcp` に接続し、ブラウザで許可します。
+1. `https://releasekit.app/mcp` に接続し、ブラウザで許可します。
 2. `li1_list_links` を呼び出します。
 3. 許可したサークルのリンクだけが返ることを確かめます。
 

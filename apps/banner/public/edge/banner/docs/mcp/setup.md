@@ -1,23 +1,23 @@
-# banner.arito through account.arito Remote MCP
+# banner.arito through ReleaseKit Remote MCP
 
-Use account.arito's Remote MCP hub to manage circle-wide and work-specific image and video banners from an AI client.
+Use ReleaseKit's Remote MCP hub to manage circle-wide and work-specific image and video banners from an AI client.
 
 ## Connect
 
 Add this URL to an MCP client that supports remote HTTP servers:
 
 ```text
-https://account.releasekit.example.com/mcp
+https://releasekit.app/mcp
 ```
 
-The client discovers OAuth automatically. Sign in with the existing account.arito browser session, then approve the requested scopes. No Client secret or manual OAuth endpoint configuration is required.
+The client discovers OAuth automatically. Sign in with the existing ReleaseKit browser session, then approve the requested scopes. No Client secret or manual OAuth endpoint configuration is required.
 
 ## Scopes
 
 - `banners.read`: List accessible works, banners, and public JSON URLs.
 - `banners.write`: Create, update, and delete banners. This scope also requires `banners.read`.
 
-account.arito applies `banner.view`, `banner.create`, `banner.update`, and `banner.delete` permissions to every operation.
+ReleaseKit applies `banner.view`, `banner.create`, `banner.update`, and `banner.delete` permissions to every operation.
 
 ## Tools
 
@@ -35,7 +35,7 @@ account.arito applies `banner.view`, `banner.create`, `banner.update`, and `bann
 
 `name` is shown only in the dashboard and MCP responses; it never appears in the public JSON. A paused banner is excluded from the public JSON and its media URLs return 404 until it is resumed.
 
-Set each work's available and primary languages with `set_work_languages`. Banner tools use that account.arito setting directly.
+Set each work's available and primary languages with `set_work_languages`. Banner tools use that ReleaseKit setting directly.
 
 ## Saved changes and pending cache invalidation
 
@@ -45,12 +45,12 @@ Updates and deletes wait at most five seconds for their public cache invalidatio
 
 For a delete, retry the same banner ID and `expectedUpdatedAt`. The retry checks the current circle/work authorization and delete permission again. Confirmed deletion results are retained for 30 days after deletion; unconfirmed cache obligations do not expire. For an update, fetch the latest banner before sending another edit because the saved version has already advanced.
 
-The MCP `tools/list` response is authoritative. See the [account.arito integration setup](https://account.releasekit.example.com/docs/integrations/setup.md) for the shared API, scopes, and live tool catalog.
+The MCP `tools/list` response is authoritative. See the [ReleaseKit integration setup](https://releasekit.app/docs/integrations/setup.md) for the shared API, scopes, and live tool catalog.
 
 ## Verification
 
-1. Connect to `https://account.releasekit.example.com/mcp`.
-2. Complete account.arito authorization in the browser.
+1. Connect to `https://releasekit.app/mcp`.
+2. Complete ReleaseKit authorization in the browser.
 3. Call `banner_list_works`.
 4. Confirm that only authorized works and operations are available.
 

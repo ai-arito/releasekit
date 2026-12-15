@@ -24,7 +24,7 @@ export class AccountHubInternalApi extends WorkerEntrypoint {
         dsnRotatedAt: Date.now(),
         tokenHint: 'clip_tok_...stub',
         tokenRotatedAt: Date.now(),
-        mcpEndpoint: 'https://account.releasekit.example.com/mcp',
+        mcpEndpoint: 'https://releasekit.app/mcp',
         supportedEngines: ['rpgmaker', 'tyrano', 'unity', 'godot', 'unreal', 'web', 'custom'],
       },
     };

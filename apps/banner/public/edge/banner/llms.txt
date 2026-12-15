@@ -4,15 +4,15 @@
 
 ## AI integration
 
-- [account.arito integration setup](https://account.releasekit.example.com/docs/integrations/setup.md): Canonical setup, scopes, authorization, API transport, and verification steps.
-- [Live tool catalog](https://account.releasekit.example.com/integration/v1/tools/list): Current input schemas for every account and service tool.
-- [Remote MCP server](https://account.releasekit.example.com/mcp): Canonical Remote MCP endpoint with automatic OAuth discovery.
+- [ReleaseKit integration setup](https://releasekit.app/docs/integrations/setup.md): Canonical setup, scopes, authorization, API transport, and verification steps.
+- [Live tool catalog](https://releasekit.app/integration/v1/tools/list): Current input schemas for every account and service tool.
+- [Remote MCP server](https://releasekit.app/mcp): Canonical Remote MCP endpoint with automatic OAuth discovery.
 - [banner setup](https://banner.releasekit.example.com/docs/mcp/setup.md): banner-specific namespace and permission notes.
 - [Public JSON specification](https://banner.releasekit.example.com/docs/public-json.md): Response structure, ordering, errors, rate limits, CORS, caching, destination URL handling, and game integration examples for public banner JSON.
 
 ## Safety
 
-- Circle and work permissions from account.arito control every read, create, update, and delete operation.
+- Circle and work permissions from ReleaseKit control every read, create, update, and delete operation.
 - Use the `banner_*` namespace for banner operations.
 - Work languages and the primary language are managed by `set_work_languages`.
 - Banner variants with `useDefaultContent: true` stay synchronized with the work's primary-language content; direct variants use `false` and provide their own destination and media.

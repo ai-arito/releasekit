@@ -17,7 +17,7 @@ export type IntegrationSetupMarkdownInput = {
 
 export function integrationSetupMarkdown(input: IntegrationSetupMarkdownInput): string {
   const configuration = {
-    service: "account.arito",
+    service: "ReleaseKit",
     mode: input.mode,
     clientId: input.clientId,
     circleId: input.circleId,
@@ -50,7 +50,7 @@ export function integrationSetupMarkdown(input: IntegrationSetupMarkdownInput): 
     ];
 
   return [
-    "# account.arito 外部連携セットアップ",
+    "# ReleaseKit 外部連携セットアップ",
     "",
     "このファイルをAIコーディングエージェントへ渡し、次の構成どおりに外部連携をセットアップしてください。",
     "",

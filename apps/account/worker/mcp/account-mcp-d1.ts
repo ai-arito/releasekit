@@ -39,7 +39,7 @@ async function legacyProjector(protocol: string, initialization: unknown, existi
   server: Server; initialized: JSONRPCMessage; dispatch: (request: JSONRPCRequest) => Promise<JSONRPCMessage>;
   encode: (request: JSONRPCRequest, response: JSONRPCMessage) => Promise<JSONRPCMessage>;
 }> {
-  const server = existingServer ?? new Server({ name: "account.arito", version: "3.0.0" }, { capabilities: { tools: {} } });
+  const server = existingServer ?? new Server({ name: "ReleaseKit", version: "3.0.0" }, { capabilities: { tools: {} } });
   const pending = new Map<string, (message: JSONRPCMessage) => void>();
   const transport: Transport = {
     async start() {}, async close() {},

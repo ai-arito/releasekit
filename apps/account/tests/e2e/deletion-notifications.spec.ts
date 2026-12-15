@@ -191,7 +191,7 @@ test('circle.deleted and work.deleted outbox rows include clip, deliver to CLIP 
         compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
         bindings: {
           ...builtVars,
-          APP_ORIGIN: 'https://account.releasekit.example.com',
+          APP_ORIGIN: 'https://releasekit.app',
           INTENT_NAVIGATION_ENABLED: 'false',
         },
         kvNamespaces: { OAUTH_KV: 'oauth-kv' },
@@ -412,7 +412,7 @@ test('circle.deleted and work.deleted outbox rows include clip, deliver to CLIP 
     const li1D1 = await mf.getD1Database('LI1_DB');
     const clipD1 = await mf.getD1Database('CLIP_DB');
 
-    const origin = 'https://account.releasekit.example.com';
+    const origin = 'https://releasekit.app';
     const headers = {
       Origin: origin,
       Cookie: `__Host-account_session=${rawSessionToken}`,

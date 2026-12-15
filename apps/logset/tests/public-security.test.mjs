@@ -113,7 +113,7 @@ test("Public changelog excludes hidden update types and does not leak future pub
         },
         bindings: {
           APP_ORIGIN: "https://logset.releasekit.example.com",
-          ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+          ACCOUNT_ORIGIN: "https://releasekit.app",
           SSO_CLIENT_ID: "logset",
           SESSION_TTL_DAYS: "30",
         },
@@ -273,7 +273,7 @@ test("Account Hub workScoped compatibility, cross-tenant oracle protection, and 
         },
         bindings: {
           APP_ORIGIN: "https://logset.releasekit.example.com",
-          ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+          ACCOUNT_ORIGIN: "https://releasekit.app",
           SSO_CLIENT_ID: "logset",
           SESSION_TTL_DAYS: "30",
         },
@@ -577,7 +577,7 @@ test("BannerWorker /public/v2/media enforces circle active works, excluded_work_
         bindings: {
           APP_ORIGIN: "https://banner.releasekit.example.com",
           LOGSET_PUBLIC_ORIGIN: "https://logset.releasekit.example.com",
-          ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+          ACCOUNT_ORIGIN: "https://releasekit.app",
           REDIRECT_APP_TO_ACCOUNT: "true",
           SSO_CLIENT_ID: "banner",
           SESSION_TTL_DAYS: "30",

@@ -34,7 +34,6 @@ import { recordIntegrationClientUse } from "../core/oauth-grants";
 import type { Bindings } from "../types";
 import { d1LegacyMcpHandler } from "./account-mcp-d1";
 
-export const ACCOUNT_MCP_RESOURCE = `${ACCOUNT_ORIGIN}/mcp`;
 const MCP_BODY_MAX_BYTES = 14 * 1024 * 1024;
 const MAX_TOOL_INPUT_ELEMENTS = 10_000;
 
@@ -130,7 +129,7 @@ function confirmationResult(
 }
 
 export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, legacyProjectionServer?: Server): Server {
-  const server = new Server({ name: "account.arito", version: "3.0.0" }, {
+  const server = new Server({ name: "ReleaseKit", version: "3.0.0" }, {
     capabilities: { tools: {} },
     inputRequired: { roundTimeoutMs: 10 * 60_000 },
   });
@@ -285,7 +284,7 @@ export class AccountMcpApiHandler extends WorkerEntrypoint<Bindings, AccountMcpG
         token: "validated-by-workers-oauth-provider",
         clientId: props.clientId,
         scopes: props.scopes,
-        resource: new URL(ACCOUNT_MCP_RESOURCE),
+        resource: new URL("/mcp", ACCOUNT_ORIGIN),
       },
     });
   }

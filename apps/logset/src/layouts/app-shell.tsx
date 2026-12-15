@@ -6,7 +6,7 @@ import {
   SearchButton, CommandPalette, ServiceGlyph, useCommandPalette, useNavigationGuard,
   type OnboardingStep, type PaletteItem, type PaletteAiAvailability, type SidebarDocItem,
 } from '@service-arito/ui';
-import { contextSearch, settingsHref } from '@service-arito/brand';
+import { ACCOUNT_ORIGIN, contextSearch, settingsHref } from '@service-arito/brand';
 import { supportHref, type SettingsScreenId } from '@service-arito/brand/contracts';
 import { intentStatusSchema, intentRequestSchema, intentResultSchema, intentSelectionSchema, paletteSearchRequestSchema, paletteSearchResponseSchema } from '../../shared/cross-service';
 import { WorkTabs } from '../components/service-navigation';
@@ -156,7 +156,7 @@ function Shell() {
       id: `ai:${screenId}`, group: 'screens', title: screenLabels[screenId], icon: <ServiceGlyph icon="account" size={20} />,
       onSelect: async () => {
         const selection = await sharedApi(`/intent/${result.requestId}/select`, intentSelectionSchema, { method: 'POST', ...jsonBody({ screenId, ...target }) });
-        openHref(`https://account.releasekit.example.com${selection.path}`);
+        openHref(`${ACCOUNT_ORIGIN}${selection.path}`);
       },
     })) };
   }
@@ -177,8 +177,8 @@ function Shell() {
       developerMode={snapshot.account.developerMode}
       supportHref={supportHref('logset')}
       onFeedback={feedbackAvailable() ? () => setFeedbackOpen(true) : undefined}
-      termsHref="https://account.releasekit.example.com/terms/logset"
-      privacyHref="https://account.releasekit.example.com/privacy/logset"
+      termsHref={`${ACCOUNT_ORIGIN}/terms/logset`}
+      privacyHref={`${ACCOUNT_ORIGIN}/privacy/logset`}
     />
   );
   const workspaceSwitcher = <WorkspaceSwitcher circles={snapshot.circles.filter(circle => circle.permissions.includes('logset.view')).map(circle => ({ id: circle.id, name: circle.name, iconUrl: circle.iconUrl, roleLabel: circle.role === 'owner' ? 'オーナー' : circle.role === 'admin' ? '管理者' : undefined }))} works={selection.works.map(work => ({ id: work.id, circleId: work.circle.id, name: work.name, iconUrl: work.iconUrl }))} value={saved} onSelect={selectWorkspace} error={contextError} onRetry={() => void refreshContext()} requiredWork managementHref={settingsHref('/app', context, 'logset', returnTo)} />;

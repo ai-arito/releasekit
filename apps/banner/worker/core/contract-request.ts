@@ -77,7 +77,7 @@ const messages: Record<number, string> = {
   422: "入力内容を確認してください。",
   429: "時間をおいて再試行してください。",
   500: "処理を完了できませんでした。",
-  503: "account.aritoへ接続できませんでした。",
+  503: "ReleaseKitへ接続できませんでした。",
 };
 const commonErrorStatuses: Readonly<Record<string, ApiError["status"]>> = {
   UNAUTHORIZED: 401,
@@ -134,7 +134,7 @@ export async function contractRequest<T>(
         new ApiError(
           503,
           "SERVICE_UNAVAILABLE",
-          "account.aritoへ接続できませんでした。",
+          "ReleaseKitへ接続できませんでした。",
         ),
       );
     }, CROSS_SERVICE_LIMITS.timeoutMs);
@@ -163,7 +163,7 @@ export async function contractRequest<T>(
           throw new ApiError(
             503,
             "INVALID_SERVICE_RESPONSE",
-            "account.aritoからの応答を確認できませんでした。",
+            "ReleaseKitからの応答を確認できませんでした。",
           );
         }
         if (!response.ok) {
@@ -182,7 +182,7 @@ export async function contractRequest<T>(
             throw new ApiError(
               503,
               "INVALID_SERVICE_RESPONSE",
-              "account.aritoからの応答を確認できませんでした。",
+              "ReleaseKitからの応答を確認できませんでした。",
             );
           const upstream = wrapped.data.error;
           const permitted = path.startsWith("/navigation/intent")
@@ -193,7 +193,7 @@ export async function contractRequest<T>(
             throw new ApiError(
               503,
               "INVALID_SERVICE_RESPONSE",
-              "account.aritoからの応答を確認できませんでした。",
+              "ReleaseKitからの応答を確認できませんでした。",
             );
           const code = upstream.code;
           const conflict =
@@ -238,7 +238,7 @@ export async function contractRequest<T>(
           throw new ApiError(
             503,
             "INVALID_SERVICE_RESPONSE",
-            "account.aritoからの応答を確認できませんでした。",
+            "ReleaseKitからの応答を確認できませんでした。",
           );
         return parsed.data.data;
       })(),
@@ -248,7 +248,7 @@ export async function contractRequest<T>(
     throw new ApiError(
       503,
       "SERVICE_UNAVAILABLE",
-      "account.aritoへ接続できませんでした。",
+      "ReleaseKitへ接続できませんでした。",
     );
   } finally {
     clearTimeout(timeout!);

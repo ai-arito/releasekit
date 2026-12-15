@@ -373,7 +373,7 @@ export function useBannerWorkspace() {
   const selectedTarget = resolution?.target ?? null;
   const context = selectedTarget ? targetContext(selectedTarget) : null;
   function accountHref(path: "/app" | "/app/account" | "/app/account/profile" | "/app/account/security" | "/app/account/integrations") {
-    if (!context) return "https://account.releasekit.example.com/app/circles";
+    if (!context) return "https://releasekit.app/app/circles";
     const returnTo = new URL(
       location.pathname + contextSearch(context, "banner"),
       "https://banner.releasekit.example.com",

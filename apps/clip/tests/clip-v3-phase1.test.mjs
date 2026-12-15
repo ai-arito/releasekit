@@ -285,7 +285,7 @@ test("Unit: Game Crash Taxonomy (6 categories) + Grouping v3 + AI Prompt SEC-07 
   const worstPrompt = promptMod.buildAiSetupPrompt({
     circleName: "あ".repeat(60),
     projectName: "い".repeat(60),
-    mcpEndpoint: `https://account.releasekit.example.com/mcp/${"a".repeat(128)}`,
+    mcpEndpoint: `https://releasekit.app/mcp/${"a".repeat(128)}`,
   });
   const worstUrls = promptMod.buildAiLauncherUrls(worstPrompt);
   assert.ok(
@@ -550,7 +550,7 @@ test("Integration (Miniflare): D1 0004 preservation, gzip Envelope, Minidump, At
         },
         bindings: {
           APP_ORIGIN: "https://clip.releasekit.example.com",
-          ACCOUNT_ORIGIN: "https://account.releasekit.example.com",
+          ACCOUNT_ORIGIN: "https://releasekit.app",
           SSO_CLIENT_ID: "clip",
           SESSION_TTL_DAYS: "30",
           TOKEN_ENCRYPTION_KEY,

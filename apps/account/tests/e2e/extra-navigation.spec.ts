@@ -257,7 +257,7 @@ test('SidebarSwitchButton renders at bottom of SidebarFooter across desktop, col
   await mobilePage.getByRole('button', { name: 'メニューを開く', exact: true }).click();
   const mobileSwitch = mobilePage.locator('.sidebar .sidefoot .sidefoot__switch');
   await expect(mobileSwitch).toBeVisible();
-  await expect(mobileSwitch).toHaveAttribute('href', 'https://account.releasekit.example.com/');
+  await expect(mobileSwitch).toHaveAttribute('href', 'https://releasekit.app/');
   await expect(mobileSwitch).toContainText('ReleaseKit');
   const mobileBox = await mobileSwitch.boundingBox();
   expect(mobileBox?.height ?? 0).toBeGreaterThanOrEqual(44);

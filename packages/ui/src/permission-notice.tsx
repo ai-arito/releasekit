@@ -7,7 +7,7 @@ export type PermissionNoticeProps = {
   circleName?: string;
   /** 現在の役割ラベル（例: "メンバー"）。任意。 */
   roleLabel?: string;
-  /** account.releasekit.example.com の権限確認・管理画面 URL（settingsHref 経由で returnTo 付きを推奨） */
+  /** ReleaseKit の権限確認・管理画面 URL（settingsHref 経由で returnTo 付きを推奨） */
   manageHref?: string;
   /** リンクラベル。既定: "権限を確認"（管理権限がある場合は "メンバーと権限を管理" 等を上書き可） */
   manageLabel?: string;
