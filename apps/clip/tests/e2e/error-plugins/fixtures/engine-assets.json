@@ -1,0 +1,62 @@
+[
+  {
+    "file": "graphics.js",
+    "url": "https://developer.rpgmakerweb.com/rpg-maker-mz/Graphics.js.html",
+    "format": "jsdoc-source",
+    "sha256": "de8316b39ca46a14905af45a62eb08443886da4981358badd816b58e0763d04c"
+  },
+  {
+    "file": "jquery.js",
+    "url": "https://raw.githubusercontent.com/ShikemokuMK/tyranoscript/4868f30bca2d9bfdfd8239d9d1471e0ce7381730/tyrano/libs/jquery-3.6.0.min.js",
+    "format": "js",
+    "sha256": "ff1523fb7389539c84c65aba19260648793bb4f5e29329d2ee8804bc37a3fe6e"
+  },
+  {
+    "file": "kag.js",
+    "url": "https://raw.githubusercontent.com/ShikemokuMK/tyranoscript/4868f30bca2d9bfdfd8239d9d1471e0ce7381730/tyrano/plugins/kag/kag.js",
+    "format": "js",
+    "sha256": "7fd85a963ab22ddd50dbc651e1fd257fffda9290ee88356686428a6ebf49c904"
+  },
+  {
+    "file": "pixi.js",
+    "url": "https://raw.githubusercontent.com/stak/rmmz-corescript/bf0acba03d82bf92b1e8b848edbc19f330cff417/libs/pixi.js",
+    "format": "js",
+    "sha256": "fa29078deba67f80fcaefd617ca11a0f3b4f351bebc10c64c06b7d96233bdb04"
+  },
+  {
+    "file": "rmmz_core.js",
+    "url": "https://raw.githubusercontent.com/stak/rmmz-corescript/bf0acba03d82bf92b1e8b848edbc19f330cff417/rmmz_core.js",
+    "format": "js",
+    "sha256": "225e174375b8c3b53ca032a17e2c6655e30ec99db002fb852195dcc389125549"
+  },
+  {
+    "file": "rmmz_managers.js",
+    "url": "https://raw.githubusercontent.com/stak/rmmz-corescript/bf0acba03d82bf92b1e8b848edbc19f330cff417/rmmz_managers.js",
+    "format": "js",
+    "sha256": "ea97adbdb633405d49f16a3bb3f25b275bdf88fdad67708775caa88b1dc916b6"
+  },
+  {
+    "file": "tag-ext.js",
+    "url": "https://raw.githubusercontent.com/ShikemokuMK/tyranoscript/4868f30bca2d9bfdfd8239d9d1471e0ce7381730/tyrano/plugins/kag/kag.tag_ext.js",
+    "format": "js",
+    "sha256": "6ce038a78adbae619249ae979596afff5c572b9af7fd5972f6ce56bb260537bc"
+  },
+  {
+    "file": "tag-system.js",
+    "url": "https://raw.githubusercontent.com/ShikemokuMK/tyranoscript/4868f30bca2d9bfdfd8239d9d1471e0ce7381730/tyrano/plugins/kag/kag.tag_system.js",
+    "format": "js",
+    "sha256": "173f25da2c6fd7c7bf1d9356d4027f9de6449b4e421ce469761cdfc431907092"
+  },
+  {
+    "file": "tag.js",
+    "url": "https://raw.githubusercontent.com/ShikemokuMK/tyranoscript/4868f30bca2d9bfdfd8239d9d1471e0ce7381730/tyrano/plugins/kag/kag.tag.js",
+    "format": "js",
+    "sha256": "0334a33bafd6b0a8f95b531b1343b3f6249ab147ba71c3f31ad3f0591002c52a"
+  },
+  {
+    "file": "utils.js",
+    "url": "https://developer.rpgmakerweb.com/rpg-maker-mz/Utils.js.html",
+    "format": "jsdoc-source",
+    "sha256": "78612e624b43ba1cbdb3af010dfff7a2b5f8b27582edb9a3404312281ed3ab66"
+  }
+]

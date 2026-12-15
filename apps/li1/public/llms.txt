@@ -1,0 +1,17 @@
+# li1.arito
+
+> li1.arito creates fixed links.releasekit.example.com URLs whose destinations can be changed without changing the public URL.
+
+## AI integration
+
+- [account.arito integration setup](https://account.releasekit.example.com/docs/integrations/setup.md): Canonical setup, scopes, authorization, API transport, and verification steps.
+- [Live tool catalog](https://account.releasekit.example.com/integration/v1/tools/list): Current input schemas for every account and service tool.
+- [Remote MCP server](https://account.releasekit.example.com/mcp): Canonical Remote MCP endpoint with automatic OAuth discovery.
+- [li1 setup](https://li1.releasekit.example.com/docs/mcp/setup.md): li1 tools (`li1_*`), inputs such as `forwardQuery` and `workId`, and permission notes (Japanese).
+
+## Safety
+
+- Circle permissions from account.arito control every read, create, update, and delete operation.
+- Use the `li1_*` namespace for fixed-link operations.
+- Treat `li1_delete_link` as destructive and obtain explicit confirmation before calling it.
+- Never place access tokens in source code, commits, logs, public documents, or AI conversation history.

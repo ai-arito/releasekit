@@ -1,0 +1,55 @@
+{
+  "name": "@ai-arito/releasekit",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ai-arito/releasekit"
+  },
+  "homepage": "https://github.com/ai-arito/releasekit#readme",
+  "bugs": {
+    "url": "https://github.com/ai-arito/releasekit/issues"
+  },
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:shared": "npm run build -w @service-arito/brand && npm run build -w @service-arito/ui",
+    "shared:check": "node scripts/shared-ui.mjs check",
+    "shared:update": "npm run build:shared && node scripts/shared-ui.mjs write",
+    "shared:pack": "npm run build:shared && node scripts/shared-ui.mjs pack",
+    "typecheck:account": "npm run build:shared && npm run typecheck -w @arito/account",
+    "typecheck:li1": "npm run build:shared && npm run typecheck -w @arito/li1",
+    "typecheck:banner": "npm run build:shared && npm run typecheck -w @arito/banner",
+    "typecheck:logset": "npm run build:shared && npm run typecheck -w @arito/logset",
+    "typecheck:clip": "npm run build:shared && npm run typecheck -w @arito/clip",
+    "typecheck:all": "npm run build:shared && npm run shared:check && npm run typecheck -w @arito/account && npm run typecheck -w @arito/li1 && npm run typecheck -w @arito/banner && npm run typecheck -w @arito/logset && npm run typecheck -w @arito/clip",
+    "build:account": "npm run build:shared && npm run shared:check && npm run build -w @arito/account",
+    "build:li1": "npm run build:shared && npm run shared:check && npm run build -w @arito/li1",
+    "build:banner": "npm run build:shared && npm run shared:check && npm run build -w @arito/banner",
+    "build:logset": "npm run build:shared && npm run shared:check && npm run build -w @arito/logset",
+    "build:clip": "npm run build:shared && npm run shared:check && npm run build -w @arito/clip",
+    "build:all": "npm run build:shared && npm run shared:check && npm run build -w @arito/account && npm run build -w @arito/li1 && npm run build -w @arito/banner && npm run build -w @arito/logset && npm run build -w @arito/clip",
+    "deploy:check:account": "npm run build:shared && npm run shared:check && npm run deploy:check -w @arito/account",
+    "deploy:check:li1": "npm run build:shared && npm run shared:check && npm run deploy:check -w @arito/li1",
+    "deploy:check:banner": "npm run build:shared && npm run shared:check && npm run deploy:check -w @arito/banner",
+    "deploy:check:logset": "npm run build:shared && npm run shared:check && npm run deploy:check -w @arito/logset",
+    "deploy:check:clip": "npm run build:shared && npm run shared:check && npm run deploy:check -w @arito/clip",
+    "deploy:check:all": "npm run deploy:check:account && npm run deploy:check:li1 && npm run deploy:check:banner && npm run deploy:check:logset && npm run deploy:check:clip",
+    "preshared:check": "npm run build:shared"
+  },
+  "overrides": {
+    "sharp": "0.35.5",
+    "@cloudflare/vitest-pool-workers": {
+      "miniflare": "5.20261201.0-beta",
+      "wrangler": "^4.171.0",
+      "zod": "^4.6.7"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

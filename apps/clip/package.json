@@ -1,0 +1,54 @@
+{
+  "name": "@arito/clip",
+  "version": "3.8.6",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run cf-typegen && tsc --noEmit && npm run build:client",
+    "build:client": "vite build",
+    "preview": "vite preview",
+    "deploy": "npm run build && wrangler deploy",
+    "deploy:check": "npm run build && wrangler deploy --dry-run",
+    "cf-typegen": "wrangler types",
+    "db:migrate:local": "wrangler d1 migrations apply releasekit-clip --local",
+    "db:migrate:remote": "wrangler d1 migrations apply releasekit-clip --remote",
+    "typecheck": "npm run cf-typegen && tsc --noEmit",
+    "test:e2e": "node --test tests/e2e/error-plugins/collector.test.mjs",
+    "test:e2e:app": "node --test tests/e2e/app.test.mjs"
+  },
+  "dependencies": {
+    "@cloudflare/containers": "^0.3.7",
+    "@fontsource-variable/inter": "^5.3.1",
+    "@phosphor-icons/react": "2.1.10",
+    "@sentry/cloudflare": "^11.23.0",
+    "@sentry/react": "^11.23.0",
+    "@service-arito/brand": "5.2.1",
+    "@service-arito/clip-core": "0.1.0",
+    "@service-arito/ui": "7.9.1",
+    "hono": "^4.13.23",
+    "modern-screenshot": "^4.7.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.72.1",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "esbuild": "^0.28.2",
+    "miniflare": "5.20261201.0-beta",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.171.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

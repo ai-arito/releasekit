@@ -1,0 +1,5 @@
+Contact: mailto:support@releasekit.app
+Expires: 2027-10-01T00:00:00Z
+Preferred-Languages: ja, en
+Canonical: https://account.releasekit.example.com/.well-known/security.txt
+Canonical: https://account.releasekit.example.com/security.txt

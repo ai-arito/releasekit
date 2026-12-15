@@ -1,0 +1,367 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { Locator, Page } from '@playwright/test';
+import { expect, openTestDatabase, seedWorkPages, test } from './support/fixtures';
+
+function withTable<T>(table: Parameters<typeof openTestDatabase>[0], run: (db: ReturnType<typeof openTestDatabase>) => T) {
+  const db = openTestDatabase(table);
+  try {
+    return run(db);
+  } finally {
+    db.close();
+  }
+}
+
+// 既定の1作品・1メンバーに52件を足し、次ページの末尾だけにサービスデータを置く。
+function seedPages(circleId: string) {
+  const now = Date.now();
+  const last = randomUUID();
+  withTable('circle_members', db => {
+    const work = db.prepare("INSERT INTO works(id,circle_id,name,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)");
+    const user = db.prepare("INSERT INTO users(id,email,email_verified_at,display_name,theme,status,webauthn_user_id,created_at,updated_at) VALUES(?,?,?,?,'dark','active',?,?,?)");
+    const member = db.prepare("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'member',?)");
+    for (let i = 0; i < 52; i++) {
+      const id = i === 51 ? last : randomUUID();
+      const name = 'Work' + String(i).padStart(2, '0');
+      work.run(id, circleId, name, now, now);
+      user.run(id, id + '@example.test', now, name, id, now, now);
+      member.run(circleId, id, now);
+    }
+  });
+  return last;
+}
+
+function seedServices(circleId: string, workId: string) {
+  const now = Date.now();
+  const later = now + 600_000;
+  withTable('links', db => {
+    db.prepare(`INSERT INTO links(id,code,circle_id,destination_url,created_by_user_id,created_at,updated_at,work_id)
+      VALUES(?,?,?,'https://example.invalid',?,?,?,?)`)
+      .run(randomUUID(), randomUUID().slice(0, 7), circleId, workId, now, now, workId);
+  });
+  withTable('changelog_outputs', db => {
+    const output = randomUUID();
+    const hash = createHash('sha256').update(JSON.stringify({ circleId, workId, primaryLocale: 'ja', locales: ['ja'] })).digest('hex');
+    db.prepare(`INSERT INTO work_language_receipts
+      (work_id,circle_id,revision,operation_id,primary_locale,locales_json,payload_hash,write_active,applied_at)
+      VALUES(?,?,0,NULL,'ja','["ja"]',?,1,?)`).run(workId, circleId, hash, now);
+    db.prepare(`INSERT INTO changelog_outputs
+      (id,public_id,circle_id,circle_name,work_id,work_name,name,primary_locale,enabled_locales_json,created_by_user_id,created_at,updated_at)
+      VALUES(?,?,?,'Test',?,'Work51','Work51','ja','["ja"]',?,?,?)`)
+      .run(output, randomUUID().replaceAll('-', '').slice(0, 16), circleId, workId, workId, now, now);
+    db.prepare('UPDATE work_language_receipts SET write_active=0 WHERE work_id=?').run(workId);
+    db.prepare(`INSERT INTO changelog_entries(id,output_id,version,published_at,created_by_user_id,updated_by_user_id,created_at,updated_at)
+      VALUES(?,?,'9.1',?,?,?,?,?)`).run(randomUUID(), output, later, workId, workId, now, now);
+  });
+  withTable('banners', db => {
+    const banner = randomUUID();
+    db.prepare(`INSERT INTO banners(id,scope,circle_id,work_id,priority,starts_at,created_by_user_id,created_at,updated_at)
+      VALUES(?,'work',?,?,1,?,?,?,?)`).run(banner, circleId, workId, later, workId, now, now);
+    db.prepare(`INSERT INTO banner_variants
+      (banner_id,locale,use_default_content,destination_url,media_key,media_type,content_type,file_name,byte_size,created_at,updated_at)
+      VALUES(?,'ja',0,'https://example.invalid',?,'image','image/png','test.png',1,?,?)`).run(banner, banner, now, now);
+  });
+  withTable('error_issues', db => {
+    db.prepare(`INSERT INTO error_issues
+      (id,circle_id,project_id,fingerprint,engine,error_name,message,title,first_seen_at,last_seen_at,created_at,updated_at)
+      VALUES(?,?,?,?,'godot','Error','test','test',?,?,?,?)`).run(randomUUID(), circleId, workId, workId, now, now, now, now);
+  });
+}
+
+test('作品とメンバーの50件境界、CSV招待、全作品の集計と予約', async ({ page, account }, info) => {
+  const { circleId } = account;
+  const last = seedPages(circleId);
+  seedServices(circleId, last);
+  const path = '/app/circles/' + circleId;
+  const requests: number[] = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/work-summary')) requests.push(request.postDataJSON().targets.length);
+  });
+  const next = page.getByRole('button', { name: '次のページ' });
+  await page.goto(path + '/works');
+  await expect(page.locator('a.row[href*="/works/"]')).toHaveCount(50);
+  await next.click();
+  await expect(page.getByText('Work51', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '前のページ' }).click();
+  await expect(page.getByText('Work00', { exact: true })).toBeVisible();
+
+  await page.goto(path + '/members');
+  await expect(page.locator('tbody tr')).toHaveCount(50);
+  await page.getByRole('button', { name: 'メンバーを招待' }).click();
+  await page.getByText('CSVで一括', { exact: true }).click();
+  await page.locator('input[type=file][accept*="csv"]').setInputFiles({
+    name: 'sample.csv', mimeType: 'text/csv', buffer: Buffer.from('email\n' + last + '@example.test\nnew@example.test'),
+  });
+  await expect(page.getByText(/すでにメンバーの1人には送りません/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await next.click();
+  await expect(page.locator('tbody tr')).toHaveCount(3);
+  await expect(page.getByText('Work51', { exact: true })).toBeVisible();
+
+  for (const url of [path, '/app']) {
+    await page.goto(url);
+    const tiles = page.locator('.work-tile');
+    await expect(tiles).toHaveCount(50);
+    const tools = page.locator('.overview-tools');
+    await expect(tools.locator('a[href*="/app/links"]')).toContainText('1件');
+    await expect(tools.locator('a[href*="/app/banners"]')).toContainText('予約 1');
+    await expect(tools).toContainText('予約作品 1件');
+    await expect(tools).toContainText('要確認 1');
+    const schedules = page.locator('[aria-label="直近の予約一覧"] li');
+    await expect(schedules).toHaveCount(2);
+    await expect(schedules.first()).toContainText('Work51');
+    await expect(schedules.last()).toContainText('v9.1');
+    await next.click();
+    await expect(tiles).toHaveCount(3);
+    await expect(tiles.last()).toContainText('Work51');
+    await expect(tiles.locator('[aria-busy=true]')).toHaveCount(0);
+  }
+  expect(requests).toEqual(expect.arrayContaining([50, 3]));
+  expect(Math.max(...requests)).toBe(50);
+
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto(path + '/works');
+  await next.scrollIntoViewIfNeeded();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await page.screenshot({ path: info.outputPath('page1.png') });
+  await next.click();
+  const end = page.getByText('Work51', { exact: true });
+  await expect(end).toBeVisible();
+  await page.screenshot({ path: info.outputPath('page2.png') });
+  await end.click();
+  await expect(page.locator('.service-cards')).toContainText('9.1');
+});
+
+test('従来の全件取得、ページ範囲と閲覧権限、サービス別集計の非表示', async ({ page, account }) => {
+  const { circleId } = account;
+  const last = seedPages(circleId);
+  seedServices(circleId, last);
+  type ListResult = { total: number; items: unknown[] };
+  const get = <T = unknown>(path: string) => page.evaluate(async path => {
+    const response = await fetch('/api/v1/circles/' + path);
+    return { status: response.status, data: (await response.json() as { data: T }).data };
+  }, path);
+  for (const resource of ['works', 'members']) {
+    const path = circleId + '/' + resource;
+    const all = (await get(path)).data;
+    expect(all).toHaveLength(53);
+    const first = (await get<ListResult>(path + '?offset=0')).data;
+    const second = (await get<ListResult>(path + '?offset=50')).data;
+    expect(first.total).toBe(53);
+    expect(first.items).toHaveLength(50);
+    expect([...first.items, ...second.items]).toEqual(all);
+    expect((await get(path + '?offset=-1')).status).toBe(400);
+  }
+  expect((await get(randomUUID() + '/overview')).status).toBe(404);
+  const userId = withTable('circle_members', db => {
+    const owner = db.prepare("SELECT user_id FROM circle_members WHERE circle_id=? AND role='owner'").get(circleId);
+    if (typeof owner?.user_id !== 'string') throw new Error('オーナーが見つかりません');
+    db.prepare("UPDATE circle_members SET role='admin' WHERE circle_id=? AND user_id=?").run(circleId, last);
+    db.prepare("UPDATE circle_members SET role='member' WHERE circle_id=? AND user_id=?").run(circleId, owner.user_id);
+    return owner.user_id;
+  });
+  for (const route of ['overview', 'works?offset=0', 'work-names?id=' + last, 'members?offset=0']) {
+    expect((await get(circleId + '/' + route)).status).toBe(403);
+  }
+  withTable('permission_groups', db => {
+    const group = randomUUID();
+    const now = Date.now();
+    db.prepare(`INSERT INTO permission_groups(id,circle_id,name,description,is_default,is_system,created_at,updated_at)
+      VALUES(?,?,'Work list','',0,0,?,?)`).run(group, circleId, now, now);
+    for (const permission of ['circle.view', 'work.view', 'member.view']) {
+      db.prepare('INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,?)').run(group, permission);
+    }
+    db.prepare('INSERT INTO member_permission_groups(circle_id,user_id,group_id,assigned_at) VALUES(?,?,?,?)')
+      .run(circleId, userId, group, now);
+  });
+  const limited = await get<Record<'li1' | 'logset' | 'banner' | 'clip', { status: string }> & { schedules: unknown[] }>(circleId + '/overview');
+  expect(limited.status).toBe(200);
+  for (const service of ['li1', 'logset', 'banner', 'clip'] as const) expect(limited.data[service].status).toBe('forbidden');
+  expect(limited.data.schedules).toEqual([]);
+  const members = (await get<{ items: { id: string; email: string | null }[] }>(circleId + '/members?offset=50')).data.items;
+  expect(members).toHaveLength(3);
+  for (const member of members) if (member.id !== userId) expect(member.email).toBeNull();
+});
+
+async function tabTo(page: Page, target: Locator) {
+  for (let i = 0; i < 75; i++) {
+    if (await target.evaluate(button => button === document.activeElement)) return;
+    await page.keyboard.press('Tab');
+  }
+  await expect(target).toBeFocused();
+}
+
+test('作品切替は閉じたまま取得せず、読み込み行を制限し、末尾作品をキーボードで選択・再表示できる', async ({ page, account }, info) => {
+  const { circleId } = account;
+  const last = seedPages(circleId);
+  const offsets: string[] = [];
+  const url = '**/api/v1/circles/' + circleId + '/works?offset=*';
+  let resume!: () => void;
+  const hold = new Promise<void>(resolve => { resume = resolve; });
+  await page.route(url, async route => {
+    offsets.push(new URL(route.request().url()).searchParams.get('offset') ?? '');
+    if (offsets.length === 1) await hold;
+    await route.continue();
+  });
+  await page.goto('/app/circles/' + circleId + '/members');
+  const trigger = page.getByRole('button', { name: /作業対象を切り替える/ }).first();
+  const column = page.locator('.wsp__col[aria-label="作品"]:visible');
+  const panel = page.locator('.wsp__cols');
+  await expect(page.locator('tbody tr')).toHaveCount(50);
+  await expect(panel).toHaveCount(0);
+  expect(offsets).toEqual([]);
+  try {
+    await trigger.press('Enter');
+    await expect(column.locator('span.opt[aria-hidden=true]')).toHaveCount(11);
+    await page.screenshot({ path: info.outputPath('loading.png') });
+    await page.keyboard.press('Escape');
+    await expect(panel).toHaveCount(0);
+    expect(offsets).toEqual(['0']);
+  } finally {
+    resume();
+  }
+
+  for (const reopen of [false, true]) {
+    await trigger.press('Enter');
+    const next = column.getByRole('button', { name: '次のページ' });
+    await expect(next).toBeVisible();
+    await tabTo(page, next);
+    await page.keyboard.press('Enter');
+    const end = column.locator('button.opt').filter({ hasText: 'Work51' });
+    await expect(end).toHaveAttribute('aria-pressed', String(reopen));
+    await tabTo(page, end);
+    await page.screenshot({ path: info.outputPath(reopen ? 'reopen.png' : 'last.png') });
+    if (reopen) {
+      await page.keyboard.press('Escape');
+      break;
+    }
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(new RegExp('/works/' + last));
+    await expect(trigger).toContainText('Work51');
+    await page.reload();
+    await expect(trigger).toContainText('Work51');
+    await expect(panel).toHaveCount(0);
+  }
+  await expect(panel).toHaveCount(0);
+  expect(offsets).toEqual(['0', '0', '50', '0', '50']);
+});
+
+test('API 連携は編集時だけ作品をページ取得し、限定範囲と全作品を再読込できる', async ({ page, account }, info) => {
+  const { circleId } = account;
+  seedPages(circleId);
+  const path = '/api/v1/circles/' + circleId;
+  const pages: string[] = [];
+  page.on('request', req => {
+    const url = new URL(req.url());
+    if (url.pathname === path + '/works') pages.push(url.search);
+  });
+  await page.goto('/app/circles/' + circleId + '/integrations');
+  await expect(page.getByRole('heading', { name: 'API 連携はありません', exact: true })).toBeVisible();
+  expect(pages).toEqual([]);
+  await page.route('**/works?offset=0', route => route.fulfill({ status: 403, json: { error: { code: 'FORBIDDEN', message: '権限不足' } } }), { times: 1 });
+  await page.getByRole('button', { name: '連携を作成' }).first().click();
+  const dialog = page.getByRole('dialog');
+  const button = (name: string) => dialog.getByRole('button', { name, exact: true });
+  await expect(button('作成')).toBeDisabled();
+  await button('再試行').click();
+  await expect(dialog.locator('.integration-work')).toHaveCount(50);
+  await dialog.locator('input[name=name]').fill('ページ連携');
+  await button('作品を個別に選択').click();
+  const work = (name: string) => dialog.getByRole('checkbox', { name, exact: true });
+  await expect(work('UI 検証作品')).toBeChecked();
+  await work('UI 検証作品').press('Space');
+  await expect(button('作成')).toBeDisabled();
+  await work('UI 検証作品').press('Space');
+  await button('次のページ').click();
+  await work('Work51').press('Space');
+  await expect(work('Work51')).toBeChecked();
+  await button('前のページ').click();
+  await expect(work('UI 検証作品')).toBeChecked();
+  await button('次のページ').click();
+  await expect(work('Work51')).toBeChecked();
+  await dialog.screenshot({ path: info.outputPath('limited.png') });
+  await button('作成').click();
+  const row = page.locator('button.row').filter({ hasText: 'ページ連携' });
+  await expect(row).toBeVisible();
+  await page.reload();
+  await row.click();
+  await expect(dialog.locator('dd').filter({ hasText: 'Work51' })).toContainText('UI 検証作品');
+  expect(pages).toEqual(['?offset=0', '?offset=0', '?offset=50', '?offset=0', '?offset=50']);
+  await button('編集').click();
+  await expect(work('UI 検証作品')).toBeChecked();
+  await button('次のページ').click();
+  await expect(work('Work51')).toBeChecked();
+  await dialog.getByRole('radio', { name: 'すべての作品' }).check();
+  await button('保存').click();
+  await expect(dialog).toBeHidden();
+  await page.reload();
+  await row.click();
+  await expect(dialog.getByText('すべて', { exact: true })).toBeVisible();
+});
+
+test('サークル詳細は初期・保存・復帰時の権限を共有し、別IDの遅い応答を破棄する', async ({ page, account }, info) => {
+  const { circleId } = account;
+  const { otherId } = seedWorkPages(circleId);
+  const settings = (id: string) => '/app/circles/' + id + '/settings';
+  const detail = (id: string) => '/api/v1/circles/' + id;
+  const requests: string[] = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && [detail(circleId), detail(otherId)].includes(path)) requests.push(path);
+  });
+  await page.goto(settings(circleId));
+  const name = page.locator('#circle-name');
+  await expect(name).toHaveValue('UI 検証サークル');
+  expect(requests).toEqual([]);
+  await name.fill('保存後の名前');
+  let releaseFocus!: () => void;
+  const delayed = new Promise<void>(resolve => { releaseFocus = resolve; });
+  let captured = false;
+  await page.route('**/account/bootstrap?*', async route => {
+    const before = await route.fetch();
+    captured = true;
+    await delayed;
+    await route.fulfill({ response: before });
+  }, { times: 1 });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  try {
+    await expect.poll(() => captured).toBe(true);
+    await page.getByRole('form', { name: 'サークル設定' }).getByRole('button', { name: '保存' }).click();
+    await expect(page.getByText('保存しました。', { exact: true }).first()).toBeVisible();
+  } finally { releaseFocus(); }
+  await expect(page.getByRole('link', { name: '保存後の名前', exact: true }).first()).toBeVisible();
+  expect(requests).toEqual([]);
+
+  const go = (id: string) => page.evaluate(path => {
+    history.pushState(null, '', path);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, settings(id));
+  let resume!: () => void;
+  const held = new Promise<void>(resolve => { resume = resolve; });
+  await page.route('**' + detail(otherId), async route => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await go(otherId);
+    await expect.poll(() => requests.length).toBe(1);
+    await go(circleId);
+    await expect(name).toHaveValue('保存後の名前');
+  } finally { resume(); }
+  await page.waitForLoadState('networkidle');
+  await expect(name).toHaveValue('保存後の名前');
+  await go(otherId);
+  await expect(name).toHaveValue('切替先サークル');
+  expect(requests).toEqual([detail(otherId), detail(circleId), detail(otherId)]);
+  const otherAdmin = seedPages(otherId);
+  withTable('users', db => {
+    db.prepare("UPDATE circle_members SET role='admin' WHERE circle_id=? AND user_id=?").run(otherId, otherAdmin);
+    db.prepare("UPDATE circle_members SET role='member' WHERE circle_id=? AND role='owner'").run(otherId);
+  });
+  const refreshed = page.waitForResponse(response => response.url().includes('/account/bootstrap?'));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  expect((await refreshed).ok()).toBeTruthy();
+  await expect(name).toHaveCount(0);
+  await expect(page.getByText(/サークル設定の変更/).first()).toBeVisible();
+  await page.screenshot({ path: info.outputPath('revoked.png') });
+});

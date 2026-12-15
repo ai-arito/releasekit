@@ -1,0 +1,1005 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ReleaseKit Service Hub API",
+    "version": "3.1.0",
+    "description": "許可された権限と作品の範囲内でaccount、li1、banner、logset、clipを操作する単一ハブAPI"
+  },
+  "servers": [
+    {
+      "url": "https://account.releasekit.example.com"
+    }
+  ],
+  "paths": {
+    "/integration/v1/tools/list": {
+      "get": {
+        "summary": "現在利用できる全サービスのツールと入力スキーマを取得する",
+        "operationId": "listServiceHubTools",
+        "parameters": [
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "直前に受け取ったツールカタログのETag",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "バージョン付きの名前空間付きツールカタログ。ETagを再検証し、catalogVersion変更時は保存済み定義を全置換する",
+            "headers": {
+              "ETag": {
+                "description": "現在の完全なツールカタログを表す強いETag",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Account-Catalog-Version": {
+                "description": "レスポンス本文のcatalogVersionと同じ値",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "利用前の再検証を要求するキャッシュ方針",
+                "schema": {
+                  "type": "string",
+                  "const": "public, max-age=0, must-revalidate"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ToolCatalog"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "If-None-Matchで指定したツールカタログが現在も有効"
+          }
+        }
+      }
+    },
+    "/integration/authorize": {
+      "get": {
+        "summary": "ユーザーへ連携の許可を求める",
+        "operationId": "authorizeCircleIntegration",
+        "parameters": [
+          {
+            "name": "response_type",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "code"
+            }
+          },
+          {
+            "name": "client_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "redirect_uri",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 16,
+              "maxLength": 500
+            }
+          },
+          {
+            "name": "code_challenge",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 43,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "code_challenge_method",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "S256"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "許可画面"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidRequest"
+          }
+        }
+      }
+    },
+    "/integration/v1/token": {
+      "post": {
+        "summary": "アクセストークンを発行・更新する",
+        "operationId": "issueCircleIntegrationToken",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ClientCredentialsTokenRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AuthorizationCodeTokenRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RefreshTokenRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "サービス型はaccess tokenのみ。ユーザー許可型は毎回交換するrefresh tokenと初回交換から最大30日の残り秒数も返します。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          }
+        }
+      }
+    },
+    "/integration/v1/tools/call": {
+      "post": {
+        "summary": "許可された操作を実行する",
+        "operationId": "callCircleIntegrationTool",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolCall"
+              },
+              "examples": {
+                "listWorks": {
+                  "value": {
+                    "name": "list_circle_works",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000000"
+                    }
+                  }
+                },
+                "bulkCircleInvitations": {
+                  "value": {
+                    "name": "create_circle_invitations",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000000",
+                      "targetEmails": [
+                        "first@example.com",
+                        "second@example.com"
+                      ],
+                      "role": "member",
+                      "expiresInHours": 168,
+                      "maxUses": 1
+                    }
+                  }
+                },
+                "receiveClip": {
+                  "value": {
+                    "name": "clip_receive_clip",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "connectorId": "00000000-0000-4000-8000-000000000003",
+                      "externalId": "contact-001",
+                      "externalRevision": "1",
+                      "text": "お問い合わせ本文"
+                    }
+                  }
+                },
+                "getClip": {
+                  "value": {
+                    "name": "clip_get_clip",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "clipId": "00000000-0000-4000-8000-000000000004"
+                    }
+                  }
+                },
+                "getClipOriginal": {
+                  "value": {
+                    "name": "clip_get_clip_original",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "clipId": "00000000-0000-4000-8000-000000000004",
+                      "sourceRevision": 1
+                    }
+                  }
+                },
+                "countClips": {
+                  "value": {
+                    "name": "clip_count_clips",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002"
+                    }
+                  }
+                },
+                "createApiConnector": {
+                  "value": {
+                    "name": "clip_create_api_connector",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "connectorId": "00000000-0000-4000-8000-000000000003",
+                      "name": "API受付"
+                    }
+                  }
+                },
+                "grantTrial": {
+                  "value": {
+                    "name": "clip_grant_trial_entitlement",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "requestId": "00000000-0000-4000-8000-000000000005",
+                      "reason": "テスト利用"
+                    }
+                  }
+                },
+                "activateApiConnector": {
+                  "value": {
+                    "name": "clip_set_api_connector_status",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "connectorId": "00000000-0000-4000-8000-000000000003",
+                      "status": "active"
+                    }
+                  }
+                },
+                "listClips": {
+                  "value": {
+                    "name": "clip_list_clips",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "limit": 50
+                    }
+                  }
+                },
+                "listCases": {
+                  "value": {
+                    "name": "clip_list_cases",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "kind": "bug",
+                      "limit": 50
+                    }
+                  }
+                },
+                "caseMetrics": {
+                  "value": {
+                    "name": "clip_get_case_metrics",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "caseId": "00000000-0000-4000-8000-000000000004",
+                      "window": null
+                    }
+                  }
+                },
+                "caseDetails": {
+                  "value": {
+                    "name": "clip_get_case",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "caseId": "00000000-0000-4000-8000-000000000004"
+                    }
+                  }
+                },
+                "deliveryHistory": {
+                  "value": {
+                    "name": "clip_list_delivery_history",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "limit": 50
+                    }
+                  }
+                },
+                "deliveryDestinations": {
+                  "value": {
+                    "name": "clip_list_delivery_destinations",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "limit": 50
+                    }
+                  }
+                },
+                "deliveryAttemptHistory": {
+                  "value": {
+                    "name": "clip_list_delivery_attempt_history",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "attemptId": "00000000-0000-4000-8000-000000000004",
+                      "limit": 50
+                    }
+                  }
+                },
+                "pendingDeliveries": {
+                  "value": {
+                    "name": "clip_list_pending_deliveries",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "limit": 50
+                    }
+                  }
+                },
+                "deliveryRule": {
+                  "value": {
+                    "name": "clip_get_delivery_rule",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "ruleId": "00000000-0000-4000-8000-000000000004"
+                    }
+                  }
+                },
+                "deliverySchedule": {
+                  "value": {
+                    "name": "clip_preview_delivery_schedule",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "schedule": {
+                        "kind": "daily",
+                        "time": "09:00",
+                        "timeZone": "Asia/Tokyo"
+                      },
+                      "from": 1789980000000
+                    }
+                  }
+                },
+                "membershipPreview": {
+                  "value": {
+                    "name": "clip_preview_membership",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "itemId": "00000000-0000-4000-8000-000000000003",
+                      "expectedItemRevision": 1,
+                      "expectedMembershipRevision": null,
+                      "source": null,
+                      "target": {
+                        "caseId": "00000000-0000-4000-8000-000000000004",
+                        "expectedRevision": 1
+                      },
+                      "reason": "同じ質問の案件へまとめる"
+                    }
+                  }
+                },
+                "membershipHistory": {
+                  "value": {
+                    "name": "clip_list_membership_history",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "itemId": "00000000-0000-4000-8000-000000000003",
+                      "limit": 50
+                    }
+                  }
+                },
+                "listClipInputs": {
+                  "value": {
+                    "name": "clip_api_input_list",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002"
+                    }
+                  }
+                },
+                "inspectGoogleForm": {
+                  "value": {
+                    "name": "clip_forms_input_inspect",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "connectionId": "00000000-0000-4000-8000-000000000003",
+                      "formId": "EXAMPLE_FORM_ID"
+                    }
+                  }
+                },
+                "exportClipData": {
+                  "value": {
+                    "name": "clip_data_export",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "table": "clips",
+                      "afterRowId": 0
+                    }
+                  }
+                },
+                "previewMedia": {
+                  "value": {
+                    "name": "clip_media_preview",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "clipId": "00000000-0000-4000-8000-000000000004",
+                      "sourceRevision": 1,
+                      "assetId": "0000000000000000000000000000000000000000000000000000000000000000",
+                      "range": {
+                        "kind": "video",
+                        "startMs": 0,
+                        "endMs": 30000
+                      }
+                    }
+                  }
+                },
+                "previewUrgency": {
+                  "value": {
+                    "name": "clip_urgency_preview",
+                    "input": {
+                      "circleId": "00000000-0000-4000-8000-000000000001",
+                      "projectId": "00000000-0000-4000-8000-000000000002",
+                      "subject": "case",
+                      "subjectId": "00000000-0000-4000-8000-000000000005",
+                      "expectedRevision": 1,
+                      "value": "urgent",
+                      "reason": "手動で影響を確認したため"
+                    }
+                  }
+                },
+                "clipApiAttachmentPrepare": {
+                  "summary": "報告本文の受付後に添付アップロードURLを発行",
+                  "value": {
+                    "name": "clip_api_attachment_prepare",
+                    "input": {
+                      "circleId": "11111111-1111-4111-8111-111111111111",
+                      "projectId": "22222222-2222-4222-8222-222222222222",
+                      "connectorId": "33333333-3333-4333-8333-333333333333",
+                      "clipId": "44444444-4444-4444-8444-444444444444",
+                      "sourceRevision": 1,
+                      "requestId": "55555555-5555-4555-8555-555555555555",
+                      "filename": "report.txt",
+                      "contentType": "text/plain",
+                      "byteLength": 123
+                    }
+                  }
+                },
+                "clipManualTopicPreview": {
+                  "summary": "原文から手動分類する範囲を確認",
+                  "value": {
+                    "name": "clip_topic_manual_preview",
+                    "input": {
+                      "circleId": "11111111-1111-4111-8111-111111111111",
+                      "projectId": "22222222-2222-4222-8222-222222222222",
+                      "clipId": "44444444-4444-4444-8444-444444444444",
+                      "sourceRevision": 1,
+                      "expectedClipRevision": 1,
+                      "field": "body",
+                      "start": 0,
+                      "end": 5,
+                      "classification": "inquiry",
+                      "reason": "原文を確認して個別に対応する"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "操作結果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/QuotaReached"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "ClientCredentialsTokenRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "grant_type",
+          "client_id",
+          "client_secret"
+        ],
+        "properties": {
+          "grant_type": {
+            "type": "string",
+            "const": "client_credentials"
+          },
+          "client_id": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "client_secret": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 500
+          }
+        }
+      },
+      "AuthorizationCodeTokenRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "grant_type",
+          "client_id",
+          "client_secret",
+          "code",
+          "redirect_uri",
+          "code_verifier"
+        ],
+        "properties": {
+          "grant_type": {
+            "type": "string",
+            "const": "authorization_code"
+          },
+          "client_id": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "client_secret": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 500
+          },
+          "code": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 500
+          },
+          "redirect_uri": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2000
+          },
+          "code_verifier": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9._~-]+$"
+          }
+        }
+      },
+      "TokenResponse": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ServiceTokenResponse"
+          },
+          {
+            "$ref": "#/components/schemas/UserTokenResponse"
+          }
+        ]
+      },
+      "ToolCall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "input"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "accountツール名、またはli1_・banner_・logset_・clip_で始まる名前空間付きツール名",
+            "pattern": "^(?:[a-z][a-z0-9_]*|(?:li1|banner|logset|clip)_[a-z][a-z0-9_]*)$"
+          },
+          "input": {
+            "type": "object",
+            "description": "操作ごとの入力。最新の入力契約はツール一覧のinputSchemaを使用します。サークル対象の操作にはcircleIdが必要です。"
+          }
+        }
+      },
+      "AccountMcpScope": {
+        "type": "string",
+        "enum": [
+          "account.read",
+          "account.write",
+          "security.read",
+          "security.write",
+          "circles.read",
+          "circles.write",
+          "integrations.read",
+          "integrations.write",
+          "links.read",
+          "links.write",
+          "banners.read",
+          "banners.write",
+          "changelogs.read",
+          "changelogs.write",
+          "clip.read",
+          "clip.raw.read",
+          "clip.write"
+        ],
+        "description": "ツール実行に必要なスコープ。Raw Reportの一覧・本文・添付取得にはclip.raw.readが必要で、clip.readやclip.writeからは暗黙付与されない"
+      },
+      "ToolDescriptor": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "title",
+          "description",
+          "inputSchema",
+          "readOnly",
+          "destructive",
+          "requiredScope",
+          "requiredPermissions",
+          "service",
+          "usageScope"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "inputSchema": {
+            "type": "object",
+            "description": "このツールの入力JSON Schema"
+          },
+          "readOnly": {
+            "type": "boolean"
+          },
+          "destructive": {
+            "type": "boolean"
+          },
+          "requiredScope": {
+            "$ref": "#/components/schemas/AccountMcpScope"
+          },
+          "requiredPermissions": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PermissionRequirement"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "サービスツールが対象サークルで要求する権限。accountツールではnull"
+          },
+          "service": {
+            "type": "string",
+            "enum": [
+              "account",
+              "li1",
+              "banner",
+              "logset",
+              "clip"
+            ]
+          },
+          "usageScope": {
+            "type": "string",
+            "enum": [
+              "account",
+              "circle"
+            ]
+          },
+          "outputSchema": {
+            "type": "object",
+            "description": "このツールの成功応答データのJSON Schema。定義された操作ではIntegration APIのdataとRemote MCPのstructuredContentに同じ検証済みデータを返します。"
+          }
+        }
+      },
+      "ToolCatalog": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "catalogVersion",
+          "tools"
+        ],
+        "properties": {
+          "catalogVersion": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "description": "全サービスのツール名、入力スキーマ、readOnly、destructive、requiredScope、requiredPermissionsを表すフィンガープリント"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolDescriptor"
+            }
+          }
+        }
+      },
+      "PermissionRequirement": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "allOf",
+          "anyOf"
+        ],
+        "properties": {
+          "allOf": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20
+          },
+          "anyOf": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20
+          }
+        }
+      },
+      "DataEnvelope": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {}
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message",
+              "requestId"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "details": {
+                "type": "object"
+              },
+              "requestId": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "RefreshTokenRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "grant_type",
+          "client_id",
+          "client_secret",
+          "refresh_token"
+        ],
+        "properties": {
+          "grant_type": {
+            "type": "string",
+            "const": "refresh_token"
+          },
+          "client_id": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "client_secret": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 500
+          },
+          "refresh_token": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 500,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          }
+        }
+      },
+      "ServiceTokenResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string",
+            "const": "Bearer"
+          },
+          "expires_in": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600
+          }
+        }
+      },
+      "UserTokenResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in",
+          "refresh_token",
+          "refresh_expires_in"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string",
+            "const": "Bearer"
+          },
+          "expires_in": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3600
+          },
+          "refresh_token": {
+            "type": "string"
+          },
+          "refresh_expires_in": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2592000,
+            "description": "初回交換から最大30日の期限までの残り秒数。"
+          }
+        }
+      }
+    },
+    "responses": {
+      "InvalidRequest": {
+        "description": "リクエストが不正です",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "認証情報またはアクセストークンが不正です",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "連携が無効、または許可範囲外です",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "本文上限（トークン16 KiB、ツール呼び出し15 MiB）を超えています",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      },
+      "QuotaReached": {
+        "description": "サークルのAPI・MCP共通月間利用枠に達しています",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        }
+      }
+    }
+  }
+}

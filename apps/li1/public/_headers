@@ -1,0 +1,50 @@
+# Vite のハッシュ付きビルド成果物は不変キャッシュとする。
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# Assets answer text/markdown and text/plain without a charset, and browsers then read the Japanese text as Latin-1.
+/docs/*.md
+  Content-Type: text/markdown; charset=utf-8
+
+/llms.txt
+  Content-Type: text/plain; charset=utf-8
+
+# `/app`（SPAシェル）は `wrangler.jsonc` の `run_worker_first` でWorkerを通さず静的アセットとして返すため、
+# Workerが付けていたセキュリティヘッダーをここで付ける。値は `worker/index.ts` の `secureHeaders` と揃えること
+# （CSPは secureHeaders が生成する文字列と同じでなければならない）。
+/app
+  Content-Security-Policy: default-src 'self'; connect-src 'self' https://logset.releasekit.example.com https://cloudflareinsights.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com https://clip.releasekit.example.com; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https://account.releasekit.example.com https://*.google-analytics.com https://www.googletagmanager.com; object-src 'none'; script-src 'self' https://static.cloudflareinsights.com https://www.googletagmanager.com; style-src 'self'; worker-src 'self' blob:
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin
+  Origin-Agent-Cluster: ?1
+  Referrer-Policy: strict-origin-when-cross-origin
+  Strict-Transport-Security: max-age=15552000; includeSubDomains
+  X-Content-Type-Options: nosniff
+  X-DNS-Prefetch-Control: off
+  X-Download-Options: noopen
+  X-Frame-Options: SAMEORIGIN
+  X-Permitted-Cross-Domain-Policies: none
+  X-XSS-Protection: 0
+
+# 公開リダイレクトのホスト（links.releasekit.example.com）でも同じアセットが返るため、他の応答と同じ検索避けとCORSをここで付ける。
+https://links.releasekit.example.com/app
+  Access-Control-Allow-Origin: *
+  X-Robots-Tag: noindex
+
+/index.html
+  Content-Security-Policy: default-src 'self'; connect-src 'self' https://logset.releasekit.example.com https://cloudflareinsights.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com https://clip.releasekit.example.com; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https://account.releasekit.example.com https://*.google-analytics.com https://www.googletagmanager.com; object-src 'none'; script-src 'self' https://static.cloudflareinsights.com https://www.googletagmanager.com; style-src 'self'; worker-src 'self' blob:
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin
+  Origin-Agent-Cluster: ?1
+  Referrer-Policy: strict-origin-when-cross-origin
+  Strict-Transport-Security: max-age=15552000; includeSubDomains
+  X-Content-Type-Options: nosniff
+  X-DNS-Prefetch-Control: off
+  X-Download-Options: noopen
+  X-Frame-Options: SAMEORIGIN
+  X-Permitted-Cross-Domain-Policies: none
+  X-XSS-Protection: 0
+
+https://links.releasekit.example.com/index.html
+  Access-Control-Allow-Origin: *
+  X-Robots-Tag: noindex

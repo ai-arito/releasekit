@@ -1,0 +1,284 @@
+{
+  // Single public host. Route each service by path and replace the example host and resource placeholders.
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "releasekit-account",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-08-08",
+  "compatibility_flags": [
+    "nodejs_compat",
+    "global_fetch_strictly_public"
+  ],
+  "routes": [
+    {
+      "pattern": "releasekit.example.com",
+      "custom_domain": true
+    }
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "cache": {
+    "enabled": false
+  },
+  "exports": {
+    "default": {
+      "type": "worker",
+      "cache": {
+        "enabled": false
+      }
+    },
+    "Li1InternalApi": {
+      "type": "worker",
+      "cache": {
+        "enabled": false
+      }
+    },
+    "BannerInternalApi": {
+      "type": "worker",
+      "cache": {
+        "enabled": false
+      }
+    },
+    "LogsetInternalApi": {
+      "type": "worker",
+      "cache": {
+        "enabled": false
+      }
+    },
+    "ClipInternalApi": {
+      "type": "worker",
+      "cache": {
+        "enabled": false
+      }
+    }
+  },
+  "assets": {
+    "binding": "ASSETS",
+    "not_found_handling": "none",
+    "run_worker_first": [
+      "/",
+      "/index.html",
+      "/security.txt",
+      "/robots.txt"
+    ]
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "vars": {
+    "APP_ORIGIN": "https://releasekit.example.com",
+    "BANNER_PUBLIC_ORIGIN": "https://releasekit.example.com",
+    "BANNER_MAX_MEDIA_BYTES": "5242880",
+    "BANNER_MAX_CIRCLE_MEDIA_BYTES": "26214400",
+    "BANNER_MAX_GLOBAL_MEDIA_BYTES": "1610612736",
+    "LOGSET_PUBLIC_ORIGIN": "https://releasekit.example.com",
+    "LI1_SHORT_ORIGIN": "https://releasekit.example.com",
+    "LI1_PUBLIC_ORIGIN": "https://releasekit.example.com",
+    "LI1_AI_SEARCH_ENABLED": "true",
+    "LI1_AI_SEARCH_MONTHLY_INPUT_TOKENS": "3000000",
+    "LI1_AI_SEARCH_DAILY_INPUT_TOKENS": "110000",
+    "CLIP_PUBLIC_ORIGIN": "https://releasekit.example.com",
+    "CLIP_MAX_SYMBOLS_BYTES": "1288490188",
+    "CLIP_PROJECT_SYMBOLS_MAX_BYTES": "209715200",
+    "CLIP_DAILY_R2_PUT_LIMIT": "20000",
+    "RP_ID": "releasekit.example.com",
+    "RP_NAME": "ReleaseKit",
+    "EMAIL_FROM": "noreply@releasekit.example.com",
+    "SESSION_TTL_DAYS": "30",
+    "SESSION_ABSOLUTE_TTL_DAYS": "180",
+    "INTENT_NAVIGATION_ENABLED": "true",
+    "INTENT_NAVIGATION_MONTHLY_INPUT_TOKEN_LIMIT": "1800000",
+    "INTENT_NAVIGATION_DAILY_INPUT_TOKEN_LIMIT": "64000",
+    "MAX_GLOBAL_MEDIA_BYTES": "536870912",
+    "DAILY_REGISTRATION_EMAIL_LIMIT": "1300",
+    "DAILY_OAUTH_REGISTER_LIMIT": "10000"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "releasekit-account",
+      "migrations_dir": "./migrations",
+      "database_id": "<YOUR_DB_ID>"
+    },
+    {
+      "binding": "LOGSET_DB",
+      "database_name": "releasekit-logset",
+      "database_id": "<YOUR_LOGSET_DB_ID>"
+    },
+    {
+      "binding": "BANNER_DB",
+      "database_name": "releasekit-banner",
+      "database_id": "<YOUR_BANNER_DB_ID>"
+    },
+    {
+      "binding": "LI1_DB",
+      "database_name": "releasekit-li1",
+      "database_id": "<YOUR_LI1_DB_ID>"
+    },
+    {
+      "binding": "CLIP_DB",
+      "database_name": "releasekit-clip",
+      "database_id": "<YOUR_CLIP_DB_ID>"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "<YOUR_OAUTH_KV_ID>"
+    }
+  ],
+  // Replace each R2 placeholder with the bucket name.
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "<YOUR_MEDIA_BUCKET_ID>"
+    },
+    {
+      "binding": "BANNER_MEDIA",
+      "bucket_name": "<YOUR_BANNER_MEDIA_BUCKET_ID>"
+    },
+    {
+      "binding": "CLIP_EVENTS",
+      "bucket_name": "<YOUR_CLIP_EVENTS_BUCKET_ID>"
+    },
+    {
+      "binding": "CLIP_SYMBOLS",
+      "bucket_name": "<YOUR_CLIP_SYMBOLS_BUCKET_ID>"
+    }
+  ],
+  // Email Routing is optional for inbound mail. Verify the sender for outbound registration mail.
+  "send_email": [
+    {
+      "name": "EMAIL",
+      "allowed_sender_addresses": [
+        "noreply@releasekit.example.com"
+      ]
+    }
+  ],
+  // Bind the private service Workers. The Clip Symbolicator container is optional on the ingest Worker.
+  "services": [
+    {
+      "binding": "LI1_PUBLIC",
+      "service": "releasekit-li1",
+      "entrypoint": "default"
+    },
+    {
+      "binding": "BANNER_PUBLIC",
+      "service": "releasekit-banner",
+      "entrypoint": "default"
+    },
+    {
+      "binding": "CLIP_INGEST",
+      "service": "releasekit-clip",
+      "entrypoint": "ClipIngestInternalApi"
+    }
+  ],
+  // Use unique numeric namespace IDs per limiter.
+  "ratelimits": [
+    {
+      "name": "AUTH_IP_LIMITER",
+      "namespace_id": "<YOUR_AUTH_IP_LIMITER_ID>",
+      "simple": { "limit": 20, "period": 60 }
+    },
+    {
+      "name": "OAUTH_REGISTER_IP_LIMITER",
+      "namespace_id": "<YOUR_OAUTH_REGISTER_IP_LIMITER_ID>",
+      "simple": { "limit": 5, "period": 60 }
+    },
+    {
+      "name": "OAUTH_REGISTER_GLOBAL_LIMITER",
+      "namespace_id": "<YOUR_OAUTH_REGISTER_GLOBAL_LIMITER_ID>",
+      "simple": { "limit": 60, "period": 60 }
+    },
+    {
+      "name": "SSO_TOKEN_IP_LIMITER",
+      "namespace_id": "<YOUR_SSO_TOKEN_IP_LIMITER_ID>",
+      "simple": { "limit": 120, "period": 60 }
+    },
+    {
+      "name": "INTEGRATION_TOKEN_IP_LIMITER",
+      "namespace_id": "<YOUR_INTEGRATION_TOKEN_IP_LIMITER_ID>",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "INTENT_NAV_USER_LIMITER",
+      "namespace_id": "<YOUR_INTENT_NAV_USER_LIMITER_ID>",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "LOGSET_OPERATION_LIMITER",
+      "namespace_id": "<YOUR_LOGSET_OPERATION_LIMITER_ID>",
+      "simple": { "limit": 100, "period": 60 }
+    },
+    {
+      "name": "BANNER_OPERATION_LIMITER",
+      "namespace_id": "<YOUR_BANNER_OPERATION_LIMITER_ID>",
+      "simple": { "limit": 100, "period": 60 }
+    },
+    {
+      "name": "LI1_OPERATION_LIMITER",
+      "namespace_id": "<YOUR_LI1_OPERATION_LIMITER_ID>",
+      "simple": { "limit": 100, "period": 60 }
+    },
+    {
+      "name": "LI1_READ_LIMITER",
+      "namespace_id": "<YOUR_LI1_READ_LIMITER_ID>",
+      "simple": { "limit": 120, "period": 60 }
+    },
+    {
+      "name": "LI1_AI_SEARCH_LIMITER",
+      "namespace_id": "<YOUR_LI1_AI_SEARCH_LIMITER_ID>",
+      "simple": { "limit": 10, "period": 60 }
+    },
+    {
+      "name": "CLIP_SYMBOL_UPLOAD_LIMITER",
+      "namespace_id": "<YOUR_CLIP_SYMBOL_UPLOAD_LIMITER_ID>",
+      "simple": { "limit": 30, "period": 60 }
+    }
+  ],
+  // Match the dead-letter queue name in worker/core/registration-email-queue.ts before use.
+  "queues": {
+    "producers": [
+      {
+        "binding": "REGISTRATION_EMAIL_QUEUE",
+        "queue": "releasekit-registration-email"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "releasekit-registration-email",
+        "max_batch_size": 10,
+        "max_batch_timeout": 0,
+        "max_retries": 1,
+        "dead_letter_queue": "releasekit-registration-email-dlq",
+        "max_concurrency": 2
+      },
+      {
+        "queue": "releasekit-registration-email-dlq",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_retries": 3,
+        "max_concurrency": 1
+      }
+    ]
+  },
+  "triggers": {
+    "crons": [
+      "17 3 * * *",
+      "*/10 * * * *"
+    ]
+  },
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.005
+    }
+  }
+}

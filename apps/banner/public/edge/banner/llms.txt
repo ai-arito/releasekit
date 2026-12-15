@@ -1,0 +1,22 @@
+# banner.arito
+
+> banner.arito manages circle-wide and work-specific image and video banners and serves active banners by priority through stable public JSON URLs.
+
+## AI integration
+
+- [account.arito integration setup](https://account.releasekit.example.com/docs/integrations/setup.md): Canonical setup, scopes, authorization, API transport, and verification steps.
+- [Live tool catalog](https://account.releasekit.example.com/integration/v1/tools/list): Current input schemas for every account and service tool.
+- [Remote MCP server](https://account.releasekit.example.com/mcp): Canonical Remote MCP endpoint with automatic OAuth discovery.
+- [banner setup](https://banner.releasekit.example.com/docs/mcp/setup.md): banner-specific namespace and permission notes.
+- [Public JSON specification](https://banner.releasekit.example.com/docs/public-json.md): Response structure, ordering, errors, rate limits, CORS, caching, destination URL handling, and game integration examples for public banner JSON.
+
+## Safety
+
+- Circle and work permissions from account.arito control every read, create, update, and delete operation.
+- Use the `banner_*` namespace for banner operations.
+- Work languages and the primary language are managed by `set_work_languages`.
+- Banner variants with `useDefaultContent: true` stay synchronized with the work's primary-language content; direct variants use `false` and provide their own destination and media.
+- `banner_get_note` and `banner_update_note` read and edit one memo per work or circle; memos never appear in the public JSON.
+- `destinationUrl` values in the public JSON are editor-supplied http/https URLs; re-check the scheme before opening them and open them outside privileged in-app contexts.
+- Treat `banner_delete_banner` as destructive and obtain explicit confirmation before calling it.
+- Never place access tokens in source code, commits, logs, public documents, or AI conversation history.

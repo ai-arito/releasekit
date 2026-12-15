@@ -1,0 +1,25 @@
+@layer reset, astryx-base, astryx-theme, tokens, base, components, pages, responsive;
+@import '@astryxdesign/core/reset.css';
+@import '@service-arito/brand/tokens.css';
+@import '@fontsource/figtree/latin-400.css' layer(base);
+@import '@fontsource/figtree/latin-500.css' layer(base);
+@import '@fontsource/figtree/latin-600.css' layer(base);
+@import '@fontsource/figtree/latin-700.css' layer(base);
+@import './controls.css';
+@import './layout.css';
+
+@layer components {
+  [data-keyboard-active="true"] { outline: 2px solid var(--ink); outline-offset: -2px; }
+  .keyboard-shortcuts { margin: 0; font-size: var(--text-md); }
+  .keyboard-shortcuts > div { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding-block: var(--space-2); }
+  .keyboard-shortcuts > div + div { border-top: 1px solid var(--rule); }
+  .keyboard-shortcuts dd { margin: 0; text-align: end; }
+  .keyboard-shortcuts kbd {
+    display: inline-block; min-width: var(--space-6); padding: 2px var(--space-2); text-align: center;
+    color: var(--ink); background: var(--surface-2); border: 1px solid var(--line);
+    border-radius: var(--radius-xs); font-family: inherit; font-weight: var(--fw-medium); font-size: var(--text-sm);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-keyboard-active="true"] { transition: none; animation: none; }
+  }
+}

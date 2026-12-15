@@ -1,0 +1,39 @@
+{
+  "version": "7.9.1",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "dist",
+    "styles.css",
+    "manifest.json",
+    "src",
+    "tsconfig.json",
+    "layout.css",
+    "controls.css"
+  ],
+  "name": "@service-arito/ui",
+  "description": "Versioned arito ui",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./manifest.json": "./manifest.json",
+    "./styles.css": "./styles.css"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "2.1.10",
+    "@service-arito/brand": "5.2.1",
+    "@astryxdesign/core": "0.7.15",
+    "@astryxdesign/theme-neutral": "0.7.15",
+    "@stylexjs/stylex": "0.19.0",
+    "@fontsource/figtree": "5.3.0"
+  },
+  "peerDependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  }
+}

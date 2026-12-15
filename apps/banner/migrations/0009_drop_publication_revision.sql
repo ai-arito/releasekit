@@ -1,0 +1,10 @@
+DROP TRIGGER banners_publication_insert;
+DROP TRIGGER banners_publication_update;
+DROP TRIGGER banners_publication_delete;
+DROP TRIGGER banner_variants_publication_insert;
+DROP TRIGGER banner_variants_publication_update;
+DROP TRIGGER banner_variants_publication_delete;
+DROP TRIGGER work_language_settings_publication_insert;
+DROP TRIGGER work_language_settings_publication_update;
+DROP TRIGGER work_language_settings_publication_delete;
+DROP TABLE publication_revision;

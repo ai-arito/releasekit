@@ -1,0 +1,22 @@
+# getsentry/symbolicator configuration for Cloudflare Containers (basic, 1 GiB RAM)
+bind: "0.0.0.0:3021"
+cache_dir: "/data"
+connect_to_reserved_ips: false
+max_download_timeout: "30s"
+max_concurrent_requests: 2
+
+caches:
+  downloaded:
+    max_unused_for: "10m"
+    retry_misses_after: "5m"
+    retry_malformed_after: "10m"
+  derived:
+    max_unused_for: "10m"
+    retry_misses_after: "5m"
+    retry_malformed_after: "10m"
+  diagnostics:
+    retention: "10m"
+
+logging:
+  level: "warn"
+  format: "simplified"

@@ -1,0 +1,26 @@
+# clip.arito
+
+> clip.arito receives game bug reports, routes each complete Raw Report to one Project, groups reports into Bugs, and delivers selected events to external services.
+
+## Access
+
+- Web application: https://clip.releasekit.example.com/app
+- Remote MCP: https://account.releasekit.example.com/mcp
+- Integration API: https://account.releasekit.example.com/integration/v1
+- Developer guide: https://clip.releasekit.example.com/docs/api/
+
+All agent and API operations go through account.arito. clip.arito does not expose a service-specific MCP or external operation API.
+
+## Main resources
+
+- Projects and versioned scorecards
+- Bugs and Raw Reports
+- Needs Attention decisions, including explicit rejected-Fragment reevaluation and attachment exclusion approval
+- Input Connectors, versioned Field Mappings, and shared Provider connections
+- GitHub Import previews and approvals
+- Delivery Rules, executions, and published attachment assets
+- Project examples and audit events
+
+Raw Report content is retained for the Project retention period. Delivery attachment URLs are public capabilities without an expiry and can be revoked by a user with Delivery management permission.
+
+Known source reporter identifiers are stored outside the encrypted Raw Report only as versioned Project-scoped HMAC aliases. Report counts, identified reporter counts, anonymous Report counts, Sentry affected users, and Sentry event counts are distinct metrics; Clip does not infer identity from content or writing style.

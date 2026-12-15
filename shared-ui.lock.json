@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "packages": {
+    "@service-arito/brand": {
+      "version": "5.2.1",
+      "sourceIntegrity": "d0ee6654ee2f766f2505d2dc38b1de1a28d6ae492fecd0631bbb6a7c7951d88a"
+    },
+    "@service-arito/ui": {
+      "version": "7.9.1",
+      "sourceIntegrity": "1883122c9b0639c41d13d475fc2bc7ebfdb9345e77f65672dfbdaad623618fd1"
+    }
+  }
+}

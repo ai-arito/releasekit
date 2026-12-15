@@ -1,0 +1,31 @@
+# ReleaseKit
+
+> ReleaseKit provides a single API and Remote MCP server for accounts, links, banners, changelogs, and error monitoring. Use the documents below when connecting an AI agent or server.
+
+## External integrations
+
+- [Integration setup](https://account.releasekit.example.com/docs/integrations/setup.md): Canonical setup instructions for Remote MCP, user-authorized API integrations, and service-to-service API integrations.
+- [ReleaseKit link embedding and MCP](https://account.releasekit.example.com/docs/integrations/li1-mcp.md): Embedding `links.releasekit.example.com` fixed URLs in games and apps (302, CORS, caching, `forwardQuery`) and the `li1_*` tools.
+- [Integration OpenAPI](https://account.releasekit.example.com/docs/integrations/openapi.json): Machine-readable schema for the circle integration token and tool-call endpoints.
+- [Integration tool catalog](https://account.releasekit.example.com/integration/v1/tools/list): Live namespaced tool list and input JSON Schemas for accounts, links, banners, changelogs, and error monitoring.
+- [Remote MCP server](https://account.releasekit.example.com/mcp): Canonical Remote MCP endpoint for every service. OAuth authorization and circle selection are discovered and completed by the MCP client.
+
+## Tool namespaces
+
+- Unprefixed tools: account profile, security, circles, members, permission groups, works and their languages, and integration clients.
+- `li1_*`: fixed links, destinations, query forwarding (`forwardQuery`), memos, and work filing (`li1_list_links`, `li1_create_link`, `li1_update_link`, `li1_update_link_memo`, `li1_update_link_work`, `li1_delete_link`).
+- `banner_*`: work and circle banners, schedules, and public JSON URLs.
+- `logset_*`: changelog outputs, settings, entries, public JSON URLs, and issued li1 URLs.
+- `clip_*`: Error monitoring, received messages, their topics and original text, Cases (inquiries, requests, bugs), classification/membership/status corrections with history and undo, circle-wide settings and per-work overrides, inputs (API, Email, Discord, Google Forms, Sentry), delivery destinations, rules, schedules, history and recovery, processing jobs, data export/deletion, and intake entitlements.
+
+Navigate with `clip_list_clips`, `clip_get_clip`, `clip_get_clip_topics`, `clip_list_cases`, `clip_get_case`, `clip_list_case_members`, and `clip_get_case_metrics`. Submit text with `clip_receive_clip`; attachments for reports received via the API use `clip_api_attachment_prepare`. Read settings with `clip_get_settings`. Most changes are a two-step preview then apply call (for example `clip_preview_membership` / `clip_apply_membership`, `clip_preview_circle_settings` / `clip_apply_circle_settings`, `clip_clip_reanalyse_preview` / `clip_clip_reanalyse_apply`); apply takes the `previewId` returned to the same caller and a unique `requestId`, and rejects the change with 409 when the target changed after the preview.
+
+Every plan (Free, Indie, Studio) may call every tool of every service through the Integration API and Remote MCP; plans differ only in the number of monthly AI analyses for error monitoring. Error monitoring tools require the exact `requiredScope` and `requiredPermissions` in the live catalog. Error monitoring permissions are `clip.view`, `clip.manage`, `clip.raw.view`, `clip.connector.manage`, `clip.delivery.manage`, `clip.project.settings.manage`, and `clip.circle.settings.manage`. Original text (`clip_get_clip_original`, `clip_get_clip_topic_originals`, `clip_external_edits_originals`, media and export tools) uses the independent `clip.raw.read` scope plus `clip.raw.view`; `clip.read` and `clip.write` do not grant it. Work-level settings permission never changes circle-wide settings.
+
+ReleaseKit publishes and executes error monitoring tools only when the live error monitoring catalog exactly matches the shared `clip-domain-api/4` contract (names, JSON Schemas, output schemas, read-only/destructive flags, and permissions); otherwise it returns `CLIP_DOMAIN_CATALOG_MISMATCH` instead of converting old names or schemas. For the Integration API, read `data.catalogVersion` and replace cached descriptors whenever it changes. For Remote MCP, reconnect after a catalog deployment so the client runs `tools/list` again.
+
+## Security
+
+- Passkey, email-confirmation, account-deletion, and provider-OAuth ceremonies require the account owner to open the ReleaseKit URL returned by the relevant tool.
+- Never place a Client secret or access token in source code, commits, logs, public documents, or AI conversation history.
+- Keep every integration within its configured circle, permission, work, plan, and usage limits.
