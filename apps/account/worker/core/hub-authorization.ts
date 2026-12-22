@@ -1,7 +1,6 @@
 import { SERVICE_PERMISSIONS } from "../../shared/permissions";
 import { ACCOUNT_MCP_MAX_CIRCLES, type AccountMcpScope } from "../../shared/mcp-scopes";
 import { versionedMediaUrl } from "../../shared/media";
-import { ACCOUNT_ORIGIN } from "../../shared/services";
 import type { AccountToolActor } from "./account-tools";
 import { ApiError } from "./http";
 import { permissionsForRole, type Permission } from "./permissions";
@@ -78,9 +77,9 @@ export function scopeFilteredServicePermissions(
   });
 }
 
-function accountAvatarUrl(avatarKey: string | null, updatedAt: number): string | null {
+function accountAvatarUrl(origin: string, avatarKey: string | null, updatedAt: number): string | null {
   return avatarKey
-    ? new URL(versionedMediaUrl("/api/v1/account/me/avatar", updatedAt), ACCOUNT_ORIGIN).toString()
+    ? new URL(versionedMediaUrl("/api/v1/account/me/avatar", updatedAt), origin).toString()
     : null;
 }
 
@@ -92,7 +91,7 @@ function filterSql(ids: readonly string[], column: string): { sql: string; value
 }
 
 async function userAuthorization(
-  db: D1Database,
+  env: Bindings,
   userId: string,
   circleIds: readonly string[],
   scopes: ReadonlySet<AccountMcpScope>,
@@ -103,7 +102,7 @@ async function userAuthorization(
     throw new ApiError(422, "INVALID_CIRCLE_SELECTION", "許可するサークルを確認してください。");
   }
   const allowedVocabulary = scopeFilteredServicePermissions(serviceId, scopes, permissionVocabulary);
-  const { account, permissionRows, workRows } = await loadAuthorizationRows(db, userId, null, circleIds, "all", true);
+  const { account, permissionRows, workRows } = await loadAuthorizationRows(env.DB, userId, null, circleIds, "all", true);
   const circles = new Map(
     [...circleServiceAccess(permissionRows, allowedVocabulary)]
       .filter(([, circle]) => serviceId !== "banner" || circle.canViewWorks)
@@ -120,7 +119,7 @@ async function userAuthorization(
       id: account.id,
       email: account.email,
       displayName: account.display_name,
-      avatarUrl: accountAvatarUrl(account.avatar_key, account.updated_at),
+      avatarUrl: accountAvatarUrl(env.APP_ORIGIN, account.avatar_key, account.updated_at),
       theme: account.theme,
     },
     circles: [...circles.values()].map(({ canViewWorks: _canViewWorks, iconKey: _iconKey, updatedAt: _updatedAt, ...circle }) => circle),
@@ -236,7 +235,7 @@ export async function authorizationForHubService(
 ): Promise<unknown> {
   const authorization = principal.kind === "integration"
     ? await integrationAuthorization(env, principal.actor, serviceId)
-    : await userAuthorization(env.DB, principal.userId, principal.circleIds, principal.scopes, serviceId);
+    : await userAuthorization(env, principal.userId, principal.circleIds, principal.scopes, serviceId);
   if (authorization.circles.length === 0) {
     throw new ApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。");
   }

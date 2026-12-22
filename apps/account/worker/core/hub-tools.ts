@@ -143,6 +143,10 @@ const services = {
 
 export type UnavailableHubService = { service: HubServiceId; code: string };
 
+const CLIP_RAW_VIEW_TOOLS = new Set([
+  "list_issue_events", "get_event", "get_crash_forensics", "list_feedback", "get_feedback", "export_issues_for_ai",
+]);
+
 function buildHubToolDescriptors(
   serviceId: HubServiceId,
   rawTools: ServiceTool[],
@@ -157,6 +161,7 @@ function buildHubToolDescriptors(
     }
     names.add(tool.name);
     const clipCredentials = serviceId === "clip" && (tool.name === "get_dsn_setup" || tool.name === "get_plugin_bundle");
+    const clipRaw = serviceId === "clip" && CLIP_RAW_VIEW_TOOLS.has(tool.name);
     const externalInput = externalHubInputSchema(tool.inputSchema, serviceId, tool.name);
     return {
       ...tool,
@@ -165,8 +170,10 @@ function buildHubToolDescriptors(
       serviceAcceptsCircleId: externalInput.serviceAcceptsCircleId,
       serviceId,
       namespacedName: `${serviceId}_${tool.name}`,
-      requiredScope: `${services[serviceId].scope}.${tool.readOnly && !clipCredentials ? "read" : "write"}` as AccountMcpScope,
-      requiredPermissions: clipCredentials ? { allOf: ["clip.view", "clip.manage"], anyOf: [] } : null,
+      requiredScope: clipRaw ? "clip.raw.read" : `${services[serviceId].scope}.${tool.readOnly && !clipCredentials ? "read" : "write"}` as AccountMcpScope,
+      requiredPermissions: clipRaw
+        ? { allOf: ["clip.view", "clip.raw.view"], anyOf: [] }
+        : clipCredentials ? { allOf: ["clip.view", "clip.manage"], anyOf: [] } : null,
     };
   });
 }

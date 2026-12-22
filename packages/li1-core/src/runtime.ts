@@ -44,6 +44,9 @@ export type Li1Runtime = {
   db: D1Database;
   ai?: Li1AiRunner;
   shortOrigin: string;
+  publicOrigin: string;
+  bannerPublicOrigin: string;
+  logsetPublicOrigin: string;
   aiSearchEnabled: boolean;
   aiSearchMonthlyInputTokens: number;
   aiSearchDailyInputTokens: number;

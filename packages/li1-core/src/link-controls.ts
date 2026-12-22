@@ -50,7 +50,7 @@ export async function setLinkSchedule(
   if (existing.suspended === 1) {
     throw new Li1ApiError(409, "LINK_SUSPENDED", "運営者が転送を止めているリンクには、切替を予約できません。");
   }
-  const destinationUrl = normalizeDestinationUrl(input.destinationUrl);
+  const destinationUrl = normalizeDestinationUrl(input.destinationUrl, runtime);
   const current = now();
   if (input.switchAt <= current) throw new Li1ApiError(422, "INVALID_SCHEDULE", "切替日時には今より後の日時を指定してください。");
   if (input.switchAt > current + SCHEDULE_HORIZON_MS) throw new Li1ApiError(422, "INVALID_SCHEDULE", "切替日時は1年以内で指定してください。");

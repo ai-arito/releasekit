@@ -6,6 +6,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Notice } from "../../components/ui";
 
 import { AuthLayout, AuthMark } from "../../components/auth-layout";
+import { authReturnPath } from "../../lib/auth-return";
 import { api, ApiClientError, errorMessage, jsonBody } from "../../lib/api";
 
 export function RegisterVerifyPage() {
@@ -24,7 +25,7 @@ export function RegisterVerifyPage() {
         method: "POST",
         ...jsonBody({ token }),
       });
-      navigate(result.redirectTo, { replace: true });
+      navigate(authReturnPath(result.redirectTo), { replace: true });
     } catch (caught) {
       setError({
         code: caught instanceof ApiClientError ? caught.code : "REQUEST_FAILED",

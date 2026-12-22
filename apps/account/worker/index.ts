@@ -1,7 +1,6 @@
-import { isAllowedOAuthRedirectUri } from "./core/oauth-redirect";
+import { isAllowedOAuthRedirectUri, isLoopbackHost } from "./core/oauth-redirect";
 import { isPublicUninstrumentedRequest } from "./core/request-telemetry";
 import { recordOAuthTokenFailure } from "./core/oauth-token-diagnostics";
-import { ACCOUNT_ORIGIN } from "../shared/services";
 import { getOAuthApi, OAuthProvider, type OAuthProviderOptions } from "@cloudflare/workers-oauth-provider";
 import * as Sentry from "@sentry/cloudflare";
 import { Hono, type Context } from "hono";
@@ -287,7 +286,7 @@ class AccountMcpApiHandler extends WorkerEntrypoint<Bindings, AccountMcpGrantPro
         token: "validated-by-workers-oauth-provider",
         clientId: props.clientId,
         scopes: props.scopes,
-        resource: new URL("/mcp", ACCOUNT_ORIGIN),
+        resource: new URL("/mcp", this.env.APP_ORIGIN),
       },
     });
   }
@@ -300,13 +299,6 @@ const oauthProviderOptions = {
   authorizeEndpoint: "/authorize",
   tokenEndpoint: "/oauth/token",
   scopesSupported: [...ACCOUNT_MCP_SCOPES],
-  resourceMetadata: {
-    resource: `${ACCOUNT_ORIGIN}/mcp`,
-    authorization_servers: [ACCOUNT_ORIGIN],
-    scopes_supported: [...ACCOUNT_MCP_SCOPES],
-    bearer_methods_supported: ["header"],
-    resource_name: "releasekit",
-  },
   clientIdMetadataDocumentEnabled: true,
   clientRegistrationEndpoint: "/oauth/register",
   clientRegistrationCallback({ clientMetadata }) {
@@ -327,7 +319,31 @@ const oauthProviderOptions = {
     return downscopeMcpTokenProps(options.props, options.requestedScope);
   },
 } satisfies OAuthProviderOptions<Bindings>;
-const oauthProvider = new OAuthProvider<Bindings>(oauthProviderOptions);
+
+function createProvider(app: URL) {
+  const { origin } = app;
+  // The provider only accepts explicit HTTPS issuers. On local HTTP it derives the issuer from the token endpoint.
+  const localHttp = app.protocol === "http:" && isLoopbackHost(app.hostname);
+  const options = {
+    ...oauthProviderOptions,
+    resourceMetadata: {
+      resource: `${origin}/mcp`,
+      ...(localHttp ? {} : { authorization_servers: [origin] }),
+      scopes_supported: [...ACCOUNT_MCP_SCOPES],
+      bearer_methods_supported: ["header"],
+      resource_name: "releasekit",
+    },
+  };
+  return { origin, options, provider: new OAuthProvider<Bindings>(options) };
+}
+
+let cachedProvider: ReturnType<typeof createProvider> | undefined;
+
+function providerFor(env: Bindings) {
+  const app = new URL(env.APP_ORIGIN);
+  if (cachedProvider?.origin !== app.origin) cachedProvider = createProvider(app);
+  return cachedProvider;
+}
 
 const CSP_REPORT_GROUP = "csp-endpoint";
 function sentrySecurityReportEndpoint(dsnValue: string): string | null {
@@ -347,27 +363,30 @@ const reportToHeaderValue = JSON.stringify({
   include_subdomains: false,
 });
 
-const baseContentSecurityPolicyDirectives = [
-  "default-src 'self'",
-  "connect-src 'self' https://logset.releasekit.example.com https://clip.releasekit.example.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com",
-  "font-src 'self'",
-  "frame-ancestors 'none'",
-  "img-src 'self' data: blob: https://*.google-analytics.com https://www.googletagmanager.com",
-  "media-src 'self' blob:",
-  "object-src 'none'",
-  // vite dev はインラインの React Refresh preamble と <style> を注入するため、dev サーバーでのみ許可する。
-  // import.meta.env.DEV は vite build で false に置換されるので本番 CSP には含まれない。
-  import.meta.env.DEV ? "script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://www.googletagmanager.com" : "script-src 'self' 'wasm-unsafe-eval' https://www.googletagmanager.com",
-  import.meta.env.DEV ? "style-src 'self' 'unsafe-inline'" : "style-src 'self'",
-  // Sentry の画面の記録は圧縮用の Worker を blob: URL で作る。
-  "worker-src 'self' blob:",
-];
-
-const contentSecurityPolicyWithoutReporting = baseContentSecurityPolicyDirectives.join("; ");
-const contentSecurityPolicy = [
-  ...baseContentSecurityPolicyDirectives,
-  ...(cspReportEndpoint ? [`report-to ${CSP_REPORT_GROUP}`] : []),
-].join("; ");
+function contentSecurityPolicy(env: Bindings, reporting: boolean) {
+  const services = [env.LOGSET_PUBLIC_ORIGIN, env.CLIP_PUBLIC_ORIGIN].flatMap(value => {
+    const url = URL.parse(value);
+    return url && /^https?:$/u.test(url.protocol) && !/[*;,]/u.test(url.hostname)
+      && (value === url.origin || value === url.origin + "/")
+      ? [url.origin] : [];
+  });
+  return [
+    "default-src 'self'",
+    `connect-src 'self' https://cloudflareinsights.com ${services.join(" ")} https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com`,
+    "font-src 'self'",
+    "frame-ancestors 'none'",
+    "img-src 'self' data: blob: https://*.google-analytics.com https://www.googletagmanager.com",
+    "media-src 'self' blob:",
+    "object-src 'none'",
+    // vite dev はインラインの React Refresh preamble と <style> を注入するため、dev サーバーでのみ許可する。
+    // import.meta.env.DEV は vite build で false に置換されるので本番 CSP には含まれない。
+    import.meta.env.DEV ? "script-src 'self' https://static.cloudflareinsights.com 'wasm-unsafe-eval' 'unsafe-inline' https://www.googletagmanager.com" : "script-src 'self' https://static.cloudflareinsights.com 'wasm-unsafe-eval' https://www.googletagmanager.com",
+    import.meta.env.DEV ? "style-src 'self' 'unsafe-inline'" : "style-src 'self'",
+    // Sentry の画面の記録は圧縮用の Worker を blob: URL で作る。
+    "worker-src 'self' blob:",
+    ...(reporting ? [`report-to ${CSP_REPORT_GROUP}`] : []),
+  ].join("; ");
+}
 
 const CSP_REPORTING_SUPPRESSED_PREFIXES = [
   "/login/email",
@@ -401,6 +420,7 @@ function shouldSuppressCspReporting(requestUrl?: URL): boolean {
 }
 
 export function applySecurityHeaders(
+  env: Bindings,
   response: Response,
   requestId: string,
   originTrialToken?: string,
@@ -410,7 +430,7 @@ export function applySecurityHeaders(
   const allowCspReporting = Boolean(cspReportEndpoint) && !shouldSuppressCspReporting(requestUrl);
   secured.headers.set(
     "Content-Security-Policy",
-    allowCspReporting ? contentSecurityPolicy : contentSecurityPolicyWithoutReporting,
+    contentSecurityPolicy(env, allowCspReporting),
   );
   if (allowCspReporting && cspReportEndpoint) {
     secured.headers.set("Reporting-Endpoints", `${CSP_REPORT_GROUP}="${cspReportEndpoint}"`);
@@ -597,14 +617,14 @@ const accountWorker = {
     requestHeaders.set("X-Request-Id", requestId);
     const identifiedRequest = new Request(request, { headers: requestHeaders });
     const httpsResponse = requireHttps(identifiedRequest, requestId, requestUrl);
-    if (httpsResponse) return applySecurityHeaders(httpsResponse, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
+    if (httpsResponse) return applySecurityHeaders(env, httpsResponse, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     if ((request.method === "GET" || request.method === "HEAD") && requestUrl.pathname === "/api/health") {
       const health = Response.json(healthPayload);
-      return applySecurityHeaders(request.method === "HEAD" ? new Response(null, health) : health, requestId, undefined, requestUrl);
+      return applySecurityHeaders(env, request.method === "HEAD" ? new Response(null, health) : health, requestId, undefined, requestUrl);
     }
     if (request.method === "GET" && requestUrl.pathname === "/mcp" && !request.headers.has("Authorization")) {
       const metadataUrl = new URL("/.well-known/oauth-protected-resource/mcp", request.url).toString();
-      return applySecurityHeaders(new Response(null, {
+      return applySecurityHeaders(env, new Response(null, {
         status: 401,
         headers: {
           "Cache-Control": "no-store",
@@ -616,27 +636,27 @@ const accountWorker = {
     const metadataPath = requestUrl.pathname;
     const isOAuthMetadataRequest = (request.method === "GET" || request.method === "HEAD")
       && isOAuthMetadataPath(metadataPath);
-    const metadataCacheKey = isOAuthMetadataRequest ? requestUrl.origin + metadataPath : null;
+    const metadataCacheKey = isOAuthMetadataRequest ? providerFor(env).origin + "|" + requestUrl.origin + metadataPath : null;
     const cached = metadataCacheKey && metadata.get(metadataCacheKey);
     if (cached) {
       const result = new Response(request.method === "HEAD" ? null : cached.body, { headers: cached.headers });
-      return applySecurityHeaders(result, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
+      return applySecurityHeaders(env, result, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
     const boundedRequest = await boundedProviderRequest(identifiedRequest, requestId, requestUrl.pathname);
     if (boundedRequest instanceof Response) {
-      return applySecurityHeaders(boundedRequest, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
+      return applySecurityHeaders(env, boundedRequest, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
     const registrationLimited = await limitClientRegistration(boundedRequest, env, requestId, requestUrl.pathname);
     if (registrationLimited) {
-      return applySecurityHeaders(registrationLimited, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
+      return applySecurityHeaders(env, registrationLimited, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
     const tokenLimited = await limitOAuthToken(boundedRequest, env, requestId, requestUrl.pathname);
     if (tokenLimited) {
-      return applySecurityHeaders(tokenLimited, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
+      return applySecurityHeaders(env, tokenLimited, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
     const tokenDiagnosticRequest = boundedRequest.method === "POST"
       && requestUrl.pathname === "/oauth/token" ? boundedRequest.clone() : null;
-    const response = await oauthProvider.fetch(boundedRequest, env, ctx);
+    const response = await providerFor(env).provider.fetch(boundedRequest, env, ctx);
     if (tokenDiagnosticRequest) await recordOAuthTokenFailure(tokenDiagnosticRequest, response);
     if (metadataCacheKey && response.status === 200 && !response.headers.has("Set-Cookie")) {
       const headers = new Headers(response.headers);
@@ -647,12 +667,12 @@ const accountWorker = {
         const body = await response.text();
         if (metadata.size >= 8) metadata.clear();
         metadata.set(metadataCacheKey, { body, headers });
-        return applySecurityHeaders(new Response(body, { headers }), requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
+        return applySecurityHeaders(env, new Response(body, { headers }), requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
       }
       void response.body?.cancel();
-      return applySecurityHeaders(new Response(null, { headers }), requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
+      return applySecurityHeaders(env, new Response(null, { headers }), requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
-    return applySecurityHeaders(response, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
+    return applySecurityHeaders(env, response, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
   },
   async queue(batch, env) {
     const { handleRegistrationEmailQueue } = await import("./core/registration-email-queue");
@@ -667,8 +687,8 @@ const accountWorker = {
     const { runScheduled } = await import("./scheduled");
     runScheduled(
       env, ctx, event.cron === SERVICE_DELETION_NOTIFICATION_CRON,
-      () => getOAuthApi(oauthProviderOptions, env),
-      () => oauthProvider.purgeExpiredData(env, { batchSize: 200 }),
+      () => getOAuthApi(providerFor(env).options, env),
+      () => providerFor(env).provider.purgeExpiredData(env, { batchSize: 200 }),
     );
   },
 } satisfies ExportedHandler<Bindings, EmailQueueJob>;

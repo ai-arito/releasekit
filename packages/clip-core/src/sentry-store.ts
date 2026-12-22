@@ -1039,7 +1039,6 @@ async function recordMetric(env: IngestEnv, scope: ProjectScope, blobs: string[]
 
 const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
-const LOGSET_ALLOWED_ORIGIN = "https://logset.releasekit.example.com";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 function buildZeroFilledHourlyTrend(
@@ -1093,10 +1092,11 @@ function projectTrendStatement(db: D1Database, projectId: string, nowMs: number,
   ).bind(projectId, sinceHour);
 }
 
-export function validateLogsetUrl(rawUrl: string): string {
+export function validateLogsetUrl(rawUrl: string, logsetPublicOrigin: string): string {
+  const allowedOrigin = new URL(logsetPublicOrigin).origin;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 500) {
-    throw new ApiError(422, "INVALID_LOGSET_URL", "logsetUrl は https://logset.releasekit.example.com/ で始まる有効な URL を指定してください。");
+    throw new ApiError(422, "INVALID_LOGSET_URL", `logsetUrl は ${allowedOrigin}/ で始まる有効な URL を指定してください。`);
   }
   let parsed: URL;
   try {
@@ -1106,11 +1106,11 @@ export function validateLogsetUrl(rawUrl: string): string {
   }
   if (
     parsed.protocol !== "https:"
-    || parsed.origin !== LOGSET_ALLOWED_ORIGIN
+    || parsed.origin !== allowedOrigin
     || parsed.username !== ""
     || parsed.password !== ""
   ) {
-    throw new ApiError(422, "INVALID_LOGSET_URL", "logsetUrl は https://logset.releasekit.example.com/ 配下の URL のみ指定できます。");
+    throw new ApiError(422, "INVALID_LOGSET_URL", `logsetUrl は ${allowedOrigin}/ 配下の URL のみ指定できます。`);
   }
   return parsed.toString();
 }
@@ -1197,6 +1197,7 @@ function releaseSummary(
 
 export async function linkReleaseChangelog(
   db: D1Database,
+  logsetPublicOrigin: string,
   scope: ProjectScope,
   input: {
     version: string;
@@ -1211,7 +1212,7 @@ export async function linkReleaseChangelog(
     throw new ApiError(422, "VALIDATION_ERROR", "バージョンを指定してください。");
   }
   const environment = (input.environment ?? "production").replace(/[\r\n\u0000]+/gu, "").trim().slice(0, 64) || "production";
-  const logsetUrl = validateLogsetUrl(input.logsetUrl);
+  const logsetUrl = validateLogsetUrl(input.logsetUrl, logsetPublicOrigin);
   const logsetEntryId = input.logsetEntryId?.trim() || null;
   if (logsetEntryId && !UUID_RE.test(logsetEntryId)) {
     throw new ApiError(422, "VALIDATION_ERROR", "logsetEntryId は UUID 形式で指定してください。");
@@ -3130,8 +3131,10 @@ export async function getIssueDetail(
   issueId: string,
   eventLimit = 10,
   eventsBucket?: R2Bucket,
+  options?: { includeRawEvents?: boolean },
 ): Promise<IssueDetail> {
-  const clampedLimit = Math.min(Math.max(eventLimit, 1), 50);
+  const includeRawEvents = options?.includeRawEvents !== false;
+  const clampedLimit = includeRawEvents ? Math.min(Math.max(eventLimit, 1), 50) : 0;
   const nowMs = now();
   const sinceHour = Math.floor(nowMs / HOUR_MS) * HOUR_MS - 23 * HOUR_MS;
   const [issues, eventsRes, trend, dropped, ...groups] = await db.batch([
@@ -3161,8 +3164,8 @@ export async function getIssueDetail(
     totalSampledDropped: Number(dropped.results[0]?.total_dropped ?? 0),
   };
 
-  const issue = mapIssue(row);
-  const rawEvents = eventsRes.results;
+  const issue = mapIssue(includeRawEvents ? row : { ...row, sample_context_json: "{}" });
+  const rawEvents = includeRawEvents ? eventsRes.results : [];
   const latestFullEvent = rawEvents[0]?.r2_event_key
     ? await loadFullEventFromR2(eventsBucket, rawEvents[0].r2_event_key)
     : null;

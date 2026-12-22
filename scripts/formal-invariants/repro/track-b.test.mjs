@@ -244,7 +244,7 @@ async function replayI8(cron) {
   db.prepare(`INSERT INTO links (id, code, circle_id, destination_url, created_by_user_id, created_at, updated_at)
     VALUES ('1','example',?,'https://example.com/base','user',1,1)`).run(circle);
   db.prepare(`INSERT INTO link_schedules SELECT 's',id,circle_id,?,2,NULL,NULL,NULL,'user',1 FROM links`).run(scheduled);
-  const runtime = { db: DB, shortOrigin: 'https://li1.example', limitOperation() {}, flushPublicCachePurges() {} };
+  const runtime = { db: DB, shortOrigin: 'https://li1.example', publicOrigin: 'https://manage.example', limitOperation() {}, flushPublicCachePurges() {} };
   const auth = { account: { id: 'user' }, circles: [{ id: circle, permissions: ['link.update'], works: [] }] };
   const read = () => db.prepare('SELECT destination_url FROM links').get().destination_url;
   await updateLink(runtime, auth, { linkId: '1', destinationUrl: manual });

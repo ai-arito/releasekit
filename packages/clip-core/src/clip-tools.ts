@@ -45,10 +45,12 @@ export function accountHubToolCatalog() {
   }));
 }
 
+type ClipToolPermission = "clip.view" | "clip.raw.view" | "clip.manage";
+
 function requireCircle(
   authorization: HubCallerAuthorization,
   circleId: string,
-  requiredPermission: "clip.view" | "clip.manage",
+  requiredPermission: ClipToolPermission,
 ): AuthorizedCircle {
   const circle = authorization.circles.find((entry) => entry.id === circleId);
   if (!circle || !circle.permissions.includes("clip.view") || !circle.permissions.includes(requiredPermission)) {
@@ -61,14 +63,14 @@ function requireWork(
   authorization: HubCallerAuthorization,
   circleId: string,
   projectId: string,
-  requiredPermission: "clip.view" | "clip.manage",
-): AuthorizedWork {
+  requiredPermission: ClipToolPermission,
+): { circle: AuthorizedCircle; work: AuthorizedWork } {
   const circle = requireCircle(authorization, circleId, requiredPermission);
   const work = circle.works.find((entry) => entry.id === projectId);
   if (!work) {
     throw new ApiError(403, "PERMISSION_REQUIRED", "この作品にアクセスする権限がありません。");
   }
-  return work;
+  return { circle, work };
 }
 
 export async function executeClipTool(
@@ -84,11 +86,10 @@ export async function executeClipTool(
 
   function project<T extends { circleId: string; projectId: string }>(
     schema: { parse(value: unknown): T },
-    permission: "clip.view" | "clip.manage",
+    permission: ClipToolPermission,
   ) {
     const input = schema.parse(rawInput);
-    const work = requireWork(authorization, input.circleId, input.projectId, permission);
-    return { input, work };
+    return { input, ...requireWork(authorization, input.circleId, input.projectId, permission) };
   }
 
   switch (name) {
@@ -210,22 +211,26 @@ export async function executeClipTool(
     }
 
     case "list_issues": {
-      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.list_issues, "clip.view");
-      return listIssues(env.DB, input, input);
+      const { input, circle } = project(CLIP_TOOL_INPUT_SCHEMAS.list_issues, "clip.view");
+      const result = await listIssues(env.DB, input, input);
+      if (circle.permissions.includes("clip.raw.view")) return result;
+      return { ...result, items: result.items.map(issue => ({ ...issue, sampleContext: {} })) };
     }
 
     case "get_issue": {
-      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.get_issue, "clip.view");
-      return getIssueDetail(env.DB, input, input.issueId, input.eventLimit, env.CLIP_EVENTS);
+      const { input, circle } = project(CLIP_TOOL_INPUT_SCHEMAS.get_issue, "clip.view");
+      return getIssueDetail(env.DB, input, input.issueId, input.eventLimit, env.CLIP_EVENTS, {
+        includeRawEvents: circle.permissions.includes("clip.raw.view"),
+      });
     }
 
     case "list_issue_events": {
-      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.list_issue_events, "clip.view");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.list_issue_events, "clip.raw.view");
       return listIssueEvents(env.DB, input, input.issueId, input.limit, input.offset);
     }
 
     case "get_event": {
-      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.get_event, "clip.view");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.get_event, "clip.raw.view");
       return getEventDetail(env.DB, input, input.eventId, env.CLIP_EVENTS);
     }
 
@@ -234,11 +239,12 @@ export async function executeClipTool(
       if (input.status === undefined && input.note === undefined) {
         throw new ApiError(422, "VALIDATION_ERROR", "status または note のいずれかを指定してください。");
       }
-      requireWork(authorization, input.circleId, input.projectId, "clip.manage");
-      return updateIssue(env.DB, input, input.issueId, {
+      const { circle } = requireWork(authorization, input.circleId, input.projectId, "clip.manage");
+      const issue = await updateIssue(env.DB, input, input.issueId, {
         status: input.status,
         note: input.note,
       });
+      return circle.permissions.includes("clip.raw.view") ? issue : { ...issue, sampleContext: {} };
     }
 
     case "delete_issue": {
@@ -247,7 +253,7 @@ export async function executeClipTool(
     }
 
     case "export_issues_for_ai": {
-      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.export_issues_for_ai, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.export_issues_for_ai, "clip.raw.view");
       return exportIssuesForAi(env.DB, input, work.name, input);
     }
 
@@ -271,7 +277,7 @@ export async function executeClipTool(
     }
 
     case "get_crash_forensics": {
-      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_crash_forensics, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_crash_forensics, "clip.raw.view");
       const report = await getCrashForensics(env, input, input);
       return { projectId: input.projectId, projectName: work.name, ...report };
     }
@@ -302,7 +308,7 @@ export async function executeClipTool(
 
     case "link_release_changelog": {
       const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.link_release_changelog, "clip.manage");
-      const release = await linkReleaseChangelog(env.DB, input, {
+      const release = await linkReleaseChangelog(env.DB, env.LOGSET_PUBLIC_ORIGIN, input, {
         version: input.version,
         environment: input.environment,
         logsetEntryId: input.logsetEntryId,
@@ -313,13 +319,13 @@ export async function executeClipTool(
     }
 
     case "list_feedback": {
-      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.list_feedback, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.list_feedback, "clip.raw.view");
       const result = await listFeedbackReports(env.DB, input, input);
       return { projectId: input.projectId, projectName: work.name, ...result };
     }
 
     case "get_feedback": {
-      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_feedback, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_feedback, "clip.raw.view");
       const detail = await getFeedbackDetail(env.DB, input, input.feedbackId);
       return { projectId: input.projectId, projectName: work.name, ...detail };
     }
@@ -329,11 +335,28 @@ export async function executeClipTool(
       if (input.status === undefined && input.note === undefined) {
         throw new ApiError(422, "VALIDATION_ERROR", "status または note のいずれかを指定してください。");
       }
-      requireWork(authorization, input.circleId, input.projectId, "clip.manage");
-      return updateFeedbackReport(env.DB, input, input.feedbackId, {
+      const { circle } = requireWork(authorization, input.circleId, input.projectId, "clip.manage");
+      const feedback = await updateFeedbackReport(env.DB, input, input.feedbackId, {
         status: input.status,
         note: input.note,
       });
+      if (circle.permissions.includes("clip.raw.view")) return feedback;
+      return {
+        id: feedback.id,
+        circleId: feedback.circleId,
+        projectId: feedback.projectId,
+        externalId: feedback.externalId,
+        associatedEventId: feedback.associatedEventId,
+        gameVersion: feedback.gameVersion,
+        environment: feedback.environment,
+        engine: feedback.engine,
+        status: feedback.status,
+        note: feedback.note,
+        occurredAt: feedback.occurredAt,
+        receivedAt: feedback.receivedAt,
+        createdAt: feedback.createdAt,
+        updatedAt: feedback.updatedAt,
+      };
     }
   }
 }

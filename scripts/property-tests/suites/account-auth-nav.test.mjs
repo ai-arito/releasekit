@@ -57,7 +57,7 @@ const source = `
   const generateRegistrationOptions = options => options;
   const verifyRegistrationResponse = options => options;
   ${section("worker/routes/integrations", "const FOLDED_AUTHORIZATION_PARAMETERS", "function authorizationRequest")}
-  export { canonicalMcp, unfoldedAuthorizationQuery };
+  export { unfoldedAuthorizationQuery };
   export { workSummary, unavailableReason, parseWorkContext };
 `;
 const result = await build({
@@ -147,7 +147,7 @@ property("F2 f541b8f1 e8797972 880d2e08 MCP scope projection", array(constantFro
       assert.equal(a.readScopeForWrite(scope), scope.endsWith(".write") ? scope.replace(".write", ".read") : null);
       assert.equal(a.isAccountMcpScope(scope + ".unknown"), false);
     }
-    assert.equal(a.requiresReauthentication(scopes), scopes.some(s => /^(security\.)|\.write$/.test(s)));
+    assert.equal(a.requiresReauthentication(scopes), scopes.some(s => /^(security\.|bot_mail\.)|\.write$/.test(s)));
     // Approval requires the corresponding read scope before circle selection.
     const grants = scopes.flatMap(s => [s, ...(s.endsWith(".write") ? [s.replace(".write", ".read")] : [])]);
     assert.equal(a.needsCircleSelection(grants), scopes.some(s => /^(circles|integrations|links|banners|changelogs|clip)\./.test(s)));
@@ -264,10 +264,11 @@ property("F6 06ca5053 670bd9d1 cookie coexistence", tuple(id, boolean()), (a, [v
 
 // f555efd4: a connector may fold authorization parameters into resource.
 property("F6 f555efd4 folded MCP resource", tuple(word, id), (a, [client, state]) => {
+  const canonicalMcp = "https://kit.selfhost.example/mcp";
   const nested = new URLSearchParams({ client_id: client, state });
-  const query = "?" + new URLSearchParams({ resource: a.canonicalMcp + "?" + nested });
-  const unfolded = new URLSearchParams(a.unfoldedAuthorizationQuery(query));
-  assert.equal(unfolded.get("resource"), a.canonicalMcp);
+  const query = "?" + new URLSearchParams({ resource: canonicalMcp + "?" + nested });
+  const unfolded = new URLSearchParams(a.unfoldedAuthorizationQuery(query, canonicalMcp));
+  assert.equal(unfolded.get("resource"), canonicalMcp);
   assert.deepEqual(unfolded.getAll("client_id"), [client]);
   assert.deepEqual(unfolded.getAll("state"), [state]);
 }, { unfoldedAuthorizationQuery: query => query });
@@ -291,8 +292,9 @@ property("F6 f0748857 670bd9d1 resource and SSO navigation", tuple(id, id, urlPa
     assert.throws(() => a.resourceId("work", work + "!"), { code: "WORK_NOT_FOUND" });
     assert.equal(a.safeInternalNavHref(path), path);
     assert.equal(a.safeInternalNavHref("http://example.test" + path), null);
-    const summary = a.workSummary({ id: work, circle_id: circle, icon_key: "fixture", updated_at: time });
+    const summary = a.workSummary({ id: work, circle_id: circle, icon_key: "fixture", updated_at: time }, "https://kit.selfhost.example");
     const url = new URL(summary.iconUrl);
+    assert.equal(url.origin, "https://kit.selfhost.example");
     assert.equal(url.pathname, "/api/v1/circles/" + circle + "/works/" + work + "/icon");
     assert.equal(url.searchParams.get("v"), String(time));
   }, { resourceId: () => null });

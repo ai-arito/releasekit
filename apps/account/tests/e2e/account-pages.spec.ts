@@ -374,13 +374,19 @@ test('サークル詳細は初期・保存・復帰時の権限を共有し、�
 
 test('ReleaseKit の認可画面と MCP の接続先を確認する', async () => {
   const config = JSON.parse(readFileSync('dist/releasekit_account/wrangler.json', 'utf8'));
+  const origin = 'https://kit.selfhost.example';
   const mf = new Miniflare(convertV4MiniflareOptions({
     workers: [{
       name: 'releasekit-account',
       ...workerModules(),
       compatibilityDate: config.compatibility_date,
       compatibilityFlags: config.compatibility_flags,
-      bindings: config.vars,
+      bindings: {
+        ...config.vars,
+        APP_ORIGIN: origin + '/',
+        LOGSET_PUBLIC_ORIGIN: 'https://l.selfhost.example/',
+        CLIP_PUBLIC_ORIGIN: 'https://c.selfhost.example',
+      },
       kvNamespaces: ['OAUTH_KV'],
       assets: {
         directory: path.resolve('dist/client'),
@@ -390,11 +396,12 @@ test('ReleaseKit の認可画面と MCP の接続先を確認する', async () =
       },
     }],
   }));
-  const origin = 'https://releasekit.app';
   try {
     for (const route of ['/authorize?state=a%2Bb', '/integration/authorize', '/login', '/api/health', '/login/email']) {
       const response = await mf.dispatchFetch(origin + route, { redirect: 'manual' });
       expect(response.status, route).toBe(200);
+      const connect = response.headers.get('content-security-policy')?.match(/connect-src [^;]+/)?.[0].split(' ');
+      expect(connect).toEqual(expect.arrayContaining(['https://l.selfhost.example', 'https://c.selfhost.example']));
     }
     const server = await mf.dispatchFetch(origin + '/.well-known/oauth-authorization-server', { redirect: 'manual' });
     expect(await server.json()).toMatchObject({ issuer: origin, authorization_endpoint: origin + '/authorize', token_endpoint: origin + '/oauth/token' });

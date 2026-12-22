@@ -140,7 +140,7 @@ export const CLIP_TOOL_INPUT_SCHEMAS = {
     version: z.string().min(1).max(100).regex(/^[^\r\n\u0000]+$/u).describe("対象リリースバージョン（例: 1.2.0）"),
     environment: z.string().min(1).max(64).regex(/^[^\r\n\u0000]+$/u).optional().describe("対象環境（省略時は production）"),
     logsetEntryId: uuid.optional().describe("紐付ける logset 更新履歴エントリーの UUID"),
-    logsetUrl: z.string().url().max(500).describe("https://logset.releasekit.example.com/ で始まる公開更新履歴 URL"),
+    logsetUrl: z.string().url().max(500).describe("Logset の公開更新履歴 URL"),
     logsetTitle: z.string().max(200).regex(/^[^\r\n\u0000]*$/u).optional().describe("更新履歴の見出し（最大200文字）"),
   }).strict(),
 
@@ -274,7 +274,7 @@ export const CLIP_TOOL_CATALOG: Record<ClipToolName, ReturnType<typeof tool>> = 
   ),
   link_release_changelog: tool(
     "リリースと logset 更新履歴を紐付ける",
-    "作品の指定リリース（version / environment）に logset.releasekit.example.com の公開更新履歴 URL・見出し・エントリー ID を紐付けます。",
+    "作品の指定リリース（version / environment）に Logset の公開更新履歴 URL・見出し・エントリー ID を紐付けます。",
     "write",
   ),
   list_feedback: tool(

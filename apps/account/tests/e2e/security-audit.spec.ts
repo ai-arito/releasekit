@@ -1891,6 +1891,9 @@ test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 
     const li1Runtime = {
       db: li1Db,
       shortOrigin: 'https://links.releasekit.example.com',
+      publicOrigin: 'https://li1.releasekit.example.com',
+      bannerPublicOrigin: 'https://banner.releasekit.example.com',
+      logsetPublicOrigin: 'https://logset.releasekit.example.com',
       aiSearchEnabled: true,
       aiSearchMonthlyInputTokens: 3_000_000,
       aiSearchDailyInputTokens: 110_000,

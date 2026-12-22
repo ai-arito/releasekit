@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { buildSync } from "esbuild";
 import { resolve } from "node:path";
 
+export const origins = {
+  shortOrigin: "https://s.selfhost.example",
+  publicOrigin: "https://links.selfhost.example./",
+  bannerPublicOrigin: "https://b.selfhost.example/",
+  logsetPublicOrigin: "https://l.selfhost.example/",
+};
+
 export function loadCore(entry) {
   const result = buildSync({
     entryPoints: [resolve(import.meta.dirname, "../../..", entry)],

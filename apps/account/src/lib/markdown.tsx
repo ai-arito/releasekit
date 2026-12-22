@@ -132,7 +132,7 @@ function renderLink(label: ReactNode, href: string, key: number, docHref: (file:
     if (page) return <Link key={key} to={`${page}${relative[2] ?? ""}`}>{label}</Link>;
   }
   if (href.startsWith("#")) return <a key={key} href={href}>{label}</a>;
-  if (/^https?:\/\//u.test(href) || href.startsWith("/")) return <a key={key} href={href} target="_blank" rel="noreferrer">{label}</a>;
+  if (/^https?:\/\//u.test(href) || (href.startsWith("/") && !href.startsWith("//"))) return <a key={key} href={href} target="_blank" rel="noreferrer">{label}</a>;
   return <Fragment key={key}>{label}</Fragment>;
 }
 

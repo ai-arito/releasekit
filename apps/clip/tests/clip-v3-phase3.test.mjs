@@ -112,6 +112,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
       limits: standardLimits,
       bindings: {
         SYMBOLICATOR_URL: mockSym.url,
+        LOGSET_PUBLIC_ORIGIN: "https://l.selfhost.example/",
       },
     });
     const mfUrl = await mf.ready;
@@ -159,7 +160,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
           id: CIRCLE_ID,
           name: "テストサークル",
           role: "owner",
-          permissions: ["clip.view", "clip.manage"],
+          permissions: ["clip.view", "clip.raw.view", "clip.manage"],
           works: [
             { id: PROJECT_ID, name: "Unity 3D Forensics" },
             { id: PROJECT_B_ID, name: "Other Project" },
@@ -516,9 +517,9 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
 
     for (const badUrl of [
       "https://evil.example/p/demo",
-      "http://logset.releasekit.example.com/p/demo",
+      "http://l.selfhost.example/p/demo",
       "javascript:alert(1)",
-      "https://user:pass@logset.releasekit.example.com/p/demo",
+      "https://user:pass@l.selfhost.example/p/demo",
     ]) {
       const badLinkRes = await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_ID}/releases/2.5.0/logset`, {
         method: "PUT",
@@ -532,14 +533,14 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
       method: "PUT",
       headers: { ...authHeaders, "content-type": "application/json" },
       body: JSON.stringify({
-        logsetUrl: "https://logset.releasekit.example.com/p/demo-2-5-0",
+        logsetUrl: "https://l.selfhost.example/p/demo-2-5-0",
         logsetTitle: "v2.5.0 GPU 安定化アップデート",
         logsetEntryId: "99999999-9999-4999-8999-999999999999",
       }),
     });
     assert.equal(linkRes.status, 200);
     const linkedRelease = (await linkRes.json()).data;
-    assert.equal(linkedRelease.logsetUrl, "https://logset.releasekit.example.com/p/demo-2-5-0");
+    assert.equal(linkedRelease.logsetUrl, "https://l.selfhost.example/p/demo-2-5-0");
     assert.equal(linkedRelease.logsetTitle, "v2.5.0 GPU 安定化アップデート");
     assert.equal(linkedRelease.logsetEntryId, "99999999-9999-4999-8999-999999999999");
 
@@ -551,7 +552,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
     assert.equal(releasesData.hourlyTrend.length, 24);
     const rel250 = releasesData.releases.find((r) => r.version === "2.5.0");
     assert.ok(rel250, "Release 2.5.0 should appear in /releases");
-    assert.equal(rel250.logsetUrl, "https://logset.releasekit.example.com/p/demo-2-5-0");
+    assert.equal(rel250.logsetUrl, "https://l.selfhost.example/p/demo-2-5-0");
     assert.equal(rel250.logsetTitle, "v2.5.0 GPU 安定化アップデート");
     assert.equal(rel250.hourlyTrend.length, 24);
     assert.ok(rel250.openIssues >= 2);
@@ -646,7 +647,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
       method: "PUT",
       headers: { ...authHeaders, "content-type": "application/json" },
       body: JSON.stringify({
-        logsetUrl: "https://logset.releasekit.example.com/p/demo-2-4-0",
+        logsetUrl: "https://l.selfhost.example/p/demo-2-4-0",
         logsetTitle: "v2.4.0 過去リリース",
       }),
     });
@@ -654,7 +655,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
     const linkedOld = (await linkOldRes.json()).data;
     assert.equal(linkedOld.version, "2.4.0");
     assert.equal(linkedOld.lastSeenAt, olderTs, "Historical release last_seen_at must not be overwritten");
-    assert.equal(linkedOld.logsetUrl, "https://logset.releasekit.example.com/p/demo-2-4-0");
+    assert.equal(linkedOld.logsetUrl, "https://l.selfhost.example/p/demo-2-4-0");
 
     const releasesAfterOldLinkRes = await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_ID}/releases`, {
       headers: authHeaders,
@@ -673,7 +674,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
       circleId: CIRCLE_ID,
       projectId: PROJECT_ID,
       version: "2.6.0",
-      logsetUrl: "https://logset.releasekit.example.com/p/demo-2-6-0",
+      logsetUrl: "https://l.selfhost.example/p/demo-2-6-0",
     }, hubAuthViewOnly);
     assert.equal(deniedLinkCall.status, 403);
 
@@ -681,11 +682,11 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
       circleId: CIRCLE_ID,
       projectId: PROJECT_ID,
       version: "2.6.0",
-      logsetUrl: "https://logset.releasekit.example.com/p/demo-2-6-0",
+      logsetUrl: "https://l.selfhost.example/p/demo-2-6-0",
       logsetTitle: "v2.6.0 ホットフィックス",
     });
     assert.equal(linkMcpCall.status, 200);
-    assert.equal(linkMcpCall.body.data.release.logsetUrl, "https://logset.releasekit.example.com/p/demo-2-6-0");
+    assert.equal(linkMcpCall.body.data.release.logsetUrl, "https://l.selfhost.example/p/demo-2-6-0");
 
     const badMcpLink = await callTool("link_release_changelog", {
       circleId: CIRCLE_ID,
@@ -709,7 +710,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
     });
     assert.equal(relHealthCall.status, 200);
     assert.equal(relHealthCall.body.data.hourlyTrend.length, 24);
-    assert.ok(relHealthCall.body.data.releases.some((r) => r.version === "2.6.0" && r.logsetUrl === "https://logset.releasekit.example.com/p/demo-2-6-0"));
+    assert.ok(relHealthCall.body.data.releases.some((r) => r.version === "2.6.0" && r.logsetUrl === "https://l.selfhost.example/p/demo-2-6-0"));
 
     // Indirect prompt injection fence escalation in get_crash_forensics (stack & attachment containing ``` )
     const fenceEventId = "c".repeat(32);

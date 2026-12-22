@@ -82,6 +82,7 @@ export type ClipIngestBridge = {
 export type ClipEnv = {
   DB: D1Database;
   APP_ORIGIN: string;
+  LOGSET_PUBLIC_ORIGIN: string;
   ACCOUNT_ORIGIN: string;
   SERVICE_EMERGENCY_STOP?: "true" | "false";
   TOKEN_ENCRYPTION_KEY: string;

@@ -34,7 +34,8 @@ type LogsetAccess = Awaited<ReturnType<typeof authorizeLogsetSession>>;
 export function createAccountLogsetRuntime(env: Bindings, access?: LogsetAccess): LogsetRuntime {
   return {
     db: env.LOGSET_DB,
-    publicOrigin: env.LOGSET_PUBLIC_ORIGIN,
+    publicOrigin: new URL(env.LOGSET_PUBLIC_ORIGIN).origin,
+    li1ShortOrigin: env.LI1_SHORT_ORIGIN,
     limitOperation: async (key: string) => {
       if (!(await env.LOGSET_OPERATION_LIMITER.limit({ key })).success) {
         throw new LogsetApiError(429, "RATE_LIMITED", "しばらくしてからもう一度お試しください。");
@@ -74,7 +75,7 @@ async function issueLogsetLi1Link(env: Bindings, input: Parameters<LogsetRuntime
     `/o/${input.publicOutputId}.json`,
   ]);
   if (
-    destination.origin !== "https://logset.releasekit.example.com"
+    destination.origin !== new URL(env.LOGSET_PUBLIC_ORIGIN).origin
     || !allowedPathnames.has(destination.pathname)
     || destination.username
     || destination.password

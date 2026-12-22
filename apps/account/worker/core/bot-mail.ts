@@ -26,31 +26,46 @@ export function isBotMailToolName(name: string): name is BotMailToolName {
 
 export const BOT_MAIL_TOOL_CATALOG: Record<
   BotMailToolName,
-  { title: string; description: (domain: string) => string; readOnly: boolean; destructive: boolean }
+  {
+    title: string;
+    description: (domain: string) => string;
+    requiredScope: "bot_mail.read" | "bot_mail.write";
+    readOnly: boolean;
+    destructive: boolean;
+    requireConfirmation: boolean;
+  }
 > = {
   bot_mail_list_messages: {
     title: "Botメール一覧を取得",
     description: (domain) => `${domain} で送受信したメールの一覧を新しい順で取得します。`,
+    requiredScope: "bot_mail.read",
     readOnly: true,
     destructive: false,
+    requireConfirmation: false,
   },
   bot_mail_get_message: {
     title: "Botメール本文を取得",
     description: (domain) => `指定したIDの ${domain} メールのヘッダーと本文を取得します。`,
+    requiredScope: "bot_mail.read",
     readOnly: true,
     destructive: false,
+    requireConfirmation: false,
   },
   bot_mail_send_message: {
     title: "Botメールを送信",
     description: (domain) => `${domain} の任意のアドレスから指定宛先へメールを送信し、送信履歴を保存します。`,
+    requiredScope: "bot_mail.write",
     readOnly: false,
     destructive: false,
+    requireConfirmation: true,
   },
   bot_mail_delete_message: {
     title: "Botメールを削除",
     description: (domain) => `指定したIDの ${domain} メールを保存領域から削除します。`,
+    requiredScope: "bot_mail.write",
     readOnly: false,
-    destructive: false,
+    destructive: true,
+    requireConfirmation: true,
   },
 };
 
@@ -97,6 +112,12 @@ export function getOwnedBotMailDomain(
 ): string | null {
   const ownerId = typeof env.BOT_MAIL_OWNER_USER_ID === "string" ? env.BOT_MAIL_OWNER_USER_ID.trim() : "";
   return ownerId.length > 0 && userId === ownerId ? getBotMailDomain(env) : null;
+}
+
+export function requireBotMailOwner(env: Bindings, userId: string): string {
+  const domain = getOwnedBotMailDomain(env, userId);
+  if (domain === null) throw new ApiError(403, "BOT_MAIL_UNAVAILABLE", "Botメールを利用できません。");
+  return domain;
 }
 
 function extractEmailAddress(raw: string): string {
@@ -370,6 +391,9 @@ export async function handleBotInboundEmail(
     in_reply_to: headerValue("in-reply-to"),
     references_header: headerValue("references"),
     text_body: textBody, html_body: htmlBody, raw_size: message.rawSize,
+    auth_results: firstAuthenticationResults(
+      message.headers?.get("Authentication-Results") ?? headers.get("authentication-results") ?? null,
+    ).raw,
     read_at: null, created_at: createdAt,
   });
   return true;
@@ -390,6 +414,7 @@ type BotMailRow = {
   text_body: string | null;
   html_body: string | null;
   raw_size: number;
+  auth_results: string | null;
   read_at: number | null;
   created_at: number;
 };
@@ -399,14 +424,14 @@ function insertMessage(db: D1Database, row: BotMailRow) {
     `INSERT INTO bot_mail_messages (
       id, direction, envelope_from, envelope_to, from_header, to_header,
       reply_to, subject, message_id, in_reply_to, references_header,
-      text_body, html_body, raw_size, read_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      text_body, html_body, raw_size, auth_results, read_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).bind(
     row.id, row.direction, row.envelope_from, row.envelope_to, row.from_header, row.to_header,
     row.reply_to, row.subject, row.message_id, row.in_reply_to, row.references_header,
     clampString(row.text_body, MAX_TEXT_BODY_CHARS),
     clampString(row.html_body, MAX_HTML_BODY_CHARS),
-    row.raw_size, row.read_at, row.created_at,
+    row.raw_size, row.auth_results, row.read_at, row.created_at,
   ).run();
 }
 
@@ -416,10 +441,61 @@ function makeSnippet(textBody: string | null, htmlBody: string | null): string {
   return collapsed.length <= 160 ? collapsed : `${collapsed.slice(0, 160)}...`;
 }
 
+// Fetch joins repeated headers with commas. Only the first field supplies verdicts.
+function firstAuthenticationResults(value: string | null) {
+  if (value === null) return { raw: null, visible: "" };
+  const header = value.slice(0, 2_000);
+  let quoted = false;
+  let depth = 0;
+  let visible = "";
+  let index = 0;
+  for (; index < header.length; index++) {
+    const char = header[index];
+    if (quoted || depth > 0) {
+      if (char === "\\") index++;
+      else if (quoted) quoted = char !== '"';
+      else if (char === "(") depth++;
+      else if (char === ")") depth--;
+      continue;
+    }
+    if (char === ",") break;
+    if (char === '"') quoted = true;
+    if (char === "(") depth++;
+    visible += quoted || depth > 0 ? " " : char;
+  }
+  return { raw: header.slice(0, index), visible };
+}
+
+function parseAuthenticationResults(value: string | null) {
+  const { raw, visible } = firstAuthenticationResults(value);
+  const result = (pattern: RegExp) => visible.match(pattern)?.[1]?.toLowerCase() ?? null;
+  return {
+    raw,
+    dmarc: result(/(?:^|;)\s*dmarc\s*=\s*([a-z]+)\b/iu),
+    spf: result(/(?:^|;)\s*spf\s*=\s*([a-z]+)\b/iu),
+    dkim: result(/(?:^|;)\s*dkim\s*=\s*([a-z]+)\b/iu),
+  };
+}
+
+export async function purgeExpiredBotMailMessages(
+  db: D1Database,
+  current = Date.now(),
+  { retentionMs = 90 * 24 * 60 * 60 * 1000, maxMessages = 5_000 } = {},
+) {
+  const [expired, overflow] = await db.batch([
+    db.prepare("DELETE FROM bot_mail_messages WHERE created_at < ?").bind(current - retentionMs),
+    db.prepare(`DELETE FROM bot_mail_messages WHERE id IN (
+      SELECT id FROM bot_mail_messages ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?
+    )`).bind(maxMessages),
+  ]);
+  return { expiredDeleted: expired!.meta.changes, overflowDeleted: overflow!.meta.changes };
+}
+
 function messageView(row: BotMailRow, detailed: boolean) {
   return {
     id: row.id,
     direction: row.direction,
+    authentication: row.direction === "inbound" ? parseAuthenticationResults(row.auth_results) : null,
     from: row.from_header,
     envelopeFrom: row.envelope_from,
     to: row.to_header,
@@ -448,10 +524,7 @@ export async function executeBotMailTool(
   name: BotMailToolName,
   rawInput: unknown,
 ): Promise<unknown> {
-  const domain = getOwnedBotMailDomain(env, userId);
-  if (domain === null) {
-    throw new ApiError(403, "FORBIDDEN", "このツールは利用できません。");
-  }
+  const domain = requireBotMailOwner(env, userId);
 
   if (name === "bot_mail_list_messages") {
     const input = parseBotInput(BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_list_messages, rawInput);
@@ -473,7 +546,7 @@ export async function executeBotMailTool(
     if (beforeCreatedAt !== undefined) filter("created_at < ?", beforeCreatedAt);
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const sql = `SELECT id, direction, envelope_from, envelope_to, from_header, to_header,
-      subject, message_id, in_reply_to, text_body, html_body, raw_size, read_at, created_at
+      subject, message_id, in_reply_to, text_body, html_body, raw_size, auth_results, read_at, created_at
       FROM bot_mail_messages
       ${whereClause}
       ORDER BY created_at DESC, id DESC
@@ -489,7 +562,7 @@ export async function executeBotMailTool(
     const row = await env.DB.prepare(
       `SELECT id, direction, envelope_from, envelope_to, from_header, to_header,
         reply_to, subject, message_id, in_reply_to, references_header,
-        text_body, html_body, raw_size, read_at, created_at
+        text_body, html_body, raw_size, auth_results, read_at, created_at
         FROM bot_mail_messages WHERE id = ?`,
     ).bind(id).first<BotMailRow>();
     if (!row) throw new ApiError(404, "NOT_FOUND", "指定されたメールが見つかりません。");
@@ -556,7 +629,7 @@ export async function executeBotMailTool(
       in_reply_to: input.inReplyTo ?? null,
       references_header: input.references ?? null,
       text_body: textBody, html_body: htmlBody, raw_size: rawSize,
-      read_at: createdAt, created_at: createdAt,
+      auth_results: null, read_at: createdAt, created_at: createdAt,
     });
 
     return {

@@ -10,21 +10,21 @@ type Issuance = { link_id: string; circle_id: string; work_id: string; destinati
 
 function sourceConflict(): never { throw new Li1ApiError(409, "SOURCE_CONFLICT", "発行記録とリンクの内容が一致しません。"); }
 
-function canonicalIssueUrl(input: ServiceLinkIssueRequest): string {
+function canonicalIssueUrl(runtime: Pick<Li1Runtime, "bannerPublicOrigin" | "logsetPublicOrigin">, input: ServiceLinkIssueRequest): string {
   const url = new URL(input.destinationUrl);
   if (url.username || url.password || url.hash) throw new Li1ApiError(422, "VALIDATION_ERROR", "公開URLを確認してください。");
   if (input.source === "banner") {
     const locale = url.searchParams.get("locale");
     let canonicalLocale: string | undefined;
     try { if (locale) canonicalLocale = Intl.getCanonicalLocales(locale)[0]; } catch {}
-    if (url.origin !== "https://banner.releasekit.example.com" || url.pathname !== `/public/v1/works/${input.workId}/banners.json`
+    if (url.origin !== new URL(runtime.bannerPublicOrigin).origin || url.pathname !== `/public/v1/works/${input.workId}/banners.json`
       || !canonicalLocale || canonicalLocale !== locale || [...url.searchParams.keys()].length !== 1
       || input.issuanceId !== `${input.workId}:${locale}`) {
       throw new Li1ApiError(422, "VALIDATION_ERROR", "バナーの公開JSON URLと作品を確認してください。");
     }
   } else {
     const allowedLogsetPaths = new Set([`/o/${input.issuanceId}.json`, `/p/${input.issuanceId}`]);
-    if (url.origin !== "https://logset.releasekit.example.com" || !/^[A-Za-z0-9_-]{16}$/u.test(input.issuanceId)
+    if (url.origin !== new URL(runtime.logsetPublicOrigin).origin || !/^[A-Za-z0-9_-]{16}$/u.test(input.issuanceId)
       || !allowedLogsetPaths.has(url.pathname) || url.search) {
       throw new Li1ApiError(422, "VALIDATION_ERROR", "更新履歴の公開URLと出力を確認してください。");
     }
@@ -62,10 +62,10 @@ async function findOldestReusableLinkInRecentWindow(
 }
 
 export async function issueServiceLink(
-  runtime: Pick<Li1Runtime, "db" | "shortOrigin" | "limitOperation" | "flushPublicCachePurges">,
+  runtime: Pick<Li1Runtime, "db" | "shortOrigin" | "bannerPublicOrigin" | "logsetPublicOrigin" | "limitOperation" | "flushPublicCachePurges">,
   input: ServiceLinkIssueRequest,
 ): Promise<IssuedServiceLink> {
-  canonicalIssueUrl(input);
+  canonicalIssueUrl(runtime, input);
   const record = await recordedIssue(runtime, input);
   if (record) return record;
   if (await runtime.db.prepare("SELECT circle_id FROM suspended_circles WHERE circle_id = ?").bind(input.circleId).first()) {

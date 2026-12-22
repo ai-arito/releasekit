@@ -24,6 +24,7 @@ import {
   executeBotMailTool,
   getOwnedBotMailDomain,
   isBotMailToolName,
+  requireBotMailOwner,
 } from "../core/bot-mail";
 import { ApiError } from "../core/http";
 import { readBoundedJson } from "../core/bounded-json";
@@ -159,6 +160,7 @@ function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, ctx:
           inputSchema: botMailInputSchemas.get(toolName)!,
           annotations: { readOnlyHint: descriptor.readOnly, destructiveHint: descriptor.destructive },
           _meta: {
+            requiredScope: descriptor.requiredScope,
             usageScope: "account",
             catalogVersion: catalog.catalogVersion,
           },
@@ -200,8 +202,17 @@ function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, ctx:
           { maximumElements: MAX_TOOL_INPUT_ELEMENTS });
       }
       if (isBotMailToolName(name)) {
+        requireBotMailOwner(env, props.userId);
+        const descriptor = BOT_MAIL_TOOL_CATALOG[name];
+        if (!scopes.has(descriptor.requiredScope)) {
+          throw new ApiError(403, "OAUTH_SCOPE_REQUIRED", "この連携には必要な許可がありません。", { scope: descriptor.requiredScope });
+        }
+        const parsed = BOT_MAIL_TOOL_INPUT_SCHEMAS[name].safeParse(input);
+        if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。");
+        const confirmation = confirmationResult(descriptor.title, context, descriptor.destructive || descriptor.requireConfirmation);
+        if (confirmation) return confirmation;
         const response = (legacyProjectionServer ?? server).projectCallToolResult(
-          toolResult(await executeBotMailTool(env, props.userId, name, input)),
+          toolResult(await executeBotMailTool(env, props.userId, name, parsed.data)),
           undefined,
         );
         if (!response.isError) ctx.waitUntil(recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId));

@@ -1,3 +1,4 @@
+import { getOwnedBotMailDomain } from "../core/bot-mail";
 import { isAllowedOAuthRedirectUri, isLoopbackHost } from "../core/oauth-redirect";
 import type { Context } from "hono";
 import type { AuthorizedCircleOperationContext } from "../core/circle-operations";
@@ -36,7 +37,6 @@ import {
 import {
   requirePermission,
 } from "../core/permissions";
-import { ACCOUNT_ORIGIN } from "../../shared/services";
 import type { AppEnv } from "../types";
 
 const integrations = new Hono<AppEnv>();
@@ -93,9 +93,7 @@ function foldedAuthorizationParameters(value: string, resourceUrl: string): URLS
   return null;
 }
 
-const canonicalMcp = `${ACCOUNT_ORIGIN}/mcp`;
-
-function unfoldedAuthorizationQuery(query: string): string {
+function unfoldedAuthorizationQuery(query: string, canonicalMcp: string): string {
   if (!query.startsWith("?")) return query;
   const parameters = new URLSearchParams(query);
   const resources = parameters.getAll("resource");
@@ -127,7 +125,7 @@ async function parseAuthorizationRequest(c: import("hono").Context<AppEnv>, quer
   if (query.length > 8_000) {
     throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "連携リクエストを確認できませんでした。");
   }
-  const request = authorizationRequest(c, unfoldedAuthorizationQuery(query));
+  const request = authorizationRequest(c, unfoldedAuthorizationQuery(query, new URL("/mcp", c.env.APP_ORIGIN).href));
   try {
     const authRequest = await c.env.OAUTH_PROVIDER.parseAuthRequest(request);
     if (!isAllowedOAuthRedirectUri(authRequest.redirectUri)) {
@@ -142,12 +140,18 @@ async function parseAuthorizationRequest(c: import("hono").Context<AppEnv>, quer
   }
 }
 
-function supportedScopes(request: AuthRequest): AccountMcpScope[] {
+function supportedScopes(c: Context<AppEnv>, request: AuthRequest, granted: AccountMcpScope[] = []): AccountMcpScope[] {
   const scopes = request.scope.filter(isAccountMcpScope);
   if (scopes.length !== request.scope.length) {
     throw new ApiError(422, "UNSUPPORTED_OAUTH_SCOPE", "この連携が要求する権限には対応していません。");
   }
-  return scopes;
+  if (getOwnedBotMailDomain(c.env, c.get("user").id) !== null) return scopes;
+
+  const available = scopes.filter(scope => !scope.startsWith("bot_mail."));
+  if ((scopes.length > 0 && available.length === 0) || granted.some(scope => scope.startsWith("bot_mail."))) {
+    throw new ApiError(403, "BOT_MAIL_UNAVAILABLE", "Botメールを利用できません。");
+  }
+  return available;
 }
 
 
@@ -192,7 +196,7 @@ function redirectDestination(redirectUri: string): { uri: string; host: string; 
 integrations.get("/authorization-request", async (c) => {
   const query = new URL(c.req.url).search;
   const request = await parseAuthorizationRequest(c, query);
-  const scopes = supportedScopes(request);
+  const scopes = supportedScopes(c, request);
   const [client, circles] = await Promise.all([
     c.env.OAUTH_PROVIDER.lookupClient(request.clientId),
     circlesForUser(c),
@@ -223,7 +227,6 @@ const authorizeSchema = z.object({
 integrations.post("/authorization-request", async (c) => {
   const input = await parseJson(c, authorizeSchema);
   const request = await parseAuthorizationRequest(c, input.authorizationQuery);
-  const requestedScopes = supportedScopes(request);
   const client = await c.env.OAUTH_PROVIDER.lookupClient(request.clientId);
   if (!client) throw new ApiError(422, "OAUTH_CLIENT_NOT_FOUND", "連携元を確認できませんでした。");
 
@@ -235,6 +238,7 @@ integrations.post("/authorization-request", async (c) => {
     return jsonData(c, { redirectTo: redirect.toString() });
   }
 
+  const requestedScopes = supportedScopes(c, request, input.scopes);
   const grantedScopes = [...new Set(input.scopes)];
   if (grantedScopes.some((scope) => !requestedScopes.includes(scope))) {
     throw new ApiError(422, "OAUTH_SCOPE_NOT_REQUESTED", "要求されていない権限は許可できません。");

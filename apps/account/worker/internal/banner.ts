@@ -57,7 +57,7 @@ export async function createBannerPublicJsonLink(
   }
   const destinationUrl = new URL(
     `/public/v1/works/${encodeURIComponent(input.workId)}/banners.json`,
-    "https://banner.releasekit.example.com",
+    env.BANNER_PUBLIC_ORIGIN,
   );
   destinationUrl.searchParams.set("locale", locale);
   return issueServiceLink(env, {

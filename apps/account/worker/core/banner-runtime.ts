@@ -53,7 +53,7 @@ export function createAccountBannerRuntime(env: Bindings): BannerRuntime {
   return {
     db: env.BANNER_DB,
     media: env.BANNER_MEDIA,
-    publicOrigin: env.BANNER_PUBLIC_ORIGIN,
+    publicOrigin: new URL(env.BANNER_PUBLIC_ORIGIN).origin,
     publicMediaOrigin: env.BANNER_PUBLIC_MEDIA_ORIGIN,
     previewPathPrefix: "/api/v1/banner",
     maxMediaBytes: parsePositiveInt(env.BANNER_MAX_MEDIA_BYTES, 5 * 1024 * 1024),

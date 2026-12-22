@@ -80,7 +80,8 @@ export function createAccountClipIngestBridge(env: Bindings): ClipIngestBridge {
 export function createAccountClipEnv(env: Bindings): ClipEnv {
   return {
     DB: env.CLIP_DB,
-    APP_ORIGIN: env.CLIP_PUBLIC_ORIGIN || "https://clip.releasekit.example.com",
+    APP_ORIGIN: env.CLIP_PUBLIC_ORIGIN,
+    LOGSET_PUBLIC_ORIGIN: env.LOGSET_PUBLIC_ORIGIN,
     ACCOUNT_ORIGIN: env.APP_ORIGIN,
     TOKEN_ENCRYPTION_KEY: "",
     CLIP_EVENTS: env.CLIP_EVENTS,

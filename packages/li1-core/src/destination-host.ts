@@ -1,5 +1,5 @@
 function blockedIPv4(first: number, second: number): boolean {
-  return first === 0 || first === 10 || first === 127
+  return first === 0 || first === 10 || first === 127 || first >= 224
     || (first === 169 && second === 254)
     || (first === 172 && second >= 16 && second <= 31)
     || (first === 192 && second === 168)
@@ -15,11 +15,22 @@ function blockedIPv6(address: string): boolean {
   if (right === undefined ? zeros !== 0 : zeros < 1) return true;
   const words = [...head, ...Array<string>(zeros).fill("0"), ...tail].map(word => Number.parseInt(word, 16));
   const first = words[0]!;
+  const second = words[1]!;
+  if ((first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00 || (first & 0xff00) === 0xff00) return true;
+  if (first === 0x2001 && second === 0) return true;
+  if (first === 0x2002) return blockedIPv4(second >>> 8, second & 0xff);
+
+  const nat64 = first === 0x64 && second === 0xff9b;
+  if (nat64 && words[2] === 1) return true;
+  if (words[2] !== 0 || words[3] !== 0) return false;
+
+  const zeroPrefix = first === 0 && second === 0;
+  if (zeroPrefix && words[4] === 0 && words[5] === 0) return true;
+  const mapped = zeroPrefix && words[4] === 0 && words[5] === 0xffff;
+  const translated = zeroPrefix && words[4] === 0xffff && words[5] === 0;
+  const wellKnownNat64 = nat64 && words[4] === 0 && words[5] === 0;
   const high = words[6]!;
-  if ((first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00) return true;
-  if (words.slice(0, 5).some(word => word !== 0)) return false;
-  if (words[5] === 0xffff) return blockedIPv4(high >>> 8, high & 0xff);
-  return words[5] === 0 && high === 0 && (words[7] === 0 || words[7] === 1);
+  return (mapped || translated || wellKnownNat64) && blockedIPv4(high >>> 8, high & 0xff);
 }
 
 export function blockedDestinationHost(url: URL): boolean {

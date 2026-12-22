@@ -210,7 +210,7 @@ clip.put("/projects/:projectId/releases/:version/logset", projectRoute("clip.man
     }).strict(),
     16 * 1024,
   );
-  return jsonData(c, await linkReleaseChangelog(c.env.CLIP_DB, scope, {
+  return jsonData(c, await linkReleaseChangelog(c.env.CLIP_DB, c.env.LOGSET_PUBLIC_ORIGIN, scope, {
     version,
     environment: body.environment,
     logsetEntryId: body.logsetEntryId,

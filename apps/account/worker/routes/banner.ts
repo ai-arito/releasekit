@@ -147,7 +147,7 @@ banner.post("/public-json-links", async (c) => {
     issued.source !== "banner"
     || issued.workId !== target.workId
     || issued.destinationUrl !== target.destinationUrl
-    || issued.fixedUrl !== `https://links.releasekit.example.com/${issued.code}`
+    || issued.fixedUrl !== `${new URL(c.env.LI1_SHORT_ORIGIN).origin}/${issued.code}`
   ) {
     throw new ApiError(503, "INVALID_SERVICE_RESPONSE", "li1発行の応答を確認できませんでした。");
   }

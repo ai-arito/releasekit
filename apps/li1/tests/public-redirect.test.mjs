@@ -1,4 +1,4 @@
-import { checkDestinations, loadCore } from "./destination.mjs";
+import { checkDestinations, loadCore, origins } from "./destination.mjs";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -7,7 +7,8 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { unstable_splitSqlQuery } from "wrangler";
 
 test("link destinations reject local hosts and allow public addresses", () => {
-  checkDestinations(loadCore("packages/li1-core/src/links.ts").normalizeDestinationUrl);
+  const { normalizeDestinationUrl } = loadCore("packages/li1-core/src/links.ts");
+  checkDestinations(url => normalizeDestinationUrl(url, origins));
 });
 
 test("redirects honor schedule boundaries without cron and preserve manual edits", async () => {

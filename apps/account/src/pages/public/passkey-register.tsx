@@ -90,7 +90,7 @@ export function PasskeyRegisterPage() {
       const result = await api<{ userId: string; redirectTo: string }>("/auth/passkey/registration/verify", { method: "POST", ...jsonBody(response) });
       trackFunnelEvent("registration_complete", { method: "passkey" });
       showToast("パスキーを登録しました。");
-      continueTo(result.redirectTo);
+      continueTo(authReturnPath(result.redirectTo));
     } catch (caught) {
       setError(passkeyErrorMessage(caught));
     } finally {

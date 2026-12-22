@@ -62,7 +62,7 @@ export function normalizeMemo(value: string): string {
   return memo;
 }
 
-export function normalizeDestinationUrl(value: string): string {
+export function normalizeDestinationUrl(value: string, runtime: Pick<Li1Runtime, "shortOrigin" | "publicOrigin">): string {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > 2_048) {
     throw new Li1ApiError(422, "INVALID_DESTINATION_URL", "有効なリンク先URLを入力してください。");
@@ -86,8 +86,11 @@ export function normalizeDestinationUrl(value: string): string {
     throw new Li1ApiError(422, "INVALID_DESTINATION_URL", "公開されたURLを入力してください。");
   }
   url.hostname = url.hostname.replace(/\.+$/u, "");
-  if (url.hostname === "links.releasekit.example.com" || url.hostname === "li1.releasekit.example.com") {
-    throw new Li1ApiError(422, "LI1_DESTINATION_NOT_ALLOWED", "links.releasekit.example.com と li1.releasekit.example.com の URL はリンク先に指定できません。");
+  const ownHosts = [runtime.shortOrigin, runtime.publicOrigin].map(origin =>
+    new URL(origin).hostname.toLowerCase().replace(/\.+$/u, ""),
+  );
+  if (ownHosts.includes(url.hostname.toLowerCase())) {
+    throw new Li1ApiError(422, "LI1_DESTINATION_NOT_ALLOWED", "短縮リンクと管理画面の URL はリンク先に指定できません。");
   }
   const normalized = url.toString();
   if (normalized.length > 2_048) {
@@ -292,7 +295,7 @@ export async function createLink(
   }
   const workId = input.workId == null ? null : workInCircle(circle, input.workId);
   await runtime.limitOperation(operationKey(authorization, input.circleId));
-  const destinationUrl = normalizeDestinationUrl(input.destinationUrl);
+  const destinationUrl = normalizeDestinationUrl(input.destinationUrl, runtime);
   const memo = input.memo === undefined ? "" : normalizeMemo(input.memo);
   const current = now();
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -379,7 +382,7 @@ export async function updateLink(
   const { existing, circle } = await authorizedExistingLink(runtime.db, authorization, input.linkId, "link.update");
   const workId = input.workId === undefined ? undefined : checkedWorkId(circle, input.workId);
   await runtime.limitOperation(operationKey(authorization, existing.circle_id));
-  const destinationUrl = input.destinationUrl === undefined ? undefined : normalizeDestinationUrl(input.destinationUrl);
+  const destinationUrl = input.destinationUrl === undefined ? undefined : normalizeDestinationUrl(input.destinationUrl, runtime);
   const forwardQuery = input.forwardQuery === undefined ? undefined : input.forwardQuery ? 1 : 0;
   const memo = input.memo === undefined ? undefined : normalizeMemo(input.memo);
   const updatedAt = now();

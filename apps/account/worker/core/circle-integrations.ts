@@ -1,4 +1,4 @@
-import { isLoopbackHost } from "./oauth-redirect";
+import { isAllowedWebOAuthRedirectUri } from "./oauth-redirect";
 import { z } from "zod";
 import type { Bindings } from "../types";
 import type { AuthorizedCircleOperationContext, CircleOperationContext } from "./circle-operations";
@@ -13,10 +13,7 @@ import {
 import { integrationSetupMarkdown } from "./integration-guide";
 import { assertAssignablePermissions, permissionsImpliedBy, type Permission } from "./permissions";
 
-const redirectUriSchema = z.url().max(2_000).refine((value) => {
-  const url = new URL(value);
-  return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname));
-}, "HTTPS URLまたはlocalhostのURLを指定してください。");
+const redirectUriSchema = z.string().max(2_000).refine(isAllowedWebOAuthRedirectUri, "HTTPS URLまたはlocalhostのURLを指定してください。");
 const optionalLegalUrlSchema = z.string().trim().max(2_000).refine((value) => {
   try {
     return new URL(value).protocol === "https:";

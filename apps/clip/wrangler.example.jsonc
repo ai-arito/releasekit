@@ -29,8 +29,9 @@
     "AccountHubInternalApi": { "type": "worker", "cache": { "enabled": false } }
   },
   "vars": {
+    "LOGSET_PUBLIC_ORIGIN": "https://logset.releasekit.example.com",
     "APP_ORIGIN": "https://clip.releasekit.example.com",
-    "ACCOUNT_ORIGIN": "https://releasekit.app",
+    "ACCOUNT_ORIGIN": "https://releasekit.example.com",
     "REDIRECT_APP_TO_ACCOUNT": "true",
     "CLIP_DAILY_QUEUE_LIMIT": "6500",
     "CLIP_PROJECT_DAILY_QUEUE_LIMIT": "3250",

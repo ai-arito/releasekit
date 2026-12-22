@@ -40,7 +40,7 @@ export function clipRuntime(options) {
       CLIP_PUBLIC_ORIGIN: clip.bindings.APP_ORIGIN,
       SESSION_TTL_DAYS: clip.bindings.SESSION_TTL_DAYS,
       ...Object.fromEntries(Object.entries(clip.bindings).filter(([key]) =>
-        key === "CLIP_MAX_SYMBOLS_BYTES" || key === "CLIP_PROJECT_SYMBOLS_MAX_BYTES"
+        key === "LOGSET_PUBLIC_ORIGIN" || key === "CLIP_MAX_SYMBOLS_BYTES" || key === "CLIP_PROJECT_SYMBOLS_MAX_BYTES"
       )),
     },
     ratelimits: { CLIP_SYMBOL_UPLOAD_LIMITER: { namespace_id: "5101", simple: { limit: 1000, period: 60 } } },

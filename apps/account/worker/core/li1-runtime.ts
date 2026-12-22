@@ -44,7 +44,10 @@ export function createAccountLi1Runtime(env: Bindings): Li1Runtime {
   return {
     db: env.LI1_DB,
     ai: env.AI,
-    shortOrigin: env.LI1_SHORT_ORIGIN || "https://links.releasekit.example.com",
+    shortOrigin: new URL(env.LI1_SHORT_ORIGIN).origin,
+    publicOrigin: env.LI1_PUBLIC_ORIGIN,
+    bannerPublicOrigin: env.BANNER_PUBLIC_ORIGIN,
+    logsetPublicOrigin: env.LOGSET_PUBLIC_ORIGIN,
     aiSearchEnabled: String(env.LI1_AI_SEARCH_ENABLED) === "true",
     aiSearchMonthlyInputTokens: parsePositiveInt(env.LI1_AI_SEARCH_MONTHLY_INPUT_TOKENS, 3_000_000),
     aiSearchDailyInputTokens: parsePositiveInt(env.LI1_AI_SEARCH_DAILY_INPUT_TOKENS, 110_000),

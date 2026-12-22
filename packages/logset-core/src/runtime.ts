@@ -52,6 +52,7 @@ export type IssuedLi1Link = {
 export type LogsetRuntime = {
   db: D1Database;
   publicOrigin: string;
+  li1ShortOrigin: string;
   limitOperation: (key: string) => Promise<void>;
   flushPublicCachePurges: () => void;
   currentAccountWorkLanguages: (

@@ -303,7 +303,7 @@ export async function issueServiceLink(env: Bindings, input: { source: "banner" 
 }
 export async function listServiceLinks(env: Bindings, input: ServiceLinkListRequest): Promise<ServiceLinkListResponse> {
   try {
-    return await listLi1ServiceLinks(env.LI1_DB, env.LI1_SHORT_ORIGIN || "https://links.releasekit.example.com", input);
+    return await listLi1ServiceLinks(env.LI1_DB, new URL(env.LI1_SHORT_ORIGIN).origin, input);
   } catch (error) {
     toAccountLi1ApiError(error);
   }

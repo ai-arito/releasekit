@@ -54,15 +54,15 @@ function renderPlugin(config: PluginEmbedConfig, engine: "rpgmaker" | "tyrano") 
   let template: string = rpg ? rpgmakerTemplate : tyranoConfigTemplate;
   if (rpg) {
     for (const key of ["GAME_VERSION", "PROJECT_ID", "INGEST_TOKEN"] as const) {
-      template = template.replaceAll("* @default __CLIP_" + key + "__", "* @default " + jsdocLine(values[key]));
+      template = template.replaceAll("* @default __CLIP_" + key + "__", () => "* @default " + jsdocLine(values[key]));
     }
   }
   for (const [key, value] of Object.entries(values)) {
     const placeholder = "__CLIP_" + key + "__";
     const encoded = JSON.stringify(value);
     template = rpg
-      ? template.replaceAll(JSON.stringify(placeholder), encoded)
-      : template.replaceAll(placeholder, encoded.slice(1, -1));
+      ? template.replaceAll(JSON.stringify(placeholder), () => encoded)
+      : template.replaceAll(placeholder, () => encoded.slice(1, -1));
   }
   return template;
 }

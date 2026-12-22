@@ -3,6 +3,8 @@ export const ACCOUNT_MCP_SCOPES = [
   "account.write",
   "security.read",
   "security.write",
+  "bot_mail.read",
+  "bot_mail.write",
   "circles.read",
   "circles.write",
   "integrations.read",
@@ -29,6 +31,8 @@ export const ACCOUNT_MCP_SCOPE_CONSENT_LABELS: Record<AccountMcpScope, string> =
   "account.write": "アカウントの基本設定を変更",
   "security.read": "ログイン方法とセッションを確認",
   "security.write": "ログイン方法とセッションを変更",
+  "bot_mail.read": "Botメールの送受信履歴を確認",
+  "bot_mail.write": "Botメールを送信・削除",
   "circles.read": "選択したサークルの情報を確認",
   "circles.write": "選択したサークルで許可済みの操作を実行",
   "integrations.read": "選択したサークルの外部連携を確認",
@@ -49,6 +53,8 @@ export const ACCOUNT_MCP_SCOPE_LABELS: Record<AccountMcpScope, string> = {
   "account.write": "アカウント設定の変更",
   "security.read": "ログイン方法・セッションの閲覧",
   "security.write": "ログイン方法・セッションの変更",
+  "bot_mail.read": "Botメールの送受信履歴の閲覧",
+  "bot_mail.write": "Botメールの送信・削除",
   "circles.read": "サークル情報の閲覧",
   "circles.write": "サークル内の操作",
   "integrations.read": "外部連携の閲覧",
@@ -67,6 +73,7 @@ export const ACCOUNT_MCP_SCOPE_LABELS: Record<AccountMcpScope, string> = {
 export const ACCOUNT_MCP_READ_SCOPE_FOR_WRITE = {
   "account.write": "account.read",
   "security.write": "security.read",
+  "bot_mail.write": "bot_mail.read",
   "circles.write": "circles.read",
   "integrations.write": "integrations.read",
   "links.write": "links.read",
@@ -89,7 +96,7 @@ export function needsCircleSelection(scopes: readonly AccountMcpScope[]): boolea
 }
 
 export function requiresReauthentication(scopes: readonly AccountMcpScope[]): boolean {
-  return scopes.some((scope) => scope.endsWith(".write") || scope.startsWith("security."));
+  return scopes.some((scope) => scope.endsWith(".write") || scope.startsWith("security.") || scope.startsWith("bot_mail."));
 }
 
 export const ACCOUNT_MCP_MAX_CIRCLES = 100;

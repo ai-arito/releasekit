@@ -1,7 +1,7 @@
 import type { SharedAccountProfile } from "@service-arito/brand/contracts";
 import { SERVICE_PERMISSIONS } from "../../shared/permissions";
 import { versionedMediaUrl } from "../../shared/media";
-import { ACCOUNT_ORIGIN, SERVICE_CATALOG } from "../../shared/services";
+import { SERVICE_CATALOG } from "../../shared/services";
 import { resolveWorkspaceSwitchForCircleIds, type InternalNavEnv } from "./internal-nav";
 import { CLIP_SERVICE_PERMISSIONS, type Permission } from "./permissions";
 import { circleServiceAccess, loadAuthorizationRows, type AccountRow, type WorkAuthorizationRow } from "./service-access";
@@ -12,31 +12,27 @@ const BANNER_PERMISSIONS = SERVICE_PERMISSIONS.banner;
 const LOGSET_PERMISSIONS = SERVICE_PERMISSIONS.logset;
 
 type SessionInput = { userId: string; accountSessionId: string; rows?: Awaited<ReturnType<typeof loadAuthorizationRows>> };
-type SessionAuthorizationEnv = InternalNavEnv & { DB: D1Database };
+type SessionAuthorizationEnv = InternalNavEnv & { DB: D1Database; APP_ORIGIN: string };
 type NoteScope = { circleId: string } | { workId: string };
 
-function mediaUrl(path: string, key: string | null, updatedAt: number) {
-  return key ? new URL(versionedMediaUrl(path, updatedAt), ACCOUNT_ORIGIN).toString() : null;
+function mediaUrl(origin: string, path: string, key: string | null, updatedAt: number) {
+  return key ? new URL(versionedMediaUrl(path, updatedAt), origin).toString() : null;
 }
 
-function avatarUrl(key: string | null, updatedAt: number) {
-  return mediaUrl("/api/v1/account/me/avatar", key, updatedAt);
-}
-
-function workSummary(row: WorkAuthorizationRow) {
+function workSummary(row: WorkAuthorizationRow, origin: string) {
   return {
     id: row.id,
     name: row.name,
-    iconUrl: mediaUrl(`/api/v1/circles/${row.circle_id}/works/${row.id}/icon`, row.icon_key, row.updated_at),
+    iconUrl: mediaUrl(origin, `/api/v1/circles/${row.circle_id}/works/${row.id}/icon`, row.icon_key, row.updated_at),
   };
 }
 
-function sessionAccount(row: AccountRow): SharedAccountProfile {
+function sessionAccount(row: AccountRow, origin: string): SharedAccountProfile {
   return {
     id: row.id,
     email: row.email,
     displayName: row.display_name,
-    avatarUrl: avatarUrl(row.avatar_key, row.updated_at),
+    avatarUrl: mediaUrl(origin, "/api/v1/account/me/avatar", row.avatar_key, row.updated_at),
     theme: row.theme,
     developerMode: Boolean(row.developer_mode),
   };
@@ -46,7 +42,7 @@ async function authorizeService<P extends Permission, W>(
   env: SessionAuthorizationEnv,
   input: SessionInput,
   permissions: readonly P[],
-  projectWork: (row: WorkAuthorizationRow) => W,
+  projectWork: (row: WorkAuthorizationRow, origin: string) => W,
   requiresWorkAccess?: (permissions: readonly P[]) => boolean,
   note?: NoteScope,
 ) {
@@ -66,13 +62,13 @@ async function authorizeService<P extends Permission, W>(
     if (canViewWorks) works.set(circle.id, visibleWorks);
     circles.push({
       ...circle,
-      iconUrl: mediaUrl(`/api/v1/circles/${circle.id}/icon`, iconKey, updatedAt),
+      iconUrl: mediaUrl(env.APP_ORIGIN, `/api/v1/circles/${circle.id}/icon`, iconKey, updatedAt),
       works: visibleWorks,
     });
   }
-  for (const row of workRows) works.get(row.circle_id)?.push(projectWork(row));
+  for (const row of workRows) works.get(row.circle_id)?.push(projectWork(row, env.APP_ORIGIN));
   const session = {
-    account: sessionAccount(account),
+    account: sessionAccount(account, env.APP_ORIGIN),
     accountSessionId: input.accountSessionId,
     services: [...SERVICE_CATALOG],
     ...(workspaceSwitch ? { workspaceSwitch } : {}),
@@ -96,7 +92,7 @@ export async function authorizeBannerSession(env: SessionAuthorizationEnv, input
   }
   const { session, permissionRows } = await authorizeService(
     env, input, BANNER_PERMISSIONS,
-    row => ({ ...workSummary(row), languageSettings: languageSettings(row) }),
+    row => ({ ...workSummary(row, env.APP_ORIGIN), languageSettings: languageSettings(row) }),
     permissions => permissions.includes("banner.view"), note,
   );
   const links = circleServiceAccess(permissionRows, LI1_PERMISSIONS);
@@ -109,7 +105,7 @@ export async function authorizeBannerSession(env: SessionAuthorizationEnv, input
 export async function authorizeLogsetSession(env: SessionAuthorizationEnv, input: SessionInput) {
   const { session } = await authorizeService(
     env, input, LOGSET_PERMISSIONS,
-    row => ({ ...workSummary(row), languageSettings: workLanguagesFromRow(row) }),
+    row => ({ ...workSummary(row, env.APP_ORIGIN), languageSettings: workLanguagesFromRow(row) }),
     permissions => permissions.includes("logset.view"),
   );
   return session;

@@ -7,6 +7,8 @@ import { readBoundedJson } from "./bounded-json";
 
 const tokenMaxBytes = 64 * 1024;
 const metadataMaxBytes = 32 * 1024;
+const maxJwksKeys = 16;
+const maxVerificationCandidates = 5;
 const jwksMaxBytes = 256 * 1024;
 const fetchTimeoutMilliseconds = 5_000;
 const maximumCredentialAgeSeconds = 5 * 60;
@@ -28,7 +30,7 @@ const jwkSchema = z.object({
 }).passthrough();
 
 const jwksSchema = z.object({
-  keys: z.array(jwkSchema).min(1),
+  keys: z.array(jwkSchema).min(1).max(maxJwksKeys),
 });
 
 const verifiedCredentialSchema = z.object({
@@ -135,14 +137,20 @@ function assertPublicVerificationJwk(key: IssuerKey, algorithm: string): void {
   if (key.key_ops !== undefined && !key.key_ops.includes("verify")) fail("KEY_INVALID");
 }
 
-async function verifyCompactSignature(
+export function parseIssuerKeys(value: unknown): IssuerKey[] {
+  const result = jwksSchema.safeParse(value);
+  if (!result.success) fail("KEY_INVALID", result.error);
+  return result.data.keys;
+}
+
+export async function verifyCompactSignature(
   data: string,
   signature: string,
   algorithm: string,
   keys: readonly IssuerKey[],
   kid?: string,
 ): Promise<boolean> {
-  const candidates = kid === undefined ? keys : keys.filter((key) => key.kid === kid);
+  const candidates = (kid === undefined ? keys : keys.filter((key) => key.kid === kid)).slice(0, maxVerificationCandidates);
   for (const key of candidates) {
     try {
       assertPublicVerificationJwk(key, algorithm);
@@ -258,10 +266,7 @@ export async function verifyEmailVerificationToken(
   if (!metadataResult.success) fail("METADATA_INVALID", metadataResult.error);
   if (!metadataResult.data.signing_alg_values_supported.includes(credentialAlgorithm)) fail("KEY_INVALID");
   const jwksUrl = safeHttpsUrl(metadataResult.data.jwks_uri);
-  const jwksResult = jwksSchema.safeParse(await fetchJson(fetch, jwksUrl, jwksMaxBytes));
-  if (!jwksResult.success) fail("KEY_INVALID", jwksResult.error);
-
-  const issuerKeys = jwksResult.data.keys;
+  const issuerKeys = parseIssuerKeys(await fetchJson(fetch, jwksUrl, jwksMaxBytes));
   const credentialKid = typeof unverifiedJwt.header.kid === "string" ? unverifiedJwt.header.kid : undefined;
   const verifier = async (data: string, signature: string) => verifyCompactSignature(
     data,

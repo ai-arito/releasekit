@@ -80,7 +80,8 @@ export function LoginPage() {
       const result = await api<LoginResult>("/auth/passkey/login/verify", { method: "POST", ...jsonBody(response) });
       if (result.theme) applyTheme(result.theme);
       if (result.restorationRequired) {
-        continueTo(requestedNext === null ? result.redirectTo : `${result.redirectTo}?next=${encodeURIComponent(next)}`);
+        const restorePath = authReturnPath(result.redirectTo);
+        continueTo(requestedNext === null ? restorePath : `${restorePath}?next=${encodeURIComponent(next)}`);
         return;
       }
       continueTo(requestedNext === null ? authReturnPath(result.redirectTo) : next);

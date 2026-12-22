@@ -849,7 +849,7 @@ export async function issueOutputLi1Link(
     (link.destinationUrl !== output.publicUrl && link.destinationUrl !== output.jsonUrl)
     || link.workId !== output.work.id
     || link.source !== "logset"
-    || link.fixedUrl !== `https://links.releasekit.example.com/${link.code}`
+    || link.fixedUrl !== `${new URL(runtime.li1ShortOrigin).origin}/${link.code}`
   ) {
     throw new LogsetApiError(503, "INVALID_ACCOUNT_RESPONSE", "発行したリンクのリンク先を確認できませんでした。");
   }

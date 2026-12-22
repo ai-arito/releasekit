@@ -64,7 +64,13 @@ function IntegrationDoc({ doc }: { doc: IntegrationDoc }) {
 
   useEffect(() => {
     if (!blocks || location.hash === "") return;
-    const target = document.getElementById(decodeURIComponent(location.hash.slice(1)));
+    let id: string;
+    try {
+      id = decodeURIComponent(location.hash.slice(1));
+    } catch {
+      return;
+    }
+    const target = document.getElementById(id);
     target?.scrollIntoView();
     target?.focus({ preventScroll: true });
   }, [blocks, location.hash]);
