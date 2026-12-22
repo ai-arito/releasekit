@@ -8,7 +8,7 @@ import { SERVICE_CATALOG, SERVICE_ICON_GLYPHS, SERVICE_IDS, SERVICE_ICON_NAMES }
 const root = fileURLToPath(new URL("../", import.meta.url));
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const names = ["brand", "ui"];
-const appDirs = ["account", "li1", "banner", "logset", "clip"];
+const appDirs = ["account", "li1", "banner", "clip"];
 const json = (value) => JSON.stringify(value, null, 2) + "\n";
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const readJson = async (path) => JSON.parse(await readFile(resolve(root, path), "utf8"));
@@ -61,6 +61,7 @@ async function expectedManifests(write = false) {
     const version = lock.packages[pkgName].version;
     if (npmLock.packages[`packages/${name}`]?.version !== version) throw new Error(`Update npm lock workspace package version: ${pkgName}`);
     for (const appDir of appDirs) {
+      if (name === "ui" && appDir === "clip") continue;
       const appPkg = await readJson(`apps/${appDir}/package.json`);
       const lockEntry = npmLock.packages[`apps/${appDir}`];
       if (appPkg.dependencies?.[pkgName] !== version || lockEntry?.dependencies?.[pkgName] !== version) {

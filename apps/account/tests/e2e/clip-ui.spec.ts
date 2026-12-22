@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { readdirSync } from 'node:fs';
+import { buildSync } from 'esbuild';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { expect, openTestDatabase, test } from './support/fixtures';
@@ -289,4 +291,225 @@ test('Clip bulk triage scopes updates, exports only checked errors and restores 
     const atLimit = await page.request.get(api + '/export?includeIssueIds=true&issueIds=' + batch.join(','));
     expect((await atLimit.json()).data.issueIds).toEqual(batch);
   } finally { db.close(); }
+});
+
+test('Clip feedback triage advances, copies contact details and enforces project and member boundaries', async ({ page, account }, testInfo) => {
+  const db = openTestDatabase('error_issues');
+  const members = openTestDatabase('circle_members');
+  const ids = Array.from({ length: 7 }, () => randomUUID());
+  const now = Date.now();
+  const api = '/api/v1/clip/projects/' + account.workId + '/feedback/bulk';
+  const post = (data: object) => page.request.post(api, { headers: { Origin: new URL(page.url()).origin }, data });
+  const statuses = () => ids.map(id => db.prepare('SELECT status FROM feedback_reports WHERE id=?').get(id)?.status);
+  try {
+    const insert = db.prepare(`INSERT INTO feedback_reports
+      (id,circle_id,project_id,external_id,message,contact_name,contact_email,occurred_at,received_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,'Tester','tester@example.com',?,?,?,?)`);
+    ids.forEach((id, i) => insert.run(id, i === 6 ? randomUUID() : account.circleId,
+      i === 5 ? randomUUID() : account.workId, randomUUID(), 'Feedback ' + i, now, now - i, now, now));
+    const mixed = { feedbackIds: [...ids.slice(4), ids[4]] };
+    expect((await post({ action: 'delete', ...mixed, status: 'open' })).status()).toBe(422);
+    expect((await post({ action: 'status', feedbackIds: [], status: 'open' })).status()).toBe(422);
+    expect((await (await post({ ...mixed, action: 'status', status: 'resolved' })).json()).data.updatedIds).toEqual(ids.slice(4, 5));
+    expect(statuses().slice(4)).toEqual(['resolved', 'open', 'open']);
+    expect((await (await post({ ...mixed, action: 'delete' })).json()).data.deletedIds).toEqual(ids.slice(4, 5));
+    expect(statuses().slice(4)).toEqual([undefined, 'open', 'open']);
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.goto('/app/clip/projects/' + account.workId + '/feedback');
+    const pane = page.locator('.clip-triage-pane');
+    const rows = page.locator('.clip-issue-row');
+    await expect(rows).toHaveCount(4);
+    await rows.first().locator('.clip-triage-toggle').click();
+    await expect(page).toHaveURL(new RegExp('feedback=' + ids[0]));
+    await pane.getByRole('button', { name: '連絡先をコピー' }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('tester@example.com');
+    await page.screenshot({ path: testInfo.outputPath('feedback-pane.png') });
+    await pane.getByRole('button', { name: '解決済みにする' }).click();
+    await expect(page).toHaveURL(new RegExp('feedback=' + ids[1]));
+    await expect(pane.locator('.clip-feedback-message')).toHaveText('Feedback 1');
+    await pane.getByRole('button', { name: '閉じる' }).click();
+    await expect(pane).toHaveCount(0);
+    await expect(page).not.toHaveURL(/feedback=/);
+    const boxes = rows.getByRole('checkbox');
+    await boxes.first().check();
+    await boxes.nth(2).click({ modifiers: ['Shift'] });
+    const bulk = page.locator('.clip-bulk');
+    await expect(bulk).toContainText('3件選択');
+    await bulk.getByText('解決済み').click();
+    await expect(rows).toHaveCount(0);
+    expect(statuses().slice(0, 4)).toEqual(Array(4).fill('resolved'));
+    const tabs = page.getByRole('group', { name: 'ステータス' });
+    await tabs.getByText('解決済み').click();
+    await rows.first().locator('.clip-triage-toggle').click();
+    await expect(pane.getByRole('button', { name: '未解決に戻す' })).toHaveClass(/btn--secondary/);
+    await page.getByLabel('すべて選択').check();
+    await bulk.getByText('無視').click();
+    await expect(rows).toHaveCount(0);
+    await expect(pane).toHaveCount(0);
+    expect(statuses().slice(0, 4)).toEqual(Array(4).fill('ignored'));
+    await tabs.getByText('無視').click();
+    await boxes.first().check();
+    await boxes.nth(2).click({ modifiers: ['Shift'] });
+    await bulk.getByText('削除').click();
+    await page.getByRole('dialog').getByText('削除する').click();
+    await expect(rows).toHaveCount(1);
+    expect(statuses()).toEqual([undefined, undefined, undefined, 'ignored', undefined, 'open', 'open']);
+
+    restrictToClipViewer(members, account.circleId);
+    await page.reload();
+    await expect(rows).toHaveCount(1);
+    await expect(boxes).toHaveCount(0);
+    await expect(page.getByLabel('すべて選択')).toHaveCount(0);
+    for (const action of [{ action: 'delete' }, { action: 'status', status: 'resolved' }]) {
+      expect((await post({ ...action, feedbackIds: [ids[3]] })).status()).toBe(403);
+    }
+    expect(statuses()[3]).toBe('ignored');
+  } finally {
+    members.close();
+    db.close();
+  }
+});
+
+function restrictToClipViewer(members: DatabaseSync, circleId: string) {
+  const now = Date.now();
+  const group = randomUUID();
+  const admin = randomUUID();
+  members.prepare(`INSERT INTO users(id,email,email_verified_at,display_name,theme,status,webauthn_user_id,created_at,updated_at)
+    VALUES(?,?,?,'Admin','dark','active',?,?,?)`).run(admin, admin + '@example.com', now, admin, now, now);
+  members.prepare("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'admin',?)")
+    .run(circleId, admin, now);
+  members.prepare("UPDATE circle_members SET role='member' WHERE circle_id=? AND role='owner'").run(circleId);
+  members.prepare("INSERT INTO permission_groups(id,circle_id,name,created_at,updated_at) VALUES(?,?,'Viewer',?,?)")
+    .run(group, circleId, now, now);
+  for (const permission of ['circle.view', 'work.view', 'clip.view']) {
+    members.prepare('INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,?)').run(group, permission);
+  }
+  members.prepare(`INSERT INTO member_permission_groups(circle_id,user_id,group_id,assigned_at)
+    SELECT circle_id,user_id,?,? FROM circle_members WHERE circle_id=? AND role='member'`).run(group, now, circleId);
+}
+
+// The sister service stubs sendTestError, so run Clip's real ingestion against the same local D1.
+function localClipIngest() {
+  const config = JSON.parse(readFileSync('dist/releasekit_account/wrangler.e2e.json', 'utf8'));
+  const binding = config.d1_databases.find((item: { binding: string }) => item.binding === 'CLIP_DB');
+  const bundle = buildSync({
+    stdin: {
+      resolveDir: process.cwd(),
+      contents: `
+        import { storeErrorEvent } from '@service-arito/clip-core/worker';
+        export default {
+          async fetch(request, env) {
+            const { scope, name } = await request.json();
+            return Response.json(await storeErrorEvent(env, scope, {
+              engine: 'web', reporterId: '00000000000000000000000000000001', error: { name, message: name + ' failure' }
+            }));
+          }
+        };
+      `,
+    },
+    bundle: true, format: 'esm', write: false, platform: 'browser',
+  });
+  return new Miniflare(convertV4MiniflareOptions({
+    resourcePersistencePath: path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results', 'state/v3'),
+    workers: [{
+      name: 'clip-ingest', modules: true, script: bundle.outputFiles[0]!.text,
+      compatibilityDate: '2026-12-01',
+      bindings: { APP_ORIGIN: 'https://clip.test', TOKEN_ENCRYPTION_KEY: Buffer.alloc(32).toString('base64url') },
+      d1Databases: { DB: binding.database_id },
+    }],
+  }));
+}
+
+test('Clip merge preserves recurrences, supports detail URLs and rejects out-of-scope issues', async ({ page, account }) => {
+  const ingest = localClipIngest();
+  const db = openTestDatabase('error_issues');
+  const members = openTestDatabase('circle_members');
+  const scope = { circleId: account.circleId, projectId: account.workId };
+  const submit = async (name: string, project = scope) => {
+    const response = await ingest.dispatchFetch('https://clip.test/', {
+      method: 'POST', body: JSON.stringify({ scope: project, name }),
+    });
+    expect(response.status).toBe(200);
+    return (await response.json() as { issueId: string }).issueId;
+  };
+  const list = '/app/clip/projects/' + account.workId + '/issues';
+  const query = '?circle=' + account.circleId + '&work=' + account.workId + '&from=account';
+  const api = '/api/v1/clip/projects/' + account.workId + '/issues/merge';
+  const merge = (targetIssueId: string, sourceIssueIds: string[]) => page.request.post(api, {
+    headers: { Origin: new URL(page.url()).origin }, data: { targetIssueId, sourceIssueIds },
+  });
+  const issue = (id: string) => db.prepare('SELECT * FROM error_issues WHERE id=?').get(id);
+  try {
+    const target = await submit('SaveError');
+    expect(await submit('SaveError')).toBe(target);
+    const source = await submit('WriteError');
+    expect(source).not.toBe(target);
+    db.prepare("UPDATE error_issues SET note=? WHERE id=?").run('保存時', target);
+    db.prepare("UPDATE error_issues SET note=? WHERE id=?").run('書き込み時', source);
+    expect((await merge(target, [target])).status()).toBe(422);
+    for (const foreign of [
+      await submit('OtherWork', { ...scope, projectId: randomUUID() }),
+      await submit('OtherCircle', { circleId: randomUUID(), projectId: randomUUID() }),
+      randomUUID(),
+    ]) {
+      const before = [target, source, foreign].map(issue);
+      expect((await merge(target, [source, foreign])).status()).toBe(404);
+      expect([target, source, foreign].map(issue)).toEqual(before);
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(list + query);
+    const all = page.getByRole('checkbox', { name: 'すべて選択' });
+    await all.check();
+    const bulk = page.getByRole('group', { name: '一括操作' });
+    await bulk.getByRole('button', { name: '統合', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'エラーを統合' });
+    await expect(dialog.getByRole('radio')).toHaveCount(2);
+    await dialog.getByRole('button', { name: '2件を統合する' }).click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('issue')).toBe(target);
+    expect(issue(target)).toMatchObject({
+      occurrence_count: 3, event_count: 3, affected_users_count: 1, note: '保存時\n\n書き込み時',
+    });
+    expect(issue(source)).toBeUndefined();
+    db.prepare("UPDATE error_issues SET status='resolved',resolved_at=? WHERE id=?").run(Date.now(), target);
+    expect(await submit('WriteError')).toBe(target);
+    expect(issue(target)).toMatchObject({ occurrence_count: 4, status: 'open', resolved_at: null });
+
+    const third = await submit('DiskError');
+    await page.goto(list + '/' + third + query);
+    const detailAction = page.getByRole('button', { name: '別のエラーへ統合' });
+    await detailAction.click();
+    const detail = page.getByRole('dialog', { name: '別のエラーへ統合' });
+    const confirm = detail.getByRole('button', { name: 'このエラーへ統合する' });
+    await expect(confirm).toBeDisabled();
+    await detail.getByRole('textbox').fill(new URL(list + '/' + target + query, page.url()).href);
+    await expect(detail).toContainText('4回');
+    await confirm.click();
+    await expect(page).toHaveURL(list + '/' + target + query);
+    expect(issue(target)?.occurrence_count).toBe(5);
+    expect(issue(third)).toBeUndefined();
+
+    const survivor = await submit('FileError');
+    expect((await merge(survivor, [target, target, survivor])).status()).toBe(200);
+    expect(await submit('WriteError')).toBe(survivor);
+    expect(issue(survivor)).toMatchObject({ occurrence_count: 7, affected_users_count: 1 });
+
+    const fourth = await submit('ReadError');
+    restrictToClipViewer(members, account.circleId);
+    await page.goto(list + query);
+    await all.check();
+    await expect(bulk).toContainText('2件選択');
+    await expect(bulk.getByRole('button', { name: '統合' })).toHaveCount(0);
+    await page.goto(list + '/' + survivor + query);
+    await expect(page.getByRole('button', { name: /AI コピー/ }).first()).toBeVisible();
+    await expect(detailAction).toHaveCount(0);
+    expect((await merge(survivor, [fourth])).status()).toBe(403);
+    expect(issue(fourth)?.occurrence_count).toBe(1);
+  } finally {
+    members.close();
+    db.close();
+    await ingest.dispose();
+  }
 });

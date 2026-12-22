@@ -14,15 +14,20 @@ const AUTHORIZATION_TTL_MINUTES = 2;
 
 const EMAIL_CODE_REAUTHENTICATION_WINDOW_MS = 30 * 60_000;
 
-export async function passkeyAddByEmailCodeUntil(db: D1Database, session: SessionRow, current = now()): Promise<number | null> {
+export function emailCodeWindow(db: D1Database, session: SessionRow, current = now()) {
   if (session.authentication_method === null || session.authentication_method === "passkey") return null;
   const until = session.created_at + EMAIL_CODE_REAUTHENTICATION_WINDOW_MS;
   if (until <= current) return null;
-  const reverted = await db.prepare(
+  const reverted = db.prepare(
     `SELECT 1 AS present FROM email_change_requests
      WHERE user_id = ? AND reverted_at > ? AND restored_at IS NULL LIMIT 1`,
-  ).bind(session.user_id, current - EMAIL_CHANGE_REVERT_DAYS * 24 * 60 * 60_000).first<{ present: number }>();
-  return reverted ? null : until;
+  ).bind(session.user_id, current - EMAIL_CHANGE_REVERT_DAYS * 24 * 60 * 60_000);
+  return { reverted, until };
+}
+
+export async function passkeyAddByEmailCodeUntil(db: D1Database, session: SessionRow, current = now()): Promise<number | null> {
+  const window = emailCodeWindow(db, session, current);
+  return window && !await window.reverted.first() ? window.until : null;
 }
 
 export async function issueSensitiveActionAuthorization(

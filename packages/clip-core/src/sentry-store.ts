@@ -1,3 +1,4 @@
+import { fingerprintOwnerCondition } from "./issue-fingerprint";
 import { z } from "zod";
 import {
   CRASH_CATEGORIES,
@@ -40,7 +41,6 @@ import {
   type HourlyTrendPoint,
   type IngestEventInput,
   type IssueDetail,
-  type IssueFacetBreakdown,
   type IssueSort,
   type IssueStatus,
   type IssueSummary,
@@ -60,10 +60,8 @@ import {
   DEFAULT_DAILY_STORED_EVENT_LIMIT,
   DEFAULT_MAX_EVENTS_BYTES,
   DEFAULT_MAX_RAW_BYTES,
-  DEFAULT_MAX_SYMBOLS_BYTES,
   DEFAULT_PROJECT_DAILY_FEEDBACK_LIMIT,
   DEFAULT_PROJECT_DAILY_QUEUE_LIMIT,
-  DEFAULT_PROJECT_SYMBOLS_MAX_BYTES,
   acquireIsolateLease,
   enqueueR2DeletionStatements,
   isD1StorageThrottled,
@@ -84,11 +82,14 @@ import {
 } from "./crypto";
 import { ApiError } from "./http";
 import {
+  buildMergeIssueFacetStatements,
   buildUpsertIssueFacetStatements,
+  type IssueFacetRow,
   extractEventFacets,
-  readIssueFacets,
+  issueFacetsStatement,
+  mapIssueFacets,
 } from "./issue-facets";
-import { planAndRotateProjectSymbols } from "./symbol-rotation";
+import { persistDebugFile } from "./debug-file-store";
 import {
   ATTACHMENT_FILE_MAX_BYTES,
   ATTACHMENT_TOTAL_MAX_BYTES,
@@ -116,7 +117,6 @@ import {
   type SessionReleaseDelta,
 } from "./sentry-envelope";
 import { extractObjectBasename, parseSourceMapV3, symbolicateJsFrames, type ParsedSourceMap } from "./sourcemap";
-import { normalizeDebugIdKey } from "./symbol-proxy";
 import { symbolicateEventWithContainer } from "./symbolicator";
 import type { ClipEnv, IngestQueueMessage } from "./types";
 
@@ -168,14 +168,16 @@ function setCachedSourceMap(cacheKey: string, map: ParsedSourceMap, bytes: numbe
   sourceMapLruBytes += bytes;
 }
 
+type EventDeletionRow = {
+  r2_event_key: string | null;
+  r2_minidump_key: string | null;
+  r2_event_bytes?: number | null;
+  r2_minidump_bytes?: number | null;
+  attachments_json: string | null;
+};
+
 export function collectEventR2DeletionEntries(
-  rows: readonly {
-    r2_event_key: string | null;
-    r2_minidump_key: string | null;
-    r2_event_bytes?: number | null;
-    r2_minidump_bytes?: number | null;
-    attachments_json: string | null;
-  }[],
+  rows: readonly EventDeletionRow[],
 ): Array<{ bucket: BudgetR2Bucket; r2Key: string; sizeBytes?: number }> {
   const entries: Array<{ bucket: BudgetR2Bucket; r2Key: string; sizeBytes?: number }> = [];
   for (const row of rows) {
@@ -239,36 +241,7 @@ type StoreEnv = Pick<
   | "SYMBOLICATOR_URL"
 >;
 
-type IngestEnv = Pick<
-  ClipEnv,
-  | "DB"
-  | "TOKEN_ENCRYPTION_KEY"
-  | "APP_ORIGIN"
-  | "AI"
-  | "AI_EXPLAIN_ENABLED"
-  | "AI_EXPLAIN_MODEL"
-  | "AI_EXPLAIN_DAILY_LIMIT"
-  | "AI_EXPLAIN_DAILY_NEURON_LIMIT"
-  | "CLIP_DAILY_QUEUE_LIMIT"
-  | "CLIP_PROJECT_DAILY_QUEUE_LIMIT"
-  | "CLIP_DAILY_R2_PUT_LIMIT"
-  | "CLIP_DAILY_STORED_EVENT_LIMIT"
-  | "CLIP_DAILY_CONTAINER_GIB_S_LIMIT"
-  | "CLIP_MONTHLY_CONTAINER_GIB_S_LIMIT"
-  | "CLIP_MAX_SYMBOLS_BYTES"
-  | "CLIP_PROJECT_SYMBOLS_MAX_BYTES"
-  | "CLIP_MAX_EVENTS_BYTES"
-  | "CLIP_MAX_RAW_BYTES"
-  | "CLIP_DAILY_FEEDBACK_LIMIT"
-  | "CLIP_PROJECT_DAILY_FEEDBACK_LIMIT"
-  | "CLIP_INGEST_RAW"
-  | "CLIP_EVENTS"
-  | "CLIP_SYMBOLS"
-  | "CLIP_INGEST_QUEUE"
-  | "CLIP_METRICS"
-  | "SYMBOLICATOR"
-  | "SYMBOLICATOR_URL"
->;
+type IngestEnv = Omit<StoreEnv, "ACCOUNT_ORIGIN">;
 
 type WaitUntilFn = (promise: Promise<unknown>) => void;
 
@@ -578,8 +551,7 @@ export function dsnUrlFor(env: Pick<ClipEnv, "APP_ORIGIN">, publicKey: string, p
 }
 
 export function dsnHintFor(env: Pick<ClipEnv, "APP_ORIGIN">, hint: string, projectId: string): string {
-  const parsed = new URL(env.APP_ORIGIN);
-  return `${parsed.protocol}//****${hint}@${parsed.host}/${encodeURIComponent(projectId)}`;
+  return dsnUrlFor(env, `****${hint}`, projectId);
 }
 
 export function mcpEndpointFor(env: Pick<ClipEnv, "ACCOUNT_ORIGIN">): string {
@@ -608,9 +580,10 @@ export async function ensureProjectSettings(
   env: StoreEnv,
   scope: ProjectScope,
 ): Promise<ProjectSettingsRow> {
-  const existing = await env.DB.prepare(
+  const readSettings = () => env.DB.prepare(
     "SELECT * FROM project_settings WHERE project_id = ?",
   ).bind(scope.projectId).first<ProjectSettingsRow>();
+  const existing = await readSettings();
   if (existing) {
     if (existing.circle_id !== scope.circleId) {
       throw new ApiError(404, "PROJECT_NOT_FOUND", "作品が見つかりません。");
@@ -622,8 +595,10 @@ export async function ensureProjectSettings(
   await env.DB.prepare(
     `INSERT OR IGNORE INTO project_settings (
       project_id, circle_id, enabled, spike_threshold_per_min, ingest_token_enc, ingest_token_digest,
-      ingest_token_hint, token_rotated_at, created_at, updated_at
-    ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+      ingest_token_hint, token_rotated_at, created_at, updated_at, last_symbol_uploaded_at
+    ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?,
+      COALESCE((SELECT MAX(uploaded_at) FROM debug_files WHERE project_id = ?), 0)
+    )`,
   ).bind(
     scope.projectId,
     scope.circleId,
@@ -634,51 +609,41 @@ export async function ensureProjectSettings(
     at,
     at,
     at,
+    scope.projectId,
   ).run();
-  const created = await env.DB.prepare(
-    "SELECT * FROM project_settings WHERE project_id = ?",
-  ).bind(scope.projectId).first<ProjectSettingsRow>();
+  const created = await readSettings();
   if (!created || created.circle_id !== scope.circleId) {
     throw new ApiError(500, "SETTINGS_INIT_FAILED", "作品設定を初期化できませんでした。");
   }
   return created;
 }
 
-export async function ensureDefaultProjectKey(
-  env: StoreEnv,
-  scope: ProjectScope,
-): Promise<ProjectKeyRow> {
-  const existing = await env.DB.prepare(
-    `SELECT * FROM project_keys
-     WHERE project_id = ? AND circle_id = ? AND revoked_at IS NULL
-     ORDER BY created_at DESC LIMIT 1`,
-  ).bind(scope.projectId, scope.circleId).first<ProjectKeyRow>();
-  if (existing) return existing;
-
-  const at = now();
+async function newProjectKey(env: StoreEnv, scope: ProjectScope, at: number) {
   const id = crypto.randomUUID();
   const material = await createPublicKeyMaterial(env, scope.projectId);
-  await env.DB.prepare(
+  return env.DB.prepare(
     `INSERT INTO project_keys (
       id, project_id, circle_id, label, public_key_enc, public_key_digest,
       public_key_hint, environment_default, enabled, created_at, updated_at, revoked_at
     ) VALUES (?, ?, ?, 'default', ?, ?, ?, 'production', 1, ?, ?, NULL)`,
-  ).bind(
-    id,
-    scope.projectId,
-    scope.circleId,
-    material.encrypted,
-    material.digest,
-    material.hint,
-    at,
-    at,
-  ).run();
+  ).bind(id, scope.projectId, scope.circleId, material.encrypted, material.digest, material.hint, at, at);
+}
 
-  const created = await env.DB.prepare(
+export async function ensureDefaultProjectKey(
+  env: StoreEnv,
+  scope: ProjectScope,
+): Promise<ProjectKeyRow> {
+  const latest = () => env.DB.prepare(
     `SELECT * FROM project_keys
      WHERE project_id = ? AND circle_id = ? AND revoked_at IS NULL
      ORDER BY created_at DESC LIMIT 1`,
   ).bind(scope.projectId, scope.circleId).first<ProjectKeyRow>();
+  const existing = await latest();
+  if (existing) return existing;
+
+  const insert = await newProjectKey(env, scope, now());
+  await insert.run();
+  const created = await latest();
   if (!created) {
     throw new ApiError(500, "DSN_KEY_INIT_FAILED", "Sentry DSN キーを初期化できませんでした。");
   }
@@ -710,19 +675,17 @@ function toProjectSetup(
   };
 }
 
+function projectCredentials(env: StoreEnv, scope: ProjectScope) {
+  return Promise.all([ensureProjectSettings(env, scope), ensureDefaultProjectKey(env, scope)]);
+}
+
 export async function getProjectSetup(env: StoreEnv, scope: ProjectScope): Promise<ProjectSetup> {
-  const [row, keyRow] = await Promise.all([
-    ensureProjectSettings(env, scope),
-    ensureDefaultProjectKey(env, scope),
-  ]);
+  const [row, keyRow] = await projectCredentials(env, scope);
   return toProjectSetup(env, row, keyRow);
 }
 
 export async function getProjectDsnSetup(env: StoreEnv, scope: ProjectScope): Promise<DsnSetupInfo> {
-  const [settings, keyRow] = await Promise.all([
-    ensureProjectSettings(env, scope),
-    ensureDefaultProjectKey(env, scope),
-  ]);
+  const [settings, keyRow] = await projectCredentials(env, scope);
   const publicKey = await decryptContextualText(
     keyRow.public_key_enc,
     env.TOKEN_ENCRYPTION_KEY,
@@ -745,37 +708,19 @@ export async function getProjectDsnSetup(env: StoreEnv, scope: ProjectScope): Pr
 export async function rotateProjectDsnKey(env: StoreEnv, scope: ProjectScope): Promise<DsnSetupInfo> {
   await ensureProjectSettings(env, scope);
   const at = now();
-  const id = crypto.randomUUID();
-  const material = await createPublicKeyMaterial(env, scope.projectId);
+  const insert = await newProjectKey(env, scope, at);
   await env.DB.batch([
     env.DB.prepare(
       `UPDATE project_keys SET revoked_at = ?, updated_at = ?
        WHERE project_id = ? AND circle_id = ? AND revoked_at IS NULL`,
     ).bind(at, at, scope.projectId, scope.circleId),
-    env.DB.prepare(
-      `INSERT INTO project_keys (
-        id, project_id, circle_id, label, public_key_enc, public_key_digest,
-        public_key_hint, environment_default, enabled, created_at, updated_at, revoked_at
-      ) VALUES (?, ?, ?, 'default', ?, ?, ?, 'production', 1, ?, ?, NULL)`,
-    ).bind(
-      id,
-      scope.projectId,
-      scope.circleId,
-      material.encrypted,
-      material.digest,
-      material.hint,
-      at,
-      at,
-    ),
+    insert,
   ]);
   return getProjectDsnSetup(env, scope);
 }
 
 export async function getProjectPluginConfig(env: StoreEnv, scope: ProjectScope) {
-  const [row, keyRow] = await Promise.all([
-    ensureProjectSettings(env, scope),
-    ensureDefaultProjectKey(env, scope),
-  ]);
+  const [row, keyRow] = await projectCredentials(env, scope);
   const [token, publicKey] = await Promise.all([
     decryptContextualText(row.ingest_token_enc, env.TOKEN_ENCRYPTION_KEY, tokenEncContext(scope.projectId)),
     decryptContextualText(keyRow.public_key_enc, env.TOKEN_ENCRYPTION_KEY, dsnKeyEncContext(scope.projectId)),
@@ -883,19 +828,16 @@ export async function listProjectStats(
     ).bind(JSON.stringify(projectIds)),
   ]);
 
-  const settingsByProject = new Map<string, { circle_id: string; enabled: number }>();
-  for (const row of (settingsRows?.results ?? []) as Array<{ project_id: string; circle_id: string; enabled: number }>) {
-    settingsByProject.set(row.project_id, row);
+  function byProject<Row extends { project_id: string }>(result: D1Result<unknown> | undefined) {
+    return new Map(((result?.results ?? []) as Row[]).map(row => [row.project_id, row]));
   }
-  const issuesByProject = new Map<string, { open_issues: number; total_occurrences: number; last_seen_at: number | null }>();
-  for (const row of (issueRows?.results ?? []) as Array<{
+  const settingsByProject = byProject<Pick<ProjectSettingsRow, "project_id" | "circle_id" | "enabled">>(settingsRows);
+  const issuesByProject = byProject<{
     project_id: string;
     open_issues: number;
     total_occurrences: number;
     last_seen_at: number | null;
-  }>) {
-    issuesByProject.set(row.project_id, row);
-  }
+  }>(issueRows);
 
   for (const work of works) {
     const setting = settingsByProject.get(work.projectId);
@@ -912,6 +854,26 @@ export async function listProjectStats(
   return map;
 }
 
+async function lookupToken(env: IngestEnv, projectId: string, token: string) {
+  const digest = await hmacSha256(token, env.TOKEN_ENCRYPTION_KEY, TOKEN_DIGEST_CONTEXT);
+  const settings = await env.DB.prepare(
+    "SELECT project_id, circle_id, enabled FROM project_settings WHERE project_id = ? AND ingest_token_digest = ?",
+  ).bind(projectId, digest).first<{ project_id: string; circle_id: string; enabled: number }>();
+  if (settings && settings.enabled !== 1) {
+    throw new ApiError(409, "INGEST_DISABLED", "この作品のエラー受付は現在停止しています。");
+  }
+  return settings ? { circleId: settings.circle_id, projectId: settings.project_id } : null;
+}
+
+type IngestSettings = {
+  retain_raw_minidump: number | null;
+  ai_explain_enabled: number | null;
+  spike_threshold_per_min: number | null;
+  last_symbol_uploaded_at: number | null;
+};
+
+const authenticatedSettings = new WeakMap<ProjectScope, IngestSettings>();
+
 export async function authenticateSentryKey(
   env: IngestEnv,
   projectId: string,
@@ -924,11 +886,12 @@ export async function authenticateSentryKey(
 
   const dsnDigest = await hmacSha256(cleanKey, env.TOKEN_ENCRYPTION_KEY, DSN_KEY_DIGEST_CONTEXT);
   const keyRow = await env.DB.prepare(
-    `SELECT k.project_id, k.circle_id, k.environment_default, k.enabled AS key_enabled, s.enabled AS project_enabled
+    `SELECT k.project_id, k.circle_id, k.environment_default, k.enabled AS key_enabled, s.enabled AS project_enabled,
+            s.retain_raw_minidump, s.ai_explain_enabled, s.spike_threshold_per_min, s.last_symbol_uploaded_at
      FROM project_keys k
      LEFT JOIN project_settings s ON s.project_id = k.project_id
      WHERE k.project_id = ? AND k.public_key_digest = ? AND k.revoked_at IS NULL`,
-  ).bind(projectId, dsnDigest).first<{
+  ).bind(projectId, dsnDigest).first<IngestSettings & {
     project_id: string;
     circle_id: string;
     environment_default: string;
@@ -943,28 +906,18 @@ export async function authenticateSentryKey(
     if (keyRow.project_enabled !== null && keyRow.project_enabled !== 1) {
       throw new ApiError(409, "INGEST_DISABLED", "この作品のエラー受付は現在停止しています。");
     }
-    return {
+    const scope = {
       circleId: keyRow.circle_id,
       projectId: keyRow.project_id,
       environmentDefault: keyRow.environment_default || "production",
     };
+    authenticatedSettings.set(scope, keyRow);
+    return scope;
   }
 
   if (cleanKey.startsWith(TOKEN_PREFIX)) {
-    const tokenDigest = await hmacSha256(cleanKey, env.TOKEN_ENCRYPTION_KEY, TOKEN_DIGEST_CONTEXT);
-    const settings = await env.DB.prepare(
-      "SELECT project_id, circle_id, enabled FROM project_settings WHERE project_id = ? AND ingest_token_digest = ?",
-    ).bind(projectId, tokenDigest).first<{ project_id: string; circle_id: string; enabled: number }>();
-    if (settings) {
-      if (settings.enabled !== 1) {
-        throw new ApiError(409, "INGEST_DISABLED", "この作品のエラー受付は現在停止しています。");
-      }
-      return {
-        circleId: settings.circle_id,
-        projectId: settings.project_id,
-        environmentDefault: "production",
-      };
-    }
+    const scope = await lookupToken(env, projectId, cleanKey);
+    if (scope) return { ...scope, environmentDefault: "production" };
   }
 
   throw new ApiError(401, "INVALID_DSN_KEY", "DSN キーが無効か、再発行により失効しています。");
@@ -976,7 +929,7 @@ export async function recordReleaseSessionDelta(
   scope: ProjectScope,
   delta: SessionReleaseDelta,
   at = now(),
-  options: { skipMetrics?: boolean; scale?: number } = {},
+  options: { skipMetrics?: boolean; scale?: number; waitUntil?: WaitUntilFn } = {},
 ): Promise<void> {
   const version = delta.version.trim().slice(0, 100);
   if (!version) return;
@@ -1066,21 +1019,21 @@ export async function recordReleaseSessionDelta(
   ).run();
 
   if (!options.skipMetrics && env.CLIP_METRICS) {
-    try {
-      const metricsAllowed = await acquireIsolateLease(env.DB, {
-        metric: "metrics_writes",
-        limit: DEFAULT_DAILY_METRICS_LIMIT,
-        blockSize: 500,
-      });
-      if (metricsAllowed) {
-        env.CLIP_METRICS.writeDataPoint({
-          indexes: [scope.projectId],
-          blobs: ["session", environment, version],
-          doubles: [totalDelta, crashedDelta, erroredDelta, abnormalDelta],
-        });
-      }
-    } catch {
-    }
+    const metric = recordMetric(env, scope, ["session", environment, version], [totalDelta, crashedDelta, erroredDelta, abnormalDelta]);
+    if (options.waitUntil) options.waitUntil(metric);
+    else await metric;
+  }
+}
+
+async function recordMetric(env: IngestEnv, scope: ProjectScope, blobs: string[], doubles: number[]) {
+  try {
+    const allowed = await acquireIsolateLease(env.DB, {
+      metric: "metrics_writes",
+      limit: DEFAULT_DAILY_METRICS_LIMIT,
+      blockSize: 500,
+    });
+    if (allowed) env.CLIP_METRICS?.writeDataPoint({ indexes: [scope.projectId], blobs, doubles });
+  } catch {
   }
 }
 
@@ -1121,8 +1074,15 @@ export async function readProjectHourlyTrend(
   hours = 24,
 ): Promise<HourlyTrendPoint[]> {
   const nowMs = now();
+  const rows = await projectTrendStatement(db, projectId, nowMs, hours).all<TrendRow>();
+  return buildZeroFilledHourlyTrend(nowMs, rows.results, hours);
+}
+
+type TrendRow = { bucket_hour: number; occurrences: number; sampled_dropped: number };
+
+function projectTrendStatement(db: D1Database, projectId: string, nowMs: number, hours: number) {
   const sinceHour = Math.floor(nowMs / HOUR_MS) * HOUR_MS - (hours - 1) * HOUR_MS;
-  const rows = (await db.prepare(
+  return db.prepare(
     `SELECT bucket_hour,
             SUM(occurrence_count) AS occurrences,
             SUM(sampled_dropped_count) AS sampled_dropped
@@ -1130,8 +1090,7 @@ export async function readProjectHourlyTrend(
      WHERE project_id = ? AND bucket_hour >= ?
      GROUP BY bucket_hour
      ORDER BY bucket_hour ASC`,
-  ).bind(projectId, sinceHour).all<{ bucket_hour: number; occurrences: number; sampled_dropped: number }>()).results;
-  return buildZeroFilledHourlyTrend(nowMs, rows, hours);
+  ).bind(projectId, sinceHour);
 }
 
 export function validateLogsetUrl(rawUrl: string): string {
@@ -1159,7 +1118,7 @@ export function validateLogsetUrl(rawUrl: string): string {
 export async function listReleaseHealth(
   db: D1Database,
   scope: ProjectScope,
-  options: { environment?: string; limit?: number } = {},
+  options: { environment?: string; limit?: number; hourlyTrend?: HourlyTrendPoint[] } = {},
 ): Promise<ReleaseHealthSummary[]> {
   const limit = Math.min(Math.max(options.limit ?? 20, 1), 50);
   const where = ["project_id = ?", "circle_id = ?"];
@@ -1168,7 +1127,8 @@ export async function listReleaseHealth(
     where.push("environment = ?");
     params.push(options.environment.trim());
   }
-  const [rowsRes, issueCountsRes, hourlyTrend] = await Promise.all([
+  const nowMs = now();
+  const [rowsRes, issueCountsRes, trend] = await db.batch([
     db.prepare(
       `SELECT id, project_id, circle_id, version, environment,
               logset_entry_id, logset_url, logset_title,
@@ -1178,7 +1138,7 @@ export async function listReleaseHealth(
        WHERE ${where.join(" AND ")}
        ORDER BY last_seen_at DESC
        LIMIT ?`,
-    ).bind(...params, limit).all<ReleaseRow>(),
+    ).bind(...params, limit),
     db.prepare(
       `SELECT latest_version AS version,
               COALESCE(NULLIF(environment, ''), 'production') AS environment,
@@ -1187,51 +1147,52 @@ export async function listReleaseHealth(
        FROM error_issues
        WHERE project_id = ? AND circle_id = ? AND latest_version <> ''
        GROUP BY latest_version, COALESCE(NULLIF(environment, ''), 'production')`,
-    ).bind(scope.projectId, scope.circleId).all<{
-      version: string;
-      environment: string;
-      open_issues: number;
-      regressed_issues: number;
-    }>(),
-    readProjectHourlyTrend(db, scope.projectId, 24),
-  ]);
+    ).bind(scope.projectId, scope.circleId),
+    ...(options.hourlyTrend ? [] : [projectTrendStatement(db, scope.projectId, nowMs, 24)]),
+  ]) as [
+    D1Result<ReleaseRow>,
+    D1Result<{ version: string; environment: string; open_issues: number; regressed_issues: number }>,
+    D1Result<TrendRow>?,
+  ];
+  const hourlyTrend = options.hourlyTrend ?? buildZeroFilledHourlyTrend(nowMs, trend?.results ?? [], 24);
 
-  const countsByKey = new Map<string, { openIssues: number; regressedIssues: number }>();
-  for (const row of issueCountsRes.results) {
-    countsByKey.set(`${row.version}\u0000${row.environment}`, {
-      openIssues: Number(row.open_issues ?? 0),
-      regressedIssues: Number(row.regressed_issues ?? 0),
-    });
-  }
+  const countsByKey = new Map(issueCountsRes.results.map(row => [`${row.version}\u0000${row.environment}`, row]));
+  return rowsRes.results.map(row =>
+    releaseSummary(row, countsByKey.get(`${row.version}\u0000${row.environment || "production"}`), hourlyTrend)
+  );
+}
 
-  return rowsRes.results.map((row) => {
-    const total = Math.max(0, Number(row.sessions_total ?? 0));
-    const crashed = Math.max(0, Number(row.sessions_crashed ?? 0));
-    const errored = Math.max(0, Number(row.sessions_errored ?? 0));
-    const abnormal = Math.max(0, Number(row.sessions_abnormal ?? 0));
-    const crashFreeRate = total > 0
-      ? Math.round(Math.max(0, Math.min(100, ((total - crashed) / total) * 100)) * 100) / 100
-      : 100;
-    const issueStats = countsByKey.get(`${row.version}\u0000${row.environment || "production"}`);
-    return {
-      id: row.id,
-      version: row.version,
-      environment: row.environment,
-      sessionsTotal: total,
-      sessionsCrashed: crashed,
-      sessionsErrored: errored,
-      sessionsAbnormal: abnormal,
-      crashFreeRate,
-      firstSeenAt: row.first_seen_at,
-      lastSeenAt: row.last_seen_at,
-      logsetEntryId: row.logset_entry_id ?? null,
-      logsetUrl: row.logset_url ?? null,
-      logsetTitle: row.logset_title ?? null,
-      openIssues: issueStats?.openIssues ?? 0,
-      regressedIssues: issueStats?.regressedIssues ?? 0,
-      hourlyTrend,
-    };
-  });
+function releaseSummary(
+  row: ReleaseRow,
+  issueCounts: { open_issues: number | null; regressed_issues: number | null } | null | undefined,
+  hourlyTrend: ReleaseHealthSummary["hourlyTrend"],
+): ReleaseHealthSummary {
+  const total = Math.max(0, Number(row.sessions_total ?? 0));
+  const crashed = Math.max(0, Number(row.sessions_crashed ?? 0));
+  const errored = Math.max(0, Number(row.sessions_errored ?? 0));
+  const abnormal = Math.max(0, Number(row.sessions_abnormal ?? 0));
+  const crashFreeRate = total > 0
+    ? Math.round(Math.max(0, Math.min(100, ((total - crashed) / total) * 100)) * 100) / 100
+    : 100;
+
+  return {
+    id: row.id,
+    version: row.version,
+    environment: row.environment,
+    sessionsTotal: total,
+    sessionsCrashed: crashed,
+    sessionsErrored: errored,
+    sessionsAbnormal: abnormal,
+    crashFreeRate,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+    logsetEntryId: row.logset_entry_id ?? null,
+    logsetUrl: row.logset_url ?? null,
+    logsetTitle: row.logset_title ?? null,
+    openIssues: Number(issueCounts?.open_issues ?? 0),
+    regressedIssues: Number(issueCounts?.regressed_issues ?? 0),
+    hourlyTrend,
+  };
 }
 
 export async function linkReleaseChangelog(
@@ -1307,32 +1268,7 @@ export async function linkReleaseChangelog(
   if (!row) {
     throw new ApiError(500, "RELEASE_LINK_FAILED", "リリース情報の更新を確認できませんでした。");
   }
-  const total = Math.max(0, Number(row.sessions_total ?? 0));
-  const crashed = Math.max(0, Number(row.sessions_crashed ?? 0));
-  const errored = Math.max(0, Number(row.sessions_errored ?? 0));
-  const abnormal = Math.max(0, Number(row.sessions_abnormal ?? 0));
-  const crashFreeRate = total > 0
-    ? Math.round(Math.max(0, Math.min(100, ((total - crashed) / total) * 100)) * 100) / 100
-    : 100;
-
-  return {
-    id: row.id,
-    version: row.version,
-    environment: row.environment,
-    sessionsTotal: total,
-    sessionsCrashed: crashed,
-    sessionsErrored: errored,
-    sessionsAbnormal: abnormal,
-    crashFreeRate,
-    firstSeenAt: row.first_seen_at,
-    lastSeenAt: row.last_seen_at,
-    logsetEntryId: row.logset_entry_id ?? null,
-    logsetUrl: row.logset_url ?? null,
-    logsetTitle: row.logset_title ?? null,
-    openIssues: Number(issueCounts?.open_issues ?? 0),
-    regressedIssues: Number(issueCounts?.regressed_issues ?? 0),
-    hourlyTrend,
-  };
+  return releaseSummary(row, issueCounts, hourlyTrend);
 }
 
 
@@ -1365,7 +1301,6 @@ export async function uploadSourceMap(
     throw new ApiError(422, "INVALID_DEBUG_ID", "debugId は英数字・ドット・ハイフン・アンダースコア（先頭ドット・.. 不可、128文字以内）で指定してください。");
   }
   const debugId = rawDebugId;
-  const debugIdNorm = normalizeDebugIdKey(debugId);
   const objectName = extractObjectBasename(input.objectName || "")
     .replace(/[\u0000-\u001f\u007f]+/gu, "")
     .trim()
@@ -1375,159 +1310,47 @@ export async function uploadSourceMap(
     .trim()
     .slice(0, 100);
 
-  const projectMaxBytes = parsePositiveIntEnv(env.CLIP_PROJECT_SYMBOLS_MAX_BYTES, DEFAULT_PROJECT_SYMBOLS_MAX_BYTES);
-  const globalMaxBytes = parsePositiveIntEnv(env.CLIP_MAX_SYMBOLS_BYTES, DEFAULT_MAX_SYMBOLS_BYTES);
-  const r2PutLimit = parsePositiveIntEnv(env.CLIP_DAILY_R2_PUT_LIMIT, DEFAULT_DAILY_R2_PUT_LIMIT);
-
-  const existingRow = await env.DB.prepare(
-    `SELECT id, debug_id, size_bytes, r2_key, sha256
-     FROM debug_files
-     WHERE project_id = ? AND file_type = 'sourcemap' AND (debug_id = ? OR debug_id_norm = ?)
-     ORDER BY CASE WHEN debug_id = ? THEN 0 ELSE 1 END ASC
-     LIMIT 1`,
-  ).bind(scope.projectId, debugId, debugIdNorm, debugId).first<{
-    id: string;
-    debug_id: string;
-    size_bytes: number;
-    r2_key: string;
-    sha256: string;
-  }>();
-  const canonicalDebugId = existingRow?.debug_id ?? debugId;
-  const canonicalDebugIdNorm = normalizeDebugIdKey(canonicalDebugId);
-  const canonicalR2Key = `symbols/${scope.projectId}/sourcemap/${canonicalDebugId}.map`;
-  const existingSize = Math.max(0, Number(existingRow?.size_bytes ?? 0));
-
-  await planAndRotateProjectSymbols(env, {
-    projectId: scope.projectId,
-    incomingBytes: bytes.byteLength,
-    existingSize,
-    excludeDebugFileId: existingRow?.id ?? null,
-    incomingRelease: release,
-    projectMaxBytes,
-    globalMaxBytes,
-    preserveR2Key: canonicalR2Key,
+  const stored = await persistDebugFile(env, scope, {
+    kind: "map", fileType: "sourcemap", codeId: null, arch: "js",
+    bytes, debugId, objectName, release, sha256,
   });
-
-  const deltaBytes = Math.max(0, bytes.byteLength - existingSize);
-  let reservedDelta = 0;
-  if (deltaBytes > 0) {
-    const ok = await reserveR2Bytes(env.DB, "symbols", deltaBytes, globalMaxBytes);
-    if (!ok) {
-      throw new ApiError(413, "SYMBOL_STORAGE_FULL", "デバッグシンボルストレージの全体容量上限に達しています。");
-    }
-    reservedDelta = deltaBytes;
-  }
-
-  if (env.CLIP_SYMBOLS) {
-    const isExactDuplicate = Boolean(
-      existingRow
-      && existingRow.sha256 === sha256
-      && existingRow.r2_key === canonicalR2Key
-      && existingSize === bytes.byteLength,
-    );
-    const alreadyInR2 = isExactDuplicate && typeof env.CLIP_SYMBOLS.head === "function"
-      ? Boolean(await env.CLIP_SYMBOLS.head(canonicalR2Key).catch(() => null))
-      : false;
-    if (!alreadyInR2) {
-      const putAllowed = await acquireIsolateLease(env.DB, {
-        metric: "r2_puts",
-        limit: r2PutLimit,
-        blockSize: 100,
-      });
-      if (!putAllowed) {
-        if (reservedDelta > 0) await releaseR2Bytes(env.DB, "symbols", reservedDelta).catch(() => undefined);
-        throw new ApiError(429, "RATE_LIMITED", "本日のストレージ書き込み上限に達しています。しばらくしてからやり直してください。");
-      }
-      try {
-        await env.CLIP_SYMBOLS.put(canonicalR2Key, bytes, {
-          httpMetadata: { contentType: "application/json; charset=utf-8" },
-          customMetadata: {
-            projectId: scope.projectId,
-            debugId: canonicalDebugId,
-            objectName: objectName.replace(/[^\x20-\x7e]/gu, "_"),
-            release: release.replace(/[^\x20-\x7e]/gu, "_"),
-          },
-        });
-      } catch (err) {
-        if (reservedDelta > 0) await releaseR2Bytes(env.DB, "symbols", reservedDelta).catch(() => undefined);
-        throw err;
-      }
-    }
-  }
-
-  const id = existingRow?.id ?? crypto.randomUUID();
-  const uploadedAt = now();
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO debug_files (
-        id, project_id, circle_id, debug_id, code_id, debug_id_norm, code_id_norm, file_type, arch,
-        object_name, release, r2_key, size_bytes, sha256, uploaded_at
-      ) VALUES (?, ?, ?, ?, NULL, ?, '', 'sourcemap', 'js', ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(project_id, debug_id, file_type) DO UPDATE SET
-        debug_id_norm = excluded.debug_id_norm,
-        object_name = excluded.object_name,
-        release = excluded.release,
-        r2_key = excluded.r2_key,
-        size_bytes = excluded.size_bytes,
-        sha256 = excluded.sha256,
-        uploaded_at = excluded.uploaded_at`,
-    ).bind(
-      id,
-      scope.projectId,
-      scope.circleId,
-      canonicalDebugId,
-      canonicalDebugIdNorm,
-      objectName,
-      release,
-      canonicalR2Key,
-      bytes.byteLength,
-      sha256,
-      uploadedAt,
-    ),
-    env.DB.prepare(
-      "UPDATE project_settings SET last_symbol_uploaded_at = ? WHERE project_id = ?",
-    ).bind(uploadedAt, scope.projectId),
-  ]);
-
-  if (existingSize > bytes.byteLength) {
-    await releaseR2Bytes(env.DB, "symbols", existingSize - bytes.byteLength).catch(() => undefined);
-  }
-
-  return { id, debugId: canonicalDebugId, objectName, release, sizeBytes: bytes.byteLength, sha256 };
+  return { id: stored.id, debugId: stored.debugId, objectName, release, sizeBytes: bytes.byteLength, sha256 };
 }
+
+const sourceMapMisses = new Map<string, number>();
 
 async function resolveProjectSourceMap(
   env: IngestEnv,
   projectId: string,
   release: string,
+  uploadedAt: number | null,
   lookup: { filename: string; basename: string; debugId?: string },
 ) {
-  if (!env.CLIP_SYMBOLS) return null;
-  let row: { r2_key: string; sha256: string; size_bytes: number } | null = null;
-  if (lookup.debugId) {
-    row = await env.DB.prepare(
-      `SELECT r2_key, sha256, size_bytes FROM debug_files
-       WHERE project_id = ? AND debug_id = ? AND file_type = 'sourcemap'
-       LIMIT 1`,
-    ).bind(projectId, lookup.debugId).first<{ r2_key: string; sha256: string; size_bytes: number }>();
+  if (!env.CLIP_SYMBOLS || uploadedAt === 0 || (!lookup.debugId && !lookup.basename)) return null;
+  const key = JSON.stringify([projectId, uploadedAt, release, lookup.basename, lookup.debugId]);
+  const expires = sourceMapMisses.get(key);
+  if (expires && expires > Date.now()) {
+    sourceMapMisses.delete(key);
+    sourceMapMisses.set(key, expires);
+    return null;
   }
-  if (!row && lookup.basename) {
-    if (release) {
-      row = await env.DB.prepare(
-        `SELECT r2_key, sha256, size_bytes FROM debug_files
-         WHERE project_id = ? AND release = ? AND object_name IN (?, ?) AND file_type = 'sourcemap'
-         ORDER BY uploaded_at DESC LIMIT 1`,
-      ).bind(projectId, release, lookup.basename, `${lookup.basename}.map`).first<{ r2_key: string; sha256: string; size_bytes: number }>();
+  const row = await env.DB.prepare(
+    `SELECT r2_key, sha256, size_bytes FROM (
+       SELECT r2_key, sha256, size_bytes, 0 AS priority, uploaded_at
+       FROM debug_files WHERE project_id = ?1 AND debug_id = ?2 AND file_type = 'sourcemap'
+       UNION ALL
+       SELECT r2_key, sha256, size_bytes, CASE WHEN ?3 <> '' AND release = ?3 THEN 1 ELSE 2 END, uploaded_at
+       FROM debug_files WHERE project_id = ?1 AND file_type = 'sourcemap' AND ?4 <> '' AND object_name IN (?4, ?5)
+     ) ORDER BY priority, uploaded_at DESC LIMIT 1`,
+  ).bind(projectId, lookup.debugId || null, release, lookup.basename, `${lookup.basename}.map`)
+    .first<{ r2_key: string; sha256: string; size_bytes: number }>();
+  if (!row) {
+    if (uploadedAt !== null && key.length <= 1024) {
+      sourceMapMisses.set(key, Date.now() + 30_000);
+      if (sourceMapMisses.size > 256) sourceMapMisses.delete(sourceMapMisses.keys().next().value!);
     }
-    if (!row) {
-      row = await env.DB.prepare(
-        `SELECT r2_key, sha256, size_bytes FROM debug_files
-         WHERE project_id = ? AND object_name IN (?, ?) AND file_type = 'sourcemap'
-         ORDER BY uploaded_at DESC LIMIT 1`,
-      ).bind(projectId, lookup.basename, `${lookup.basename}.map`).first<{ r2_key: string; sha256: string; size_bytes: number }>();
-    }
+    return null;
   }
-  if (!row) return null;
   const cacheKey = `${row.r2_key}:${row.sha256}`;
   const cached = getCachedSourceMap(cacheKey);
   if (cached) return cached;
@@ -1566,25 +1389,110 @@ async function storeNormalizedEvent(
 ): Promise<IngestResult> {
   const receivedAt = options.receivedAt ?? now();
   const occurredAt = event.occurredAt || receivedAt;
-  const eventFacets = extractEventFacets({
-    osName: event.osName,
-    osVersion: event.osVersion,
-    platform: event.platform,
-    gameVersion: event.gameVersion,
-    gpuName: event.gpuName,
-  });
+  const eventFacets = extractEventFacets(event);
+  const upsertFacets = (issueId: string, occurrences = event.occurrences) =>
+    buildUpsertIssueFacetStatements(env.DB, {
+      projectId: scope.projectId, issueId, facets: eventFacets, occurrences, occurredAt,
+    });
 
-  const existingEvent = await env.DB.prepare(
-    `SELECT id, issue_id, external_revision, occurrences
-     FROM error_events WHERE project_id = ? AND external_id = ?`,
-  ).bind(scope.projectId, event.externalId).first<{
+  const settingsRow = authenticatedSettings.get(scope) ?? await env.DB.prepare(
+    "SELECT retain_raw_minidump, ai_explain_enabled, spike_threshold_per_min, last_symbol_uploaded_at FROM project_settings WHERE project_id = ?",
+  ).bind(scope.projectId).first<IngestSettings>();
+  const uploadedAt = settingsRow?.last_symbol_uploaded_at ?? null;
+  let frames: StackFrame[] = [...event.frames];
+  let stack = event.stack;
+  let symbolicationStatus: SymbolicationStatus = event.symbolicationStatus;
+  if (env.CLIP_SYMBOLS && uploadedAt !== 0 && frames.some((f) => /\.(?:m?js|cjs)$/iu.test(f.file.split("?", 1)[0] ?? ""))) {
+    const sym = await symbolicateJsFrames(
+      frames,
+      (lookup) => resolveProjectSourceMap(env, scope.projectId, event.gameVersion, uploadedAt, lookup),
+      event.debugIdByFilename,
+    );
+    if (sym.symbolizedCount > 0) {
+      frames = sym.frames;
+      stack = `${event.errorName}: ${event.message}\n${frames.map((f) => `    at ${f.fn || "<anonymous>"} (${f.file}${f.line !== null ? `:${f.line}${f.col !== null ? `:${f.col}` : ""}` : ""})`).join("\n")}`.slice(0, 16000);
+      symbolicationStatus = "symbolized";
+    }
+  }
+
+  const culprit = buildCulprit(event.engine, frames, event.context);
+  const title = buildIssueTitle(event.errorName, event.message);
+  const sample = { engine: event.engine, errorName: event.errorName, message: event.message, context: event.context, frames };
+  const plain = buildPlainIssuePresentation(sample);
+
+  const eventId = crypto.randomUUID();
+  const hasIncomingMinidump = event.hasMinidump || Boolean(options.minidumpBytes && options.minidumpBytes.byteLength > 0);
+  // Isolate pending minidumps with an event-unique placeholder fingerprint so they never
+  // temporarily match or mutate existing open/resolved/ignored issues prior to symbolication.
+  const fingerprint = hasIncomingMinidump && symbolicationStatus === "pending"
+    ? await sha256Hex(`pending-minidump:${eventId}`)
+    : await sha256Hex(buildFingerprintInputV3({
+        ...sample,
+        crashCategory: event.crashCategory,
+        customFingerprint: event.customFingerprint,
+      }));
+
+  const reporterRaw = event.reporterId ?? `anon:${event.externalId}`;
+  const reporterHash = await hmacSha256(
+    `${scope.projectId}:${reporterRaw}`,
+    env.TOKEN_ENCRYPTION_KEY,
+    REPORTER_HASH_CONTEXT,
+  );
+
+  const windowMinute = Math.floor(receivedAt / MINUTE_MS);
+  const bucketHour = Math.floor(occurredAt / HOUR_MS) * HOUR_MS;
+  const findIssue = env.DB.prepare(
+    `SELECT id, status, resolved_at, resolved_in_release, latest_version,
+            symbolication_status, updated_at, occurrence_count, ai_summary_source
+     FROM error_issues i WHERE ${fingerprintOwnerCondition}`,
+  ).bind(scope.projectId, fingerprint);
+  type IssueLookup = {
+    id: string;
+    status: IssueStatus;
+    resolved_at: number | null;
+    resolved_in_release: string | null;
+    latest_version: string;
+    symbolication_status: SymbolicationStatus | null;
+    updated_at: number;
+    occurrence_count: number;
+    ai_summary_source: string | null;
+  };
+  function regression(issue: IssueLookup) {
+    const isResolved = issue.status === "resolved";
+    const afterResolve = issue.resolved_at === null || receivedAt >= issue.resolved_at;
+    const differentRelease = !issue.resolved_in_release
+      || !event.gameVersion
+      || issue.resolved_in_release !== event.gameVersion;
+    const regressed = isResolved && afterResolve && differentRelease;
+    const nextStatus: IssueStatus = regressed ? "open" : issue.status;
+    return { nextStatus, regressed };
+  }
+  type ExistingEvent = {
     id: string;
     issue_id: string;
     external_revision: number;
     occurrences: number;
-  }>();
-
-  if (existingEvent) {
+  };
+  const [events, issues, spikes] = await env.DB.batch<ExistingEvent | IssueLookup | { hit_count: number }>([
+    env.DB.prepare(
+      `SELECT id, issue_id, external_revision, occurrences
+       FROM error_events WHERE project_id = ? AND external_id = ?`,
+    ).bind(scope.projectId, event.externalId),
+    findIssue,
+    env.DB.prepare(
+      `INSERT INTO issue_spike_windows (project_id, fingerprint, window_minute, hit_count)
+       SELECT ?1, ?2, ?3, 1 WHERE NOT EXISTS (
+         SELECT 1 FROM error_events WHERE project_id = ?1 AND external_id = ?4
+       )
+       ON CONFLICT(project_id, fingerprint, window_minute)
+       DO UPDATE SET hit_count = hit_count + 1
+       RETURNING hit_count`,
+    ).bind(scope.projectId, fingerprint, windowMinute, event.externalId),
+  ]);
+  const existingEvent = events?.results[0];
+  const existingIssueLookup = issues?.results[0];
+  const spikeRow = spikes?.results[0];
+  if (existingEvent && "issue_id" in existingEvent) {
     if (event.externalRevision <= existingEvent.external_revision) {
       return { issueId: existingEvent.issue_id, eventId: existingEvent.id, externalId: event.externalId, acceptance: "duplicate" };
     }
@@ -1602,124 +1510,29 @@ async function storeNormalizedEvent(
              updated_at = ?
          WHERE id = ?`,
       ).bind(delta, occurredAt, receivedAt, existingEvent.issue_id),
-      ...(delta > 0
-        ? buildUpsertIssueFacetStatements(env.DB, {
-            projectId: scope.projectId,
-            issueId: existingEvent.issue_id,
-            facets: eventFacets,
-            occurrences: delta,
-            occurredAt,
-          })
-        : []),
+      ...(delta > 0 ? upsertFacets(existingEvent.issue_id, delta) : []),
     ]);
     return { issueId: existingEvent.issue_id, eventId: existingEvent.id, externalId: event.externalId, acceptance: "updated" };
   }
 
-  let frames: StackFrame[] = [...event.frames];
-  let stack = event.stack;
-  let symbolicationStatus: SymbolicationStatus = event.symbolicationStatus;
-  if (env.CLIP_SYMBOLS && frames.some((f) => /\.(?:m?js|cjs)$/iu.test(f.file.split("?", 1)[0] ?? ""))) {
-    const sym = await symbolicateJsFrames(
-      frames,
-      (lookup) => resolveProjectSourceMap(env, scope.projectId, event.gameVersion, lookup),
-      event.debugIdByFilename,
-    );
-    if (sym.symbolizedCount > 0) {
-      frames = sym.frames;
-      stack = `${event.errorName}: ${event.message}\n${frames.map((f) => `    at ${f.fn || "<anonymous>"} (${f.file}${f.line !== null ? `:${f.line}${f.col !== null ? `:${f.col}` : ""}` : ""})`).join("\n")}`.slice(0, 16000);
-      symbolicationStatus = "symbolized";
-    }
-  }
-
-  const culprit = buildCulprit(event.engine, frames, event.context);
-  const title = buildIssueTitle(event.errorName, event.message);
-  const plain = buildPlainIssuePresentation({
-    engine: event.engine,
-    errorName: event.errorName,
-    message: event.message,
-    context: event.context,
-    frames,
-  });
-
-  const eventId = crypto.randomUUID();
-  const hasIncomingMinidump = event.hasMinidump || Boolean(options.minidumpBytes && options.minidumpBytes.byteLength > 0);
-  // Isolate pending minidumps with an event-unique placeholder fingerprint so they never
-  // temporarily match or mutate existing open/resolved/ignored issues prior to symbolication.
-  const fingerprint = hasIncomingMinidump && symbolicationStatus === "pending"
-    ? await sha256Hex(`pending-minidump:${eventId}`)
-    : await sha256Hex(buildFingerprintInputV3({
-        engine: event.engine,
-        errorName: event.errorName,
-        message: event.message,
-        frames,
-        context: event.context,
-        crashCategory: event.crashCategory,
-        customFingerprint: event.customFingerprint,
-      }));
-
-  const reporterRaw = event.reporterId ?? `anon:${event.externalId}`;
-  const reporterHash = await hmacSha256(
-    `${scope.projectId}:${reporterRaw}`,
-    env.TOKEN_ENCRYPTION_KEY,
-    REPORTER_HASH_CONTEXT,
-  );
-
-  const windowMinute = Math.floor(receivedAt / MINUTE_MS);
-  const bucketHour = Math.floor(occurredAt / HOUR_MS) * HOUR_MS;
-  const [settingsRow, spikeRow, existingIssueLookup] = await Promise.all([
-    env.DB.prepare(
-      "SELECT retain_raw_minidump, ai_explain_enabled, spike_threshold_per_min, last_symbol_uploaded_at FROM project_settings WHERE project_id = ?",
-    ).bind(scope.projectId).first<{
-      retain_raw_minidump: number | null;
-      ai_explain_enabled: number | null;
-      spike_threshold_per_min: number | null;
-      last_symbol_uploaded_at: number | null;
-    }>(),
-    env.DB.prepare(
-      `INSERT INTO issue_spike_windows (project_id, fingerprint, window_minute, hit_count)
-       VALUES (?, ?, ?, 1)
-       ON CONFLICT(project_id, fingerprint, window_minute)
-       DO UPDATE SET hit_count = hit_count + 1
-       RETURNING hit_count`,
-    ).bind(scope.projectId, fingerprint, windowMinute).first<{ hit_count: number }>(),
-    env.DB.prepare(
-      `SELECT id, status, resolved_at, resolved_in_release, latest_version,
-              symbolication_status, updated_at, occurrence_count, ai_summary_source
-       FROM error_issues WHERE project_id = ? AND fingerprint = ?`,
-    ).bind(scope.projectId, fingerprint).first<{
-      id: string;
-      status: IssueStatus;
-      resolved_at: number | null;
-      resolved_in_release: string | null;
-      latest_version: string;
-      symbolication_status: SymbolicationStatus | null;
-      updated_at: number;
-      occurrence_count: number;
-      ai_summary_source: string | null;
-    }>(),
-  ]);
-
+  if (existingIssueLookup && !("status" in existingIssueLookup)) throw new Error("Invalid issue lookup");
+  if (!spikeRow || !("hit_count" in spikeRow)) throw new Error("Missing spike count");
   const retainRawMinidump = (settingsRow?.retain_raw_minidump ?? 0) === 1;
   const aiExplainEnabled = (settingsRow?.ai_explain_enabled ?? 1) === 1;
   const spikeThreshold = Number(settingsRow?.spike_threshold_per_min ?? SPIKE_THRESHOLD_DEFAULT);
   const lastSymbolUploadedAt = Number(settingsRow?.last_symbol_uploaded_at ?? 0);
-  const hitCount = Number(spikeRow?.hit_count ?? 1);
+  const hitCount = spikeRow.hit_count;
 
+  const countNewReporter = `affected_users_count + (NOT EXISTS (
+    SELECT 1 FROM error_issue_reporters WHERE issue_id = error_issues.id AND reporter_hash = ?
+  ))`;
+  const insertReporter = (issueId: string) => env.DB.prepare(
+    `INSERT OR IGNORE INTO error_issue_reporters (issue_id, reporter_hash, first_seen_at, last_seen_at)
+     VALUES (?, ?, ?, ?)`,
+  ).bind(issueId, reporterHash, occurredAt, occurredAt);
   const isSpikeSampledOut = hitCount > spikeThreshold && hitCount % 100 !== 0;
   if (isSpikeSampledOut && existingIssueLookup) {
-    const isResolved = existingIssueLookup.status === "resolved";
-    const afterResolve = existingIssueLookup.resolved_at === null || receivedAt >= existingIssueLookup.resolved_at;
-    const differentRelease = !existingIssueLookup.resolved_in_release
-      || !event.gameVersion
-      || existingIssueLookup.resolved_in_release !== event.gameVersion;
-    const regressed = isResolved && afterResolve && differentRelease;
-    const nextStatus: IssueStatus = regressed ? "open" : existingIssueLookup.status;
-
-    const reporterInsert = await env.DB.prepare(
-      `INSERT OR IGNORE INTO error_issue_reporters (issue_id, reporter_hash, first_seen_at, last_seen_at)
-       VALUES (?, ?, ?, ?)`,
-    ).bind(existingIssueLookup.id, reporterHash, occurredAt, occurredAt).run();
-    const newReporterDelta = (reporterInsert.meta.changes ?? 0) > 0 ? 1 : 0;
+    const { nextStatus, regressed } = regression(existingIssueLookup);
 
     await env.DB.batch([
       env.DB.prepare(
@@ -1728,7 +1541,7 @@ async function storeNormalizedEvent(
              resolved_at = CASE WHEN ? = 'open' THEN NULL ELSE resolved_at END,
              regressed_at = CASE WHEN ? = 1 THEN ? ELSE regressed_at END,
              occurrence_count = occurrence_count + ?,
-             affected_users_count = affected_users_count + ?,
+             affected_users_count = ${countNewReporter},
              latest_version = CASE WHEN ? <> '' THEN ? ELSE latest_version END,
              last_seen_at = MAX(last_seen_at, ?),
              updated_at = ?
@@ -1739,13 +1552,14 @@ async function storeNormalizedEvent(
         regressed ? 1 : 0,
         regressed ? receivedAt : null,
         event.occurrences,
-        newReporterDelta,
+        reporterHash,
         event.gameVersion,
         event.gameVersion,
         occurredAt,
         receivedAt,
         existingIssueLookup.id,
       ),
+      insertReporter(existingIssueLookup.id),
       env.DB.prepare(
         `INSERT INTO issue_hourly_buckets (project_id, issue_id, bucket_hour, occurrence_count, sampled_dropped_count)
          VALUES (?, ?, ?, ?, ?)
@@ -1753,13 +1567,7 @@ async function storeNormalizedEvent(
            occurrence_count = occurrence_count + excluded.occurrence_count,
            sampled_dropped_count = sampled_dropped_count + excluded.sampled_dropped_count`,
       ).bind(scope.projectId, existingIssueLookup.id, bucketHour, event.occurrences, event.occurrences),
-      ...buildUpsertIssueFacetStatements(env.DB, {
-        projectId: scope.projectId,
-        issueId: existingIssueLookup.id,
-        facets: eventFacets,
-        occurrences: event.occurrences,
-        occurredAt,
-      }),
+      ...upsertFacets(existingIssueLookup.id),
     ]);
 
     return {
@@ -1774,64 +1582,43 @@ async function storeNormalizedEvent(
   const maxEventsBytes = parsePositiveIntEnv(env.CLIP_MAX_EVENTS_BYTES, DEFAULT_MAX_EVENTS_BYTES);
   const maxRawBytes = parsePositiveIntEnv(env.CLIP_MAX_RAW_BYTES, DEFAULT_MAX_RAW_BYTES);
 
+  async function putObject(
+    bucket: "events" | "ingest_raw", storage: R2Bucket, key: string,
+    body: string | Uint8Array, contentType: string, filename?: string,
+  ) {
+    const allowed = await acquireIsolateLease(env.DB, { metric: "r2_puts", limit: r2PutLimit, blockSize: 100 });
+    if (!allowed) return null;
+    const size = typeof body === "string" ? new TextEncoder().encode(body).byteLength : body.byteLength;
+    const limit = bucket === "events" ? maxEventsBytes : maxRawBytes;
+    if (!await reserveR2Bytes(env.DB, bucket, size, limit)) return null;
+    try {
+      await storage.put(key, body, {
+        httpMetadata: { contentType },
+        customMetadata: { projectId: scope.projectId, eventId, ...(filename === undefined ? {} : { filename }) },
+      });
+      return size;
+    } catch (error) {
+      await releaseR2Bytes(env.DB, bucket, size).catch(() => undefined);
+      throw error;
+    }
+  }
+
   let r2MinidumpKey: string | null = null;
   let r2MinidumpBytes = 0;
-  if (options.minidumpBytes && options.minidumpBytes.byteLength > 0 && env.CLIP_INGEST_RAW) {
-    if (retainRawMinidump) {
-      const canPutMinidump = await acquireIsolateLease(env.DB, {
-        metric: "r2_puts",
-        limit: r2PutLimit,
-        blockSize: 100,
-      });
-      const reservedRaw = canPutMinidump
-        && await reserveR2Bytes(env.DB, "ingest_raw", options.minidumpBytes.byteLength, maxRawBytes);
-      if (reservedRaw) {
-        r2MinidumpKey = `minidumps/${scope.projectId}/${eventId}.dmp`;
-        try {
-          await env.CLIP_INGEST_RAW.put(r2MinidumpKey, options.minidumpBytes, {
-            httpMetadata: { contentType: "application/octet-stream" },
-            customMetadata: { projectId: scope.projectId, eventId },
-          });
-          r2MinidumpBytes = options.minidumpBytes.byteLength;
-        } catch (err) {
-          await releaseR2Bytes(env.DB, "ingest_raw", options.minidumpBytes.byteLength).catch(() => undefined);
-          throw err;
-        }
-      }
+  if (retainRawMinidump && options.minidumpBytes?.byteLength && env.CLIP_INGEST_RAW) {
+    const key = `minidumps/${scope.projectId}/${eventId}.dmp`;
+    if (await putObject("ingest_raw", env.CLIP_INGEST_RAW, key, options.minidumpBytes, "application/octet-stream")) {
+      r2MinidumpKey = key;
+      r2MinidumpBytes = options.minidumpBytes.byteLength;
     }
   }
 
   const storedAttachments: EventAttachmentMeta[] = [];
-  if (options.attachments && options.attachments.length > 0) {
-    for (const att of options.attachments) {
-      const r2Key = `attachments/${scope.projectId}/${eventId}/${att.filename}`;
-      if (env.CLIP_EVENTS) {
-        const canPutAtt = await acquireIsolateLease(env.DB, {
-          metric: "r2_puts",
-          limit: r2PutLimit,
-          blockSize: 100,
-        });
-        const reservedAtt = canPutAtt
-          && await reserveR2Bytes(env.DB, "events", att.bytes.byteLength, maxEventsBytes);
-        if (!reservedAtt) continue;
-        try {
-          await env.CLIP_EVENTS.put(r2Key, att.bytes, {
-            httpMetadata: { contentType: att.contentType || "application/octet-stream" },
-            customMetadata: { projectId: scope.projectId, eventId, filename: att.filename },
-          });
-        } catch (err) {
-          await releaseR2Bytes(env.DB, "events", att.bytes.byteLength).catch(() => undefined);
-          throw err;
-        }
-      }
-      storedAttachments.push({
-        filename: att.filename,
-        contentType: att.contentType || "application/octet-stream",
-        sizeBytes: att.bytes.byteLength,
-        r2Key,
-        sanitized: att.sanitized,
-      });
-    }
+  for (const { filename, contentType, bytes, sanitized } of options.attachments ?? []) {
+    const r2Key = `attachments/${scope.projectId}/${eventId}/${filename}`;
+    const mime = contentType || "application/octet-stream";
+    if (env.CLIP_EVENTS && await putObject("events", env.CLIP_EVENTS, r2Key, bytes, mime, filename) === null) continue;
+    storedAttachments.push({ filename, contentType: mime, sizeBytes: bytes.byteLength, r2Key, sanitized });
   }
 
   const hasMinidumpFlag = (hasIncomingMinidump || Boolean(r2MinidumpKey)) ? 1 : 0;
@@ -1854,26 +1641,11 @@ async function storeNormalizedEvent(
       attachments: storedAttachments,
     };
     const serializedFull = JSON.stringify(fullPayload);
-    const fullBytes = new TextEncoder().encode(serializedFull).byteLength;
-    const canPutEvent = await acquireIsolateLease(env.DB, {
-      metric: "r2_puts",
-      limit: r2PutLimit,
-      blockSize: 100,
-    });
-    const reservedEvent = canPutEvent
-      && await reserveR2Bytes(env.DB, "events", fullBytes, maxEventsBytes);
-    if (reservedEvent) {
-      r2EventKey = `events/${scope.projectId}/${eventId}.json`;
-      try {
-        await env.CLIP_EVENTS.put(r2EventKey, serializedFull, {
-          httpMetadata: { contentType: "application/json; charset=utf-8" },
-          customMetadata: { projectId: scope.projectId, eventId },
-        });
-        r2EventBytes = fullBytes;
-      } catch (err) {
-        await releaseR2Bytes(env.DB, "events", fullBytes).catch(() => undefined);
-        throw err;
-      }
+    const key = `events/${scope.projectId}/${eventId}.json`;
+    const size = await putObject("events", env.CLIP_EVENTS, key, serializedFull, "application/json; charset=utf-8");
+    if (size !== null) {
+      r2EventKey = key;
+      r2EventBytes = size;
     }
   }
 
@@ -1885,10 +1657,11 @@ async function storeNormalizedEvent(
   const tagsJson = serializeBoundedJsonRecord(event.tags, MAX_EVENT_METADATA_JSON_BYTES);
   const customContextsJson = serializeBoundedJsonRecord(event.customContexts, MAX_EVENT_METADATA_JSON_BYTES);
 
-  let issueRow = existingIssueLookup;
+  let issueRow = existingIssueLookup ?? null;
 
   let issueId: string;
   let createdNewIssue = false;
+  let updateIssue: D1PreparedStatement | undefined;
   if (!issueRow) {
     issueId = crypto.randomUUID();
     const inserted = await env.DB.prepare(
@@ -1934,21 +1707,7 @@ async function storeNormalizedEvent(
     ).run();
 
     if ((inserted.meta.changes ?? 0) === 0) {
-      issueRow = await env.DB.prepare(
-        `SELECT id, status, resolved_at, resolved_in_release, latest_version,
-                symbolication_status, updated_at, occurrence_count, ai_summary_source
-         FROM error_issues WHERE project_id = ? AND fingerprint = ?`,
-      ).bind(scope.projectId, fingerprint).first<{
-        id: string;
-        status: IssueStatus;
-        resolved_at: number | null;
-        resolved_in_release: string | null;
-        latest_version: string;
-        symbolication_status: SymbolicationStatus | null;
-        updated_at: number;
-        occurrence_count: number;
-        ai_summary_source: string | null;
-      }>();
+      issueRow = await findIssue.first<IssueLookup>();
       if (!issueRow) throw new ApiError(500, "ISSUE_UPSERT_FAILED", "エラーの保存に失敗しました。");
     } else {
       createdNewIssue = true;
@@ -1957,15 +1716,9 @@ async function storeNormalizedEvent(
 
   if (issueRow) {
     issueId = issueRow.id;
-    const isResolved = issueRow.status === "resolved";
-    const afterResolve = issueRow.resolved_at === null || receivedAt >= issueRow.resolved_at;
-    const differentRelease = !issueRow.resolved_in_release
-      || !event.gameVersion
-      || issueRow.resolved_in_release !== event.gameVersion;
-    const regressed = isResolved && afterResolve && differentRelease;
-    const nextStatus: IssueStatus = regressed ? "open" : issueRow.status;
+    const { nextStatus, regressed } = regression(issueRow);
 
-    await env.DB.prepare(
+    updateIssue = env.DB.prepare(
       `UPDATE error_issues
        SET status = ?,
            resolved_at = CASE WHEN ? = 'open' THEN NULL ELSE resolved_at END,
@@ -1980,6 +1733,7 @@ async function storeNormalizedEvent(
            sample_breadcrumbs_json = ?,
            occurrence_count = occurrence_count + ?,
            event_count = event_count + 1,
+           affected_users_count = ${countNewReporter},
            latest_version = CASE WHEN ? <> '' THEN ? ELSE latest_version END,
            first_version = CASE WHEN first_version = '' THEN ? ELSE first_version END,
            first_seen_at = MIN(first_seen_at, ?),
@@ -1990,7 +1744,7 @@ async function storeNormalizedEvent(
            symbolication_status = CASE WHEN ? <> 'not_needed' THEN ? ELSE symbolication_status END,
            missing_debug_ids_json = CASE WHEN ? <> '[]' THEN ? ELSE missing_debug_ids_json END,
            updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ? RETURNING event_count`,
     ).bind(
       nextStatus,
       nextStatus,
@@ -2007,6 +1761,7 @@ async function storeNormalizedEvent(
       contextJson,
       breadcrumbsJson,
       event.occurrences,
+      reporterHash,
       event.gameVersion,
       event.gameVersion,
       event.gameVersion,
@@ -2021,10 +1776,19 @@ async function storeNormalizedEvent(
       missingDebugIdsJson,
       receivedAt,
       issueId,
-    ).run();
+    );
   }
 
-  const [, reporterInsertRes] = await env.DB.batch([
+  const [issueUpdate] = await env.DB.batch<{ event_count: number }>([
+    updateIssue ?? env.DB.prepare(
+      `UPDATE error_issues SET affected_users_count = ${countNewReporter} WHERE id = ?`,
+    ).bind(reporterHash, issueId!),
+    env.DB.prepare(
+      `INSERT INTO error_issue_reporters (issue_id, reporter_hash, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(issue_id, reporter_hash) DO UPDATE SET last_seen_at = excluded.last_seen_at
+       WHERE last_seen_at < excluded.last_seen_at`,
+    ).bind(issueId!, reporterHash, occurredAt, occurredAt),
     env.DB.prepare(
       `INSERT INTO error_events (
         id, issue_id, circle_id, project_id, external_id, external_revision,
@@ -2076,56 +1840,23 @@ async function storeNormalizedEvent(
       customContextsJson,
     ),
     env.DB.prepare(
-      `INSERT OR IGNORE INTO error_issue_reporters (issue_id, reporter_hash, first_seen_at, last_seen_at)
-       VALUES (?, ?, ?, ?)`,
-    ).bind(issueId!, reporterHash, occurredAt, occurredAt),
-    env.DB.prepare(
       `INSERT INTO issue_hourly_buckets (project_id, issue_id, bucket_hour, occurrence_count, sampled_dropped_count)
        VALUES (?, ?, ?, ?, 0)
        ON CONFLICT(issue_id, bucket_hour) DO UPDATE SET
          occurrence_count = occurrence_count + excluded.occurrence_count`,
     ).bind(scope.projectId, issueId!, bucketHour, event.occurrences),
-    ...buildUpsertIssueFacetStatements(env.DB, {
-      projectId: scope.projectId,
-      issueId: issueId!,
-      facets: eventFacets,
-      occurrences: event.occurrences,
-      occurredAt,
-    }),
+    ...upsertFacets(issueId!),
   ]);
 
   const followUpStmts: D1PreparedStatement[] = [];
-  if ((reporterInsertRes?.meta.changes ?? 0) > 0) {
-    followUpStmts.push(
-      env.DB.prepare(
-        "UPDATE error_issues SET affected_users_count = affected_users_count + 1 WHERE id = ?",
-      ).bind(issueId!),
-    );
-  } else {
-    followUpStmts.push(
-      env.DB.prepare(
-        `UPDATE error_issue_reporters
-         SET last_seen_at = MAX(last_seen_at, ?)
-         WHERE issue_id = ? AND reporter_hash = ?`,
-      ).bind(occurredAt, issueId!, reporterHash),
-    );
-  }
-
-  if (!createdNewIssue) {
+  if (!createdNewIssue && Number(issueUpdate?.results[0]?.event_count) > MAX_EVENTS_PER_ISSUE) {
     const overflowRows = (await env.DB.prepare(
       `SELECT id, r2_event_key, r2_minidump_key, r2_event_bytes, r2_minidump_bytes, attachments_json
        FROM error_events
        WHERE issue_id = ?
        ORDER BY received_at DESC, id DESC
        LIMIT -1 OFFSET ?`,
-    ).bind(issueId!, MAX_EVENTS_PER_ISSUE).all<{
-      id: string;
-      r2_event_key: string | null;
-      r2_minidump_key: string | null;
-      r2_event_bytes: number | null;
-      r2_minidump_bytes: number | null;
-      attachments_json: string | null;
-    }>()).results;
+    ).bind(issueId!, MAX_EVENTS_PER_ISSUE).all<EventDeletionRow & { id: string }>()).results;
 
     if (overflowRows.length > 0) {
       followUpStmts.push(
@@ -2206,21 +1937,12 @@ async function storeNormalizedEvent(
   }
 
   if (env.CLIP_METRICS) {
-    try {
-      const metricsAllowed = await acquireIsolateLease(env.DB, {
-        metric: "metrics_writes",
-        limit: DEFAULT_DAILY_METRICS_LIMIT,
-        blockSize: 500,
-      });
-      if (metricsAllowed) {
-        env.CLIP_METRICS.writeDataPoint({
-          indexes: [scope.projectId],
-          blobs: ["event", finalEngine, finalCrashCategory, event.environment, event.gameVersion],
-          doubles: [event.occurrences, 1],
-        });
-      }
-    } catch {
-    }
+    const metric = recordMetric(env, scope,
+      ["event", finalEngine, finalCrashCategory, event.environment, event.gameVersion],
+      [event.occurrences, 1],
+    );
+    if (options.waitUntil) options.waitUntil(metric);
+    else await metric;
   }
 
   const effectiveCreatedNewIssue = createdNewIssue && !mergedIntoExisting;
@@ -2332,17 +2054,11 @@ export async function ingestPublicErrorEvent(
   if (!token.startsWith(TOKEN_PREFIX)) {
     throw new ApiError(401, "INVALID_INGEST_TOKEN", "送信専用トークンが無効です。");
   }
-  const digest = await hmacSha256(token, env.TOKEN_ENCRYPTION_KEY, TOKEN_DIGEST_CONTEXT);
-  const settings = await env.DB.prepare(
-    "SELECT project_id, circle_id, enabled FROM project_settings WHERE project_id = ? AND ingest_token_digest = ?",
-  ).bind(projectId, digest).first<{ project_id: string; circle_id: string; enabled: number }>();
-  if (!settings) {
+  const scope = await lookupToken(env, projectId, token);
+  if (!scope) {
     throw new ApiError(401, "INVALID_INGEST_TOKEN", "送信専用トークンが正しくないか、再発行により無効になっています。");
   }
-  if (settings.enabled !== 1) {
-    throw new ApiError(409, "INGEST_DISABLED", "この作品のエラー受付は現在停止しています。");
-  }
-  return storeErrorEvent(env, { circleId: settings.circle_id, projectId: settings.project_id }, input, waitUntil);
+  return storeErrorEvent(env, scope, input, waitUntil);
 }
 
 
@@ -2369,16 +2085,14 @@ async function storeFeedbackReport(
   feedback: NormalizedSentryFeedback,
   receivedAt: number,
 ): Promise<FeedbackStoreResult> {
-  const existing = await env.DB.prepare(
+  const findFeedback = () => env.DB.prepare(
     "SELECT id FROM feedback_reports WHERE project_id = ? AND external_id = ?",
   ).bind(scope.projectId, feedback.externalId).first<{ id: string }>();
-  if (existing) {
-    return {
-      feedbackId: existing.id,
-      externalId: feedback.externalId,
-      acceptance: "duplicate",
-    };
-  }
+  const duplicate = (feedbackId: string): FeedbackStoreResult => ({
+    feedbackId, externalId: feedback.externalId, acceptance: "duplicate",
+  });
+  const existing = await findFeedback();
+  if (existing) return duplicate(existing.id);
 
   const dailyFeedbackLimit = parsePositiveIntEnv(env.CLIP_DAILY_FEEDBACK_LIMIT, DEFAULT_DAILY_FEEDBACK_LIMIT);
   const projectFeedbackLimit = Math.min(
@@ -2386,41 +2100,17 @@ async function storeFeedbackReport(
     parsePositiveIntEnv(env.CLIP_PROJECT_DAILY_FEEDBACK_LIMIT, DEFAULT_PROJECT_DAILY_FEEDBACK_LIMIT),
   );
   const projectMetric = `feedback_reports:${scope.projectId}`;
-  const projectAllowed = await reserveExactBudget(env.DB, {
-    scope: "daily",
-    metric: projectMetric,
-    units: 1,
-    limit: projectFeedbackLimit,
-    nowMs: receivedAt,
-  });
-  if (!projectAllowed) {
-    throw new ApiError(
-      429,
-      "RATE_LIMITED",
-      "フィードバックの受付上限に達しました。しばらくしてから再送してください。",
-      { sentryRateLimits: "3600:feedback", retryAfter: "60" },
-    );
-  }
-  const globalAllowed = await reserveExactBudget(env.DB, {
-    scope: "daily",
-    metric: "feedback_reports",
-    units: 1,
-    limit: dailyFeedbackLimit,
-    nowMs: receivedAt,
-  });
-  if (!globalAllowed) {
-    await releaseExactBudget(env.DB, {
-      scope: "daily",
-      metric: projectMetric,
-      units: 1,
-      nowMs: receivedAt,
-    }).catch(() => undefined);
-    throw new ApiError(
-      429,
-      "RATE_LIMITED",
-      "フィードバックの受付上限に達しました。しばらくしてから再送してください。",
-      { sentryRateLimits: "3600:feedback", retryAfter: "60" },
-    );
+  const budget = { scope: "daily", units: 1, nowMs: receivedAt } as const;
+  const release = (metric: string) => releaseExactBudget(env.DB, { ...budget, metric }).catch(() => undefined);
+  const reserve = (metric: string, limit: number) => reserveExactBudget(env.DB, { ...budget, metric, limit });
+  const rateLimited = () => new ApiError(
+    429, "RATE_LIMITED", "フィードバックの受付上限に達しました。しばらくしてから再送してください。",
+    { sentryRateLimits: "3600:feedback", retryAfter: "60" },
+  );
+  if (!await reserve(projectMetric, projectFeedbackLimit)) throw rateLimited();
+  if (!await reserve("feedback_reports", dailyFeedbackLimit)) {
+    await release(projectMetric);
+    throw rateLimited();
   }
 
   const contextsJson = serializeBoundedJsonRecord(feedback.contexts, MAX_EVENT_METADATA_JSON_BYTES);
@@ -2452,18 +2142,9 @@ async function storeFeedbackReport(
   ).run();
 
   if ((inserted.meta.changes ?? 0) === 0) {
-    await Promise.all([
-      releaseExactBudget(env.DB, { scope: "daily", metric: projectMetric, units: 1, nowMs: receivedAt }).catch(() => undefined),
-      releaseExactBudget(env.DB, { scope: "daily", metric: "feedback_reports", units: 1, nowMs: receivedAt }).catch(() => undefined),
-    ]);
-    const raced = await env.DB.prepare(
-      "SELECT id FROM feedback_reports WHERE project_id = ? AND external_id = ?",
-    ).bind(scope.projectId, feedback.externalId).first<{ id: string }>();
-    return {
-      feedbackId: raced?.id ?? feedback.feedbackId,
-      externalId: feedback.externalId,
-      acceptance: "duplicate",
-    };
+    await Promise.all([release(projectMetric), release("feedback_reports")]);
+    const raced = await findFeedback();
+    return duplicate(raced?.id ?? feedback.feedbackId);
   }
 
   return {
@@ -2497,14 +2178,28 @@ function makeUniqueAttachmentFilename(baseName: string, used: Set<string>): stri
   return fallback;
 }
 
+async function recordSessions(
+  env: IngestEnv,
+  scope: ProjectScope,
+  sessions: SessionReleaseDelta[],
+  receivedAt: number,
+  options: Parameters<typeof recordReleaseSessionDelta>[4],
+) {
+  for (let i = 0; i < sessions.length; i += 4) {
+    await Promise.all(sessions.slice(i, i + 4).map(delta =>
+      recordReleaseSessionDelta(env, scope, delta, receivedAt, options),
+    ));
+  }
+}
+
 export async function processSentryEnvelopeBytes(
   env: IngestEnv,
   scope: ProjectScope,
   bytes: Uint8Array,
-  meta: { receivedAt?: number; fallbackUserAgent?: string; waitUntil?: WaitUntilFn } = {},
+  meta: { receivedAt?: number; fallbackUserAgent?: string; waitUntil?: WaitUntilFn; parsedEnvelope?: ParsedSentryEnvelope } = {},
 ): Promise<SentryIngestOutcome> {
   const receivedAt = meta.receivedAt ?? now();
-  const parsed = parseSentryEnvelope(bytes);
+  const parsed = meta.parsedEnvelope ?? parseSentryEnvelope(bytes);
 
   const eventPayloads: Array<Record<string, unknown>> = [];
   const feedbackPayloads: Array<Record<string, unknown>> = [];
@@ -2513,49 +2208,23 @@ export async function processSentryEnvelopeBytes(
   const attachments: Array<{ filename: string; contentType: string; bytes: Uint8Array; sanitized: boolean }> = [];
   const usedFilenames = new Set<string>();
   let attachmentTotalBytes = 0;
-  let sessionsRecorded = 0;
+  const sessions: SessionReleaseDelta[] = [];
   let feedbackRecorded = 0;
 
-  for (let i = 0; i < parsed.items.length; i += 1) {
-    const item = parsed.items[i]!;
+  for (const item of parsed.items) {
     const itemType = item.header.type.toLowerCase();
-
-    if (itemType === "event") {
+    if (itemType === "event" || itemType === "feedback") {
       if (item.payload.byteLength > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", "event アイテムが 1MiB の上限を超えています。");
+        throw new ApiError(413, "EVENT_TOO_LARGE", `${itemType} アイテムが 1MiB の上限を超えています。`);
       }
-      if (eventPayloads.length >= MAX_EVENTS_PER_ENVELOPE) continue;
-      try {
-        const json = JSON.parse(utf8Decoder.decode(item.payload));
-        if (json && typeof json === "object" && !Array.isArray(json)) {
-          eventPayloads.push(json as Record<string, unknown>);
-        }
-      } catch {
-      }
-    } else if (itemType === "feedback") {
-      if (item.payload.byteLength > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", "feedback アイテムが 1MiB の上限を超えています。");
-      }
-      if (feedbackPayloads.length >= MAX_EVENTS_PER_ENVELOPE) continue;
-      try {
-        const json = JSON.parse(utf8Decoder.decode(item.payload));
-        if (json && typeof json === "object" && !Array.isArray(json)) {
-          feedbackPayloads.push(json as Record<string, unknown>);
-        }
-      } catch {
-      }
-    } else if (itemType === "session") {
-      const delta = parseSentrySessionItem(item.payload);
-      if (delta) {
-        await recordReleaseSessionDelta(env, scope, delta, receivedAt);
-        sessionsRecorded += 1;
-      }
-    } else if (itemType === "sessions") {
-      const delta = parseSentrySessionsAggregateItem(item.payload);
-      if (delta) {
-        await recordReleaseSessionDelta(env, scope, delta, receivedAt);
-        sessionsRecorded += 1;
-      }
+      const payloads = itemType === "event" ? eventPayloads : feedbackPayloads;
+      if (payloads.length >= MAX_EVENTS_PER_ENVELOPE) continue;
+      const json = parseJsonSafe<unknown>(utf8Decoder.decode(item.payload), null);
+      if (json && typeof json === "object" && !Array.isArray(json)) payloads.push(json as Record<string, unknown>);
+    } else if (itemType === "session" || itemType === "sessions") {
+      const parse = itemType === "session" ? parseSentrySessionItem : parseSentrySessionsAggregateItem;
+      const delta = parse(item.payload);
+      if (delta) sessions.push(delta);
     } else if (itemType === "minidump" || item.header.attachment_type === "event.minidump") {
       if (item.payload.byteLength <= MINIDUMP_MAX_BYTES && isMinidumpBytes(item.payload)) {
         minidumpBytes = item.payload;
@@ -2585,6 +2254,8 @@ export async function processSentryEnvelopeBytes(
     }
   }
 
+  await recordSessions(env, scope, sessions, receivedAt, { waitUntil: meta.waitUntil });
+  const sessionsRecorded = sessions.length;
   let lastResult: IngestResult | null = null;
   if (eventPayloads.length > 0) {
     for (let idx = 0; idx < eventPayloads.length; idx += 1) {
@@ -2605,98 +2276,56 @@ export async function processSentryEnvelopeBytes(
         waitUntil: meta.waitUntil,
       });
     }
-  } else if (unrealReport) {
+  } else if (unrealReport || minidumpBytes) {
     const serverEventId = crypto.randomUUID();
-    const frames = parseStackFrames(unrealReport.callStack, "UnrealCrash", unrealReport.errorMessage);
+    const frames = unrealReport ? parseStackFrames(unrealReport.callStack, "UnrealCrash", unrealReport.errorMessage) : [];
+    const hasMinidump = Boolean(minidumpBytes);
     const synthesized: NormalizedSentryEvent = {
       eventId: serverEventId,
       externalId: normalizeSentryExternalId(parsed.header.event_id, serverEventId),
       externalRevision: 1,
       occurrences: 1,
-      engine: "unreal",
-      engineVersion: unrealReport.engineVersion,
-      gameVersion: unrealReport.buildVersion,
+      engine: unrealReport ? "unreal" : "custom",
+      engineVersion: unrealReport?.engineVersion ?? "",
+      gameVersion: unrealReport?.buildVersion ?? "",
       environment: "production",
       level: "fatal",
       handled: false,
-      errorName: "UnrealCrash",
-      message: unrealReport.errorMessage,
-      stack: unrealReport.callStack,
+      errorName: unrealReport ? "UnrealCrash" : "NativeCrash",
+      message: unrealReport?.errorMessage ?? "Minidump crash report received (pending symbolication)",
+      stack: unrealReport?.callStack ?? "",
       frames,
       threads: [],
-      context: sanitizeEngineContext({
+      context: unrealReport ? sanitizeEngineContext({
         ...(unrealReport.engineVersion ? { engineVersion: unrealReport.engineVersion } : {}),
         ...(unrealReport.gpuBrand ? { gpu: unrealReport.gpuBrand } : {}),
-      }),
+      }) : {},
       breadcrumbs: [],
       fullBreadcrumbs: [],
       tags: {},
-      contexts: {
+      contexts: unrealReport ? {
         unreal: { engineVersion: unrealReport.engineVersion, buildVersion: unrealReport.buildVersion },
         gpu: unrealReport.gpuBrand ? { name: unrealReport.gpuBrand } : {},
-      },
+      } : {},
       customContexts: {},
       debugMetaImages: [],
       debugIdByFilename: new Map(),
       missingDebugIds: [],
       symbolicationStatus: minidumpBytes ? "pending" : "not_needed",
-      crashCategory: classifyCrashCategory({
+      crashCategory: unrealReport ? classifyCrashCategory({
         engine: "unreal",
         errorName: "UnrealCrash",
         message: unrealReport.errorMessage,
         frames,
-        hasMinidump: Boolean(minidumpBytes),
-      }),
-      osName: unrealReport.platformName,
+        hasMinidump,
+      }) : "native_crash",
+      osName: unrealReport?.platformName ?? "",
       osVersion: "",
-      gpuName: unrealReport.gpuBrand,
-      platform: unrealReport.platformName || "Windows",
+      gpuName: unrealReport?.gpuBrand ?? "",
+      platform: unrealReport ? unrealReport.platformName || "Windows" : "",
       userAgent: meta.fallbackUserAgent ?? "",
       occurredAt: receivedAt,
-      hasMinidump: Boolean(minidumpBytes),
-    };
-    lastResult = await storeNormalizedEvent(env, scope, synthesized, {
-      receivedAt,
-      minidumpBytes,
-      attachments,
-      waitUntil: meta.waitUntil,
-    });
-  } else if (minidumpBytes) {
-    const serverEventId = crypto.randomUUID();
-    const synthesized: NormalizedSentryEvent = {
-      eventId: serverEventId,
-      externalId: normalizeSentryExternalId(parsed.header.event_id, serverEventId),
-      externalRevision: 1,
-      occurrences: 1,
-      engine: "custom",
-      engineVersion: "",
-      gameVersion: "",
-      environment: "production",
-      level: "fatal",
-      handled: false,
-      errorName: "NativeCrash",
-      message: "Minidump crash report received (pending symbolication)",
-      stack: "",
-      frames: [],
-      threads: [],
-      context: {},
-      breadcrumbs: [],
-      fullBreadcrumbs: [],
-      tags: {},
-      contexts: {},
-      customContexts: {},
-      debugMetaImages: [],
-      debugIdByFilename: new Map(),
-      missingDebugIds: [],
-      symbolicationStatus: "pending",
-      crashCategory: "native_crash",
-      osName: "",
-      osVersion: "",
-      gpuName: "",
-      platform: "",
-      userAgent: meta.fallbackUserAgent ?? "",
-      occurredAt: receivedAt,
-      hasMinidump: true,
+      hasMinidump,
     };
     lastResult = await storeNormalizedEvent(env, scope, synthesized, {
       receivedAt,
@@ -2818,16 +2447,12 @@ export async function enqueueOrProcessSentryPayload(
     parsedEnvelope = meta.parsedEnvelope ?? parseSentryEnvelope(bytes);
     for (const item of parsedEnvelope.items) {
       const t = item.header.type.toLowerCase();
-      if (t === "event") {
+      if (t === "event" || t === "feedback") {
         if (item.payload.byteLength > EVENT_ITEM_MAX_BYTES) {
-          throw new ApiError(413, "EVENT_TOO_LARGE", "event アイテムが 1MiB の上限を超えています。");
+          throw new ApiError(413, "EVENT_TOO_LARGE", `${t} アイテムが 1MiB の上限を超えています。`);
         }
-        hasEvent = true;
-      } else if (t === "feedback") {
-        if (item.payload.byteLength > EVENT_ITEM_MAX_BYTES) {
-          throw new ApiError(413, "EVENT_TOO_LARGE", "feedback アイテムが 1MiB の上限を超えています。");
-        }
-        hasFeedback = true;
+        if (t === "event") hasEvent = true;
+        else hasFeedback = true;
       } else if (t === "session" || t === "sessions") {
         hasSession = true;
       } else if (t === "minidump" || item.header.attachment_type === "event.minidump") {
@@ -2845,33 +2470,18 @@ export async function enqueueOrProcessSentryPayload(
     throw new ApiError(413, "EVENT_TOO_LARGE", "イベントペイロードが 1MiB の上限を超えています。");
   }
 
-  const isSessionOnly = kind === "sentry_envelope"
-    && hasSession
-    && !hasEvent
-    && !hasFeedback
-    && !hasMinidump
-    && !hasUnrealReport
-    && !hasAttachment;
+  const onlyMetadata = !hasEvent && !hasMinidump && !hasUnrealReport && !hasAttachment;
+  const isSessionOnly = onlyMetadata && hasSession && !hasFeedback;
+  const isFeedbackOnly = onlyMetadata && hasFeedback && !hasSession && bytes.byteLength <= INLINE_JSON_MAX_BYTES;
 
-  const isFeedbackOnly = kind === "sentry_envelope"
-    && hasFeedback
-    && !hasEvent
-    && !hasSession
-    && !hasMinidump
-    && !hasUnrealReport
-    && !hasAttachment
-    && bytes.byteLength <= INLINE_JSON_MAX_BYTES;
-
+  const storedEventLease = () => acquireIsolateLease(env.DB, {
+    metric: "stored_events", limit: storedEventLimit, blockSize: 500, nowMs: receivedAt,
+  });
   if (isSessionOnly && parsedEnvelope) {
     let sampleScale = 1;
     let skipMetrics = false;
     if (env.DB) {
-      const leaseOk = await acquireIsolateLease(env.DB, {
-        metric: "stored_events",
-        limit: storedEventLimit,
-        blockSize: 500,
-        nowMs: receivedAt,
-      });
+      const leaseOk = await storedEventLease();
       if (!leaseOk) {
         skipMetrics = true;
         const overflowOk = await acquireIsolateLease(env.DB, {
@@ -2895,34 +2505,22 @@ export async function enqueueOrProcessSentryPayload(
         sampleScale = 10;
       }
     }
-    let sessionsRecorded = 0;
+    const sessions: SessionReleaseDelta[] = [];
     for (const item of parsedEnvelope.items) {
       const itemType = item.header.type.toLowerCase();
-      if (itemType === "session") {
-        const delta = parseSentrySessionItem(item.payload);
-        if (delta) {
-          await recordReleaseSessionDelta(env, scope, delta, receivedAt, { skipMetrics, scale: sampleScale });
-          sessionsRecorded += 1;
-        }
-      } else if (itemType === "sessions") {
-        const delta = parseSentrySessionsAggregateItem(item.payload);
-        if (delta) {
-          await recordReleaseSessionDelta(env, scope, delta, receivedAt, { skipMetrics, scale: sampleScale });
-          sessionsRecorded += 1;
-        }
-      }
+      if (itemType !== "session" && itemType !== "sessions") continue;
+      const parse = itemType === "session" ? parseSentrySessionItem : parseSentrySessionsAggregateItem;
+      const delta = parse(item.payload);
+      if (delta) sessions.push(delta);
     }
+    await recordSessions(env, scope, sessions, receivedAt, { skipMetrics, scale: sampleScale, waitUntil: meta.waitUntil });
+    const sessionsRecorded = sessions.length;
     const responseId = normalizeSentryExternalId(parsedEnvelope.header.event_id, crypto.randomUUID());
     return { id: responseId, queued: false, sessionsRecorded };
   }
 
-  if (isFeedbackOnly) {
-    return processSentryEnvelopeBytes(env, scope, bytes, {
-      receivedAt,
-      fallbackUserAgent: meta.userAgent,
-      waitUntil: meta.waitUntil,
-    });
-  }
+  const inlineMeta = { parsedEnvelope: parsedEnvelope ?? undefined, receivedAt, fallbackUserAgent: meta.userAgent, waitUntil: meta.waitUntil };
+  if (isFeedbackOnly) return processSentryEnvelopeBytes(env, scope, bytes, inlineMeta);
 
   const isHeavyPayload = hasMinidump
     || hasUnrealReport
@@ -2932,24 +2530,11 @@ export async function enqueueOrProcessSentryPayload(
   if (isHeavyPayload && env.CLIP_INGEST_RAW && env.CLIP_INGEST_QUEUE) {
     let reservedRawBytes = 0;
     if (env.DB) {
-      const projectQueueAllowed = await acquireIsolateLease(env.DB, {
-        metric: `queue_msgs:${scope.projectId}`,
-        limit: projectQueueLimit,
-        blockSize: 25,
-        nowMs: receivedAt,
-      });
-      const queueAllowed = projectQueueAllowed && await acquireIsolateLease(env.DB, {
-        metric: "queue_msgs",
-        limit: queueLimit,
-        blockSize: 50,
-        nowMs: receivedAt,
-      });
-      const r2PutAllowed = queueAllowed && await acquireIsolateLease(env.DB, {
-        metric: "r2_puts",
-        limit: r2PutLimit,
-        blockSize: 100,
-        nowMs: receivedAt,
-      });
+      const lease = (metric: string, limit: number, blockSize: number) =>
+        acquireIsolateLease(env.DB, { metric, limit, blockSize, nowMs: receivedAt });
+      const r2PutAllowed = await lease(`queue_msgs:${scope.projectId}`, projectQueueLimit, 25)
+        && await lease("queue_msgs", queueLimit, 50)
+        && await lease("r2_puts", r2PutLimit, 100);
       const rawSpaceOk = r2PutAllowed && await reserveR2Bytes(env.DB, "ingest_raw", bytes.byteLength, maxRawBytes);
       if (!rawSpaceOk) {
         throw new ApiError(
@@ -2998,12 +2583,7 @@ export async function enqueueOrProcessSentryPayload(
   }
 
   if (env.DB) {
-    const storedAllowed = await acquireIsolateLease(env.DB, {
-      metric: "stored_events",
-      limit: storedEventLimit,
-      blockSize: 500,
-      nowMs: receivedAt,
-    });
+    const storedAllowed = await storedEventLease();
     if (!storedAllowed) {
       throw new ApiError(
         429,
@@ -3014,42 +2594,21 @@ export async function enqueueOrProcessSentryPayload(
     }
   }
 
-  if (kind === "sentry_envelope") {
-    return processSentryEnvelopeBytes(env, scope, bytes, {
-      receivedAt,
-      fallbackUserAgent: meta.userAgent,
-      waitUntil: meta.waitUntil,
-    });
-  }
-  return processSentryStoreBytes(env, scope, bytes, {
-    receivedAt,
-    fallbackUserAgent: meta.userAgent,
-    waitUntil: meta.waitUntil,
-  });
+  const process = kind === "sentry_envelope" ? processSentryEnvelopeBytes : processSentryStoreBytes;
+  return process(env, scope, bytes, inlineMeta);
 }
 
 const QUEUE_MAX_RETRIES = 1; // Matches wrangler.jsonc queues.consumers[0].max_retries
 const QUEUE_MAX_ATTEMPTS = QUEUE_MAX_RETRIES + 1;
 
-async function deleteRawEnvelopeBestEffort(
-  env: Pick<ClipEnv, "DB" | "CLIP_INGEST_RAW">,
-  rawKey: string,
-  sizeBytes = 0,
-): Promise<void> {
-  if (!env.CLIP_INGEST_RAW || !rawKey) return;
+async function deleteRawEnvelopes(bucket: R2Bucket, sizes: Map<string, number>) {
+  const keys = [...sizes.keys()];
+  if (!keys.length) return 0;
   try {
-    let releaseBytes = Math.max(0, Math.floor(sizeBytes));
-    if (releaseBytes === 0 && typeof env.CLIP_INGEST_RAW.head === "function") {
-      const head = await env.CLIP_INGEST_RAW.head(rawKey).catch(() => null);
-      if (head && typeof head.size === "number" && head.size > 0) {
-        releaseBytes = head.size;
-      }
-    }
-    await env.CLIP_INGEST_RAW.delete(rawKey);
-    if (releaseBytes > 0 && env.DB) {
-      await releaseR2Bytes(env.DB, "ingest_raw", releaseBytes);
-    }
+    await bucket.delete(keys.length === 1 ? keys[0]! : keys);
+    return [...sizes.values()].reduce((sum, size) => sum + size, 0);
   } catch {
+    return 0;
   }
 }
 
@@ -3059,204 +2618,189 @@ export async function handleIngestQueueBatch(
   ctx: ExecutionContext,
 ): Promise<void> {
   const waitUntil = (promise: Promise<unknown>) => ctx.waitUntil(promise);
-  for (const message of batch.messages) {
+  const sizes = new Map<string, number>();
+  let discardedBytes = 0;
+  const consume = async (message: Message<IngestQueueMessage>) => {
     const payload = message.body;
     let objSizeBytes = 0;
     try {
-      if (!env.CLIP_INGEST_RAW) {
+      if (sizes.has(payload?.rawKey) || !env.CLIP_INGEST_RAW) {
         message.ack();
-        continue;
+        return;
       }
       const obj = await env.CLIP_INGEST_RAW.get(payload.rawKey);
       if (!obj) {
         message.ack();
-        continue;
+        return;
       }
       objSizeBytes = typeof obj.size === "number" ? obj.size : 0;
       const bytes = new Uint8Array(await obj.arrayBuffer());
       if (objSizeBytes === 0) objSizeBytes = bytes.byteLength;
       const scope: ProjectScope = { circleId: payload.circleId, projectId: payload.projectId };
-      if (payload.kind === "sentry_envelope") {
-        await processSentryEnvelopeBytes(env, scope, bytes, {
-          receivedAt: payload.receivedAt,
-          fallbackUserAgent: payload.userAgent,
-          waitUntil,
-        });
-      } else {
-        await processSentryStoreBytes(env, scope, bytes, {
-          receivedAt: payload.receivedAt,
-          fallbackUserAgent: payload.userAgent,
-          waitUntil,
-        });
-      }
-      await deleteRawEnvelopeBestEffort(env, payload.rawKey, objSizeBytes);
+      const process = payload.kind === "sentry_envelope" ? processSentryEnvelopeBytes : processSentryStoreBytes;
+      await process(env, scope, bytes, {
+        receivedAt: payload.receivedAt,
+        fallbackUserAgent: payload.userAgent,
+        waitUntil,
+      });
+      sizes.set(payload.rawKey, objSizeBytes);
       message.ack();
     } catch (err) {
-      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
-        await deleteRawEnvelopeBestEffort(env, payload?.rawKey, objSizeBytes);
-        message.ack();
-      } else {
-        const attempts = typeof message.attempts === "number" ? message.attempts : 1;
-        if (attempts >= QUEUE_MAX_ATTEMPTS) {
-          await deleteRawEnvelopeBestEffort(env, payload?.rawKey, objSizeBytes);
+      const permanent = err instanceof ApiError && err.status >= 400 && err.status < 500;
+      const attempts = typeof message.attempts === "number" ? message.attempts : 1;
+      const bucket = env.CLIP_INGEST_RAW;
+      if (bucket && payload?.rawKey && (permanent || attempts >= QUEUE_MAX_ATTEMPTS)) {
+        if (!objSizeBytes && typeof bucket.head === "function") {
+          objSizeBytes = (await bucket.head(payload.rawKey).catch(() => null))?.size ?? 0;
         }
-        message.retry();
+        const freed = await deleteRawEnvelopes(bucket, new Map([[payload.rawKey, objSizeBytes]]));
+        discardedBytes += freed;
       }
+      if (permanent) message.ack();
+      else message.retry();
+    }
+  };
+  const projects = new Map<string, Message<IngestQueueMessage>[]>();
+  for (const message of batch.messages) {
+    const key = message.body?.projectId;
+    const messages = projects.get(key) ?? [];
+    messages.push(message);
+    projects.set(key, messages);
+  }
+  const pending = projects.values();
+  async function drain() {
+    for (const messages of pending) {
+      for (const message of messages) await consume(message);
     }
   }
+  await Promise.all(Array.from({ length: Math.min(4, projects.size) }, drain));
+  const processedBytes = env.CLIP_INGEST_RAW ? await deleteRawEnvelopes(env.CLIP_INGEST_RAW, sizes) : 0;
+  const bytes = processedBytes + discardedBytes;
+  if (bytes > 0) await releaseR2Bytes(env.DB, "ingest_raw", bytes).catch(() => undefined);
 }
 
 function buildTestErrorSample(engine: EngineId, t: number): IngestEventInput {
+  const sample = (
+    engine: EngineId, engineVersion: string, sender: string,
+    error: IngestEventInput["error"], context: IngestEventInput["context"], breadcrumbs: IngestEventInput["breadcrumbs"],
+  ): IngestEventInput => ({
+    engine, engineVersion, gameVersion: "1.0.0", error, context, breadcrumbs,
+    environment: { platform: engine === "web" ? "Web" : "Windows", userAgent: `Clip Test Sender (${sender})` },
+    reporterId: "00000000000000000000000000000001",
+    occurredAt: t,
+  });
+
   switch (engine) {
     case "tyrano":
-      return {
-        engine: "tyrano",
-        engineVersion: "520",
-        gameVersion: "1.0.0",
-        error: {
+      return sample("tyrano", "520", "TyranoScript",
+        {
           name: "ReferenceError",
           message: "sampleFlag is not defined (Clip テスト送信)",
           stack: "ReferenceError: sampleFlag is not defined (Clip テスト送信)\n    at eval (data/scenario/chapter01.ks:42:5)\n    at Object.start (tyrano/libs/kag.tag.js:812:14)",
         },
-        context: {
+        {
           scenario: "chapter01.ks",
           label: "opening",
           tagName: "eval",
           tagIndex: 18,
           line: 42,
         },
-        breadcrumbs: [
+        [
           { t: t - 4000, category: "tag", message: "[jump] chapter01.ks *opening", data: { scenario: "first.ks", storage: "chapter01.ks" } },
           { t: t - 1500, category: "tag", message: "[bg] room_night.jpg", data: { scenario: "chapter01.ks" } },
           { t: t - 200, category: "tag", message: "[eval]", data: { scenario: "chapter01.ks" } },
         ],
-        environment: { platform: "Windows", userAgent: "Clip Test Sender (TyranoScript)" },
-        reporterId: "00000000000000000000000000000001",
-        occurredAt: t,
-      };
+      );
     case "unity":
-      return {
-        engine: "unity",
-        engineVersion: "2022.3.40f1",
-        gameVersion: "1.0.0",
-        error: {
+      return sample("unity", "2022.3.40f1", "Unity",
+        {
           name: "NullReferenceException",
           message: "Object reference not set to an instance of an object (Clip テスト送信)",
           stack: "PlayerController.TakeDamage () (at Assets/Scripts/PlayerController.cs:42)\nEnemyHitbox.OnTriggerEnter2D () (at Assets/Scripts/EnemyHitbox.cs:27)",
         },
-        context: {
+        {
           scene: "Stage01_Forest",
           object: "Player",
           script: "Assets/Scripts/PlayerController.cs",
         },
-        breadcrumbs: [
+        [
           { t: t - 4000, category: "scene", message: "LoadScene Stage01_Forest" },
           { t: t - 500, category: "combat", message: "EnemyHitbox triggered on Player" },
         ],
-        environment: { platform: "Windows", userAgent: "Clip Test Sender (Unity)" },
-        reporterId: "00000000000000000000000000000001",
-        occurredAt: t,
-      };
+      );
     case "godot":
-      return {
-        engine: "godot",
-        engineVersion: "4.3",
-        gameVersion: "1.0.0",
-        error: {
+      return sample("godot", "4.3", "Godot",
+        {
           name: "GDScriptError",
           message: "Invalid get index 'hp' (on base: 'null instance') (Clip テスト送信)",
           stack: "res://scripts/player.gd:42 - at function: _physics_process\nres://scenes/stage_01.gd:19 - at function: _on_enemy_hit",
         },
-        context: {
+        {
           scene: "res://scenes/stage_01.tscn",
           node: "Player",
           script: "res://scripts/player.gd",
         },
-        breadcrumbs: [
+        [
           { t: t - 3500, category: "scene", message: "change_scene_to_file res://scenes/stage_01.tscn" },
           { t: t - 400, category: "signal", message: "enemy_hit emitted" },
         ],
-        environment: { platform: "Windows", userAgent: "Clip Test Sender (Godot)" },
-        reporterId: "00000000000000000000000000000001",
-        occurredAt: t,
-      };
+      );
     case "unreal":
-      return {
-        engine: "unreal",
-        engineVersion: "5.4",
-        gameVersion: "1.0.0",
-        error: {
+      return sample("unreal", "5.4", "Unreal Engine",
+        {
           name: "EnsureFailed",
           message: "Ensure condition failed: TargetActor != nullptr (Clip テスト送信)",
           stack: "AMyHeroCharacter::Interact() [Source/MyGame/MyHeroCharacter.cpp:88]\nAMyPlayerController::InputInteract() [Source/MyGame/MyPlayerController.cpp:134]",
         },
-        context: {
+        {
           level: "L_ForestEntrance",
           object: "BP_Hero",
           script: "Source/MyGame/MyHeroCharacter.cpp",
         },
-        breadcrumbs: [
+        [
           { t: t - 4200, category: "level", message: "OpenLevel L_ForestEntrance" },
           { t: t - 300, category: "input", message: "Interact pressed" },
         ],
-        environment: { platform: "Windows", userAgent: "Clip Test Sender (Unreal Engine)" },
-        reporterId: "00000000000000000000000000000001",
-        occurredAt: t,
-      };
+      );
     case "web":
-      return {
-        engine: "web",
-        engineVersion: "HTML5",
-        gameVersion: "1.0.0",
-        error: {
+      return sample("web", "HTML5", "Web",
+        {
           name: "TypeError",
           message: "Cannot read properties of undefined (reading 'score') (Clip テスト送信)",
           stack: "TypeError: Cannot read properties of undefined (reading 'score') (Clip テスト送信)\n    at renderHud (src/ui/hud.ts:29:14)\n    at tick (src/game/loop.ts:61:5)",
         },
-        context: {
+        {
           route: "/play/stage-1",
           script: "src/ui/hud.ts",
         },
-        breadcrumbs: [
+        [
           { t: t - 3000, category: "navigation", message: "enter /play/stage-1" },
           { t: t - 250, category: "ui", message: "renderHud" },
         ],
-        environment: { platform: "Web", userAgent: "Clip Test Sender (Web)" },
-        reporterId: "00000000000000000000000000000001",
-        occurredAt: t,
-      };
+      );
     case "custom":
-      return {
-        engine: "custom",
-        engineVersion: "custom",
-        gameVersion: "1.0.0",
-        error: {
+      return sample("custom", "custom", "Custom",
+        {
           name: "RuntimeError",
           message: "Unexpected state in battle loop (Clip テスト送信)",
           stack: "at update_battle (src/battle.py:64)",
         },
-        context: {
+        {
           scene: "BattleLoop",
           script: "src/battle.py",
         },
-        breadcrumbs: [
+        [
           { t: t - 1200, category: "state", message: "enter BattleLoop" },
         ],
-        environment: { platform: "Windows", userAgent: "Clip Test Sender (Custom)" },
-        reporterId: "00000000000000000000000000000001",
-        occurredAt: t,
-      };
+      );
     default:
-      return {
-        engine: "rpgmaker",
-        engineVersion: "1.8.1",
-        gameVersion: "1.0.0",
-        error: {
+      return sample("rpgmaker", "1.8.1", "RPG Maker MZ",
+        {
           name: "TypeError",
           message: "Cannot read properties of undefined (reading 'hp') (Clip テスト送信)",
           stack: "TypeError: Cannot read properties of undefined (reading 'hp') (Clip テスト送信)\n    at Game_Interpreter.command355 (js/plugins/SampleBattle.js:84:19)\n    at Game_Interpreter.executeCommand (js/rmmz_objects.js:9124:22)",
         },
-        context: {
+        {
           makerName: "MZ",
           scene: "Scene_Map",
           mapId: 7,
@@ -3264,15 +2808,12 @@ function buildTestErrorSample(engine: EngineId, t: number): IngestEventInput {
           eventId: 4,
           commonEventId: 0,
         },
-        breadcrumbs: [
+        [
           { t: t - 5000, category: "scene", message: "goto Scene_Map", data: { scene: "Scene_Map" } },
           { t: t - 3000, category: "map", message: "Map 7 (森の入口)", data: { mapId: 7 } },
           { t: t - 500, category: "event", message: "Event 4", data: { eventId: 4 } },
         ],
-        environment: { platform: "Windows", userAgent: "Clip Test Sender (RPG Maker MZ)" },
-        reporterId: "00000000000000000000000000000001",
-        occurredAt: t,
-      };
+      );
   }
 }
 
@@ -3322,35 +2863,77 @@ function escapeLikePattern(raw: string): string {
   return raw.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
 
-export async function listIssues(
-  db: D1Database,
-  scope: ProjectScope,
-  options: ListIssuesOptions = {},
-): Promise<ListIssuesResult> {
+type ListOptions = { status?: IssueStatus | "all"; environment?: string; query?: string; limit?: number; offset?: number };
+
+function projectList(db: D1Database, scope: ProjectScope, table: "error_issues" | "feedback_reports", options: ListOptions) {
   const status = options.status ?? "open";
-  const sort = options.sort ?? "last_seen";
   const limit = Math.min(Math.max(options.limit ?? 30, 1), 100);
   const offset = Math.max(options.offset ?? 0, 0);
 
   const where: string[] = ["circle_id = ?", "project_id = ?"];
   const params: (string | number)[] = [scope.circleId, scope.projectId];
+  const equal = (column: string, value?: string) => {
+    if (!value) return;
+    where.push(`${column} = ?`);
+    params.push(value);
+  };
+  function search(columns: string[]) {
+    if (!options.query?.trim()) return;
+    const pattern = `%${escapeLikePattern(options.query.trim())}%`;
+    where.push(`(${columns.map(col => `${col} LIKE ? ESCAPE '\\'`).join(" OR ")})`);
+    params.push(...columns.map(() => pattern));
+  }
+  function statements(orderBy: string) {
+    const columns = table === "error_issues" ? ISSUE_SELECT_COLUMNS : FEEDBACK_SELECT_COLUMNS;
+    const from = `FROM ${table} WHERE ${where.join(" AND ")}`;
+    return [
+      db.prepare(`SELECT ${columns} ${from} ORDER BY ${orderBy} LIMIT ? OFFSET ?`).bind(...params, limit + 1, offset),
+      db.prepare(`SELECT COUNT(*) AS total ${from}`).bind(...params),
+      db.prepare(`SELECT status, COUNT(*) AS count FROM ${table}
+        WHERE circle_id = ? AND project_id = ? GROUP BY status`).bind(scope.circleId, scope.projectId),
+    ];
+  }
+  const distinct = (column: string) => db.prepare(
+    `SELECT DISTINCT ${column} FROM ${table} WHERE circle_id = ? AND project_id = ?`,
+  ).bind(scope.circleId, scope.projectId);
+
+  return { where, params, status, equal, search, statements, distinct, limit };
+}
+
+function summarizePage<Row, Item>(
+  limit: number, mapRow: (row: Row) => Item,
+  rows: D1Result<unknown> | undefined, totalResult: D1Result<unknown> | undefined,
+  countsResult: D1Result<unknown> | undefined, envsResult: D1Result<unknown> | undefined,
+) {
+  const rawRows = (rows?.results ?? []) as Row[];
+  const items = rawRows.slice(0, limit).map(mapRow);
+  const total = Number(((totalResult?.results ?? [])[0] as { total?: number } | undefined)?.total ?? 0);
+  const counts: Record<IssueStatus, number> = { open: 0, resolved: 0, ignored: 0 };
+  for (const row of (countsResult?.results ?? []) as Array<{ status: IssueStatus; count: number }>) {
+    if (row.status in counts) counts[row.status] = Number(row.count);
+  }
+  const environments = ((envsResult?.results ?? []) as Array<{ environment: string | null }>)
+    .map((row) => (row.environment || "production").trim())
+    .filter(Boolean);
+  return { items, total, counts, environments, hasMore: rawRows.length > limit };
+}
+
+export async function listIssues(
+  db: D1Database,
+  scope: ProjectScope,
+  options: ListIssuesOptions = {},
+): Promise<ListIssuesResult> {
+  const sort = options.sort ?? "last_seen";
+  const list = projectList(db, scope, "error_issues", options);
+  const { where, params, status } = list;
 
   if (status !== "all") {
     where.push("status = ?");
     params.push(status);
   }
-  if (options.engine) {
-    where.push("engine = ?");
-    params.push(options.engine);
-  }
-  if (options.environment?.trim()) {
-    where.push("environment = ?");
-    params.push(options.environment.trim());
-  }
-  if (options.crashCategory) {
-    where.push("crash_category = ?");
-    params.push(options.crashCategory);
-  }
+  list.equal("engine", options.engine);
+  list.equal("environment", options.environment?.trim());
+  list.equal("crash_category", options.crashCategory);
   if (options.version?.trim()) {
     const version = options.version.trim();
     where.push(
@@ -3364,31 +2947,19 @@ export async function listIssues(
     );
     params.push(version, version, version);
   }
-  if (options.os?.trim()) {
-    const osPattern = `%${escapeLikePattern(options.os.trim().toLowerCase())}%`;
+  for (const facet of ["os", "gpu"] as const) {
+    const value = options[facet]?.trim();
+    if (!value) continue;
     where.push(
       `EXISTS (
         SELECT 1 FROM issue_facets f
         WHERE f.project_id = error_issues.project_id
           AND f.issue_id = error_issues.id
-          AND f.facet_type = 'os'
+          AND f.facet_type = '${facet}'
           AND LOWER(f.facet_value) LIKE ? ESCAPE '\\'
       )`,
     );
-    params.push(osPattern);
-  }
-  if (options.gpu?.trim()) {
-    const gpuPattern = `%${escapeLikePattern(options.gpu.trim().toLowerCase())}%`;
-    where.push(
-      `EXISTS (
-        SELECT 1 FROM issue_facets f
-        WHERE f.project_id = error_issues.project_id
-          AND f.issue_id = error_issues.id
-          AND f.facet_type = 'gpu'
-          AND LOWER(f.facet_value) LIKE ? ESCAPE '\\'
-      )`,
-    );
-    params.push(gpuPattern);
+    params.push(`%${escapeLikePattern(value.toLowerCase())}%`);
   }
   if (options.tag?.trim()) {
     const rawTag = options.tag.trim();
@@ -3429,11 +3000,7 @@ export async function listIssues(
       params.push(tagPattern, tagPattern);
     }
   }
-  if (options.query?.trim()) {
-    const pattern = `%${escapeLikePattern(options.query.trim())}%`;
-    where.push("(plain_title LIKE ? ESCAPE '\\' OR plain_summary LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR message LIKE ? ESCAPE '\\' OR culprit LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')");
-    params.push(pattern, pattern, pattern, pattern, pattern, pattern);
-  }
+  list.search(["plain_title", "plain_summary", "title", "message", "culprit", "note"]);
 
   const orderBy = sort === "occurrences"
     ? "occurrence_count DESC, last_seen_at DESC, id DESC"
@@ -3443,32 +3010,11 @@ export async function listIssues(
         ? "first_seen_at DESC, id DESC"
         : "last_seen_at DESC, id DESC";
 
-  const whereSql = where.join(" AND ");
   const [rowsResult, totalResult, countsResult, enginesResult, envsResult, catsResult, facetsSummaryResult] = await db.batch([
-    db.prepare(
-      `SELECT ${ISSUE_SELECT_COLUMNS}
-       FROM error_issues
-       WHERE ${whereSql}
-       ORDER BY ${orderBy}
-       LIMIT ? OFFSET ?`,
-    ).bind(...params, limit + 1, offset),
-    db.prepare(`SELECT COUNT(*) AS total FROM error_issues WHERE ${whereSql}`).bind(...params),
-    db.prepare(
-      `SELECT status, COUNT(*) AS count FROM error_issues
-       WHERE circle_id = ? AND project_id = ? GROUP BY status`,
-    ).bind(scope.circleId, scope.projectId),
-    db.prepare(
-      `SELECT DISTINCT engine FROM error_issues
-       WHERE circle_id = ? AND project_id = ?`,
-    ).bind(scope.circleId, scope.projectId),
-    db.prepare(
-      `SELECT DISTINCT environment FROM error_issues
-       WHERE circle_id = ? AND project_id = ?`,
-    ).bind(scope.circleId, scope.projectId),
-    db.prepare(
-      `SELECT DISTINCT crash_category FROM error_issues
-       WHERE circle_id = ? AND project_id = ?`,
-    ).bind(scope.circleId, scope.projectId),
+    ...list.statements(orderBy),
+    list.distinct("engine"),
+    list.distinct("environment"),
+    list.distinct("crash_category"),
     db.prepare(
       `SELECT facet_type, facet_value, SUM(occurrence_count) AS total_count
        FROM issue_facets
@@ -3479,20 +3025,13 @@ export async function listIssues(
     ).bind(scope.projectId),
   ]);
 
-  const rawRows = (rowsResult?.results ?? []) as IssueRow[];
-  const hasMore = rawRows.length > limit;
-  const items = rawRows.slice(0, limit).map(mapIssue);
-  const total = Number(((totalResult?.results ?? [])[0] as { total?: number } | undefined)?.total ?? 0);
-  const counts: Record<IssueStatus, number> = { open: 0, resolved: 0, ignored: 0 };
-  for (const row of (countsResult?.results ?? []) as Array<{ status: IssueStatus; count: number }>) {
-    if (row.status in counts) counts[row.status] = Number(row.count);
-  }
+  const { items, total, counts, environments, hasMore } = summarizePage(
+    list.limit, mapIssue, rowsResult, totalResult, countsResult, envsResult,
+  );
   const engines = ((enginesResult?.results ?? []) as Array<{ engine: string }>)
     .map((row) => row.engine)
     .filter((value): value is EngineId => (ENGINES as readonly string[]).includes(value));
-  const environments = ((envsResult?.results ?? []) as Array<{ environment: string | null }>)
-    .map((row) => (row.environment || "production").trim())
-    .filter(Boolean);
+
   const crashCategories = ((catsResult?.results ?? []) as Array<{ crash_category: string | null }>)
     .map((row) => row.crash_category ?? "managed_error")
     .filter((value): value is CrashCategory => (CRASH_CATEGORIES as readonly string[]).includes(value));
@@ -3523,84 +3062,46 @@ export async function listIssues(
   };
 }
 
+function issueBreakdownStatements(db: D1Database, issueId: string) {
+  return [
+    issueFacetsStatement(db, issueId),
+    db.prepare(
+      `SELECT COALESCE(NULLIF(platform, ''), 'unknown') AS value, SUM(occurrences) AS count
+       FROM error_events WHERE issue_id = ? GROUP BY value ORDER BY count DESC LIMIT 10`,
+    ).bind(issueId),
+  ];
+}
+
 async function readIssueBreakdowns(
   db: D1Database,
   issueId: string,
-): Promise<{
-  versions: BreakdownEntry[];
-  platforms: BreakdownEntry[];
-  osBreakdown: BreakdownEntry[];
-  gpuBreakdown: BreakdownEntry[];
-  facets: IssueFacetBreakdown;
-}> {
-  const [batchRes, facets] = await Promise.all([
-    db.batch([
-      db.prepare(
-        `SELECT COALESCE(NULLIF(game_version, ''), 'unknown') AS value, SUM(occurrences) AS count
-         FROM error_events WHERE issue_id = ?
-         GROUP BY value ORDER BY count DESC LIMIT 10`,
-      ).bind(issueId),
-      db.prepare(
-        `SELECT COALESCE(NULLIF(platform, ''), 'unknown') AS value, SUM(occurrences) AS count
-         FROM error_events WHERE issue_id = ?
-         GROUP BY value ORDER BY count DESC LIMIT 10`,
-      ).bind(issueId),
-      db.prepare(
-        `SELECT COALESCE(NULLIF(TRIM(os_name || CASE WHEN os_version <> '' THEN ' ' || os_version ELSE '' END), ''), NULLIF(platform, ''), 'unknown') AS value,
-                SUM(occurrences) AS count
-         FROM error_events WHERE issue_id = ?
-         GROUP BY value ORDER BY count DESC LIMIT 10`,
-      ).bind(issueId),
-      db.prepare(
-        `SELECT gpu_name AS value, SUM(occurrences) AS count
-         FROM error_events WHERE issue_id = ? AND gpu_name <> ''
-         GROUP BY gpu_name ORDER BY count DESC LIMIT 10`,
-      ).bind(issueId),
-    ]),
-    readIssueFacets(db, issueId),
-  ]);
-  const [versionsRes, platformsRes, osRes, gpuRes] = batchRes;
-  const toEntries = (res: D1Result<unknown> | undefined) =>
-    ((res?.results ?? []) as Array<{ value: string; count: number }>).map((r) => ({
-      value: r.value,
-      count: Number(r.count),
-    }));
-  const versions = facets.version.length > 0 ? [...facets.version] : toEntries(versionsRes);
-  const osBreakdown = facets.os.length > 0 ? [...facets.os] : toEntries(osRes);
-  const gpuBreakdown = facets.gpu.length > 0 ? [...facets.gpu] : toEntries(gpuRes);
+  results?: D1Result[],
+) {
+  const [facetRows, platformRows] = results ?? await db.batch(issueBreakdownStatements(db, issueId));
+  if (!facetRows || !platformRows) throw new Error("Incomplete issue breakdown");
+  const facets = mapIssueFacets(facetRows.results as IssueFacetRow[]);
+  const missing: [keyof typeof facets, string][] = [];
+  if (!facets.version.length) missing.push(["version", "COALESCE(NULLIF(game_version, ''), 'unknown')"] as const);
+  if (!facets.os.length) missing.push(["os", "COALESCE(NULLIF(TRIM(os_name || CASE WHEN os_version <> '' THEN ' ' || os_version ELSE '' END), ''), NULLIF(platform, ''), 'unknown')"] as const);
+  if (!facets.gpu.length) missing.push(["gpu", "gpu_name"] as const);
+  const entries = { ...facets };
+  if (missing.length) {
+    const fallback = await db.batch<BreakdownEntry>(missing.map(([type, column]) => db.prepare(
+      `SELECT ${column} AS value, SUM(occurrences) AS count FROM error_events
+       WHERE issue_id = ?${type === "gpu" ? " AND gpu_name <> ''" : ""}
+       GROUP BY value ORDER BY count DESC LIMIT 10`,
+    ).bind(issueId)));
+    fallback.forEach(({ results }, index) => {
+      const group = missing[index];
+      if (group) entries[group[0]] = results;
+    });
+  }
   return {
-    versions,
-    platforms: toEntries(platformsRes),
-    osBreakdown,
-    gpuBreakdown,
+    versions: entries.version,
+    platforms: platformRows.results as BreakdownEntry[],
+    osBreakdown: entries.os,
+    gpuBreakdown: entries.gpu,
     facets,
-  };
-}
-
-async function readIssueHourlyStats(
-  db: D1Database,
-  issueId: string,
-): Promise<{ hourlyTrend: HourlyTrendPoint[]; totalSampledDropped: number }> {
-  const nowMs = now();
-  const sinceHour = Math.floor(nowMs / HOUR_MS) * HOUR_MS - 23 * HOUR_MS;
-  const [trendRes, droppedRes] = await db.batch([
-    db.prepare(
-      `SELECT bucket_hour,
-              occurrence_count AS occurrences,
-              sampled_dropped_count AS sampled_dropped
-       FROM issue_hourly_buckets
-       WHERE issue_id = ? AND bucket_hour >= ?
-       ORDER BY bucket_hour ASC`,
-    ).bind(issueId, sinceHour),
-    db.prepare(
-      "SELECT COALESCE(SUM(sampled_dropped_count), 0) AS total_dropped FROM issue_hourly_buckets WHERE issue_id = ?",
-    ).bind(issueId),
-  ]);
-  const rows = (trendRes?.results ?? []) as Array<{ bucket_hour: number; occurrences: number; sampled_dropped: number }>;
-  const totalSampledDropped = Number(((droppedRes?.results ?? [])[0] as { total_dropped?: number } | undefined)?.total_dropped ?? 0);
-  return {
-    hourlyTrend: buildZeroFilledHourlyTrend(nowMs, rows, 24),
-    totalSampledDropped,
   };
 }
 
@@ -3615,6 +3116,14 @@ async function loadFullEventFromR2(bucket: R2Bucket | undefined, key: string | n
   }
 }
 
+function issueEventRows(db: D1Database, scope: ProjectScope, issueId: string, limit: number, offset?: number) {
+  return db.prepare(
+    `SELECT ${EVENT_SELECT_COLUMNS} FROM error_events
+     WHERE issue_id = ? AND project_id = ?
+     ORDER BY received_at DESC, id DESC LIMIT ?${offset === undefined ? "" : " OFFSET ?"}`,
+  ).bind(issueId, scope.projectId, limit, ...(offset === undefined ? [] : [offset]));
+}
+
 export async function getIssueDetail(
   db: D1Database,
   scope: ProjectScope,
@@ -3623,26 +3132,34 @@ export async function getIssueDetail(
   eventsBucket?: R2Bucket,
 ): Promise<IssueDetail> {
   const clampedLimit = Math.min(Math.max(eventLimit, 1), 50);
-  const row = await db.prepare(
-    `SELECT ${ISSUE_SELECT_COLUMNS}
-     FROM error_issues WHERE id = ? AND circle_id = ? AND project_id = ?`,
-  ).bind(issueId, scope.circleId, scope.projectId).first<IssueRow>();
-
-  if (!row) {
-    throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
-  }
-
-  const [eventsRes, breakdowns, hourlyStats] = await Promise.all([
+  const nowMs = now();
+  const sinceHour = Math.floor(nowMs / HOUR_MS) * HOUR_MS - 23 * HOUR_MS;
+  const [issues, eventsRes, trend, dropped, ...groups] = await db.batch([
     db.prepare(
-      `SELECT ${EVENT_SELECT_COLUMNS}
-       FROM error_events
-       WHERE issue_id = ? AND project_id = ?
-       ORDER BY received_at DESC, id DESC
-       LIMIT ?`,
-    ).bind(issueId, scope.projectId, clampedLimit).all<EventRow>(),
-    readIssueBreakdowns(db, issueId),
-    readIssueHourlyStats(db, issueId),
-  ]);
+      `SELECT ${ISSUE_SELECT_COLUMNS}
+       FROM error_issues WHERE id = ? AND circle_id = ? AND project_id = ?`,
+    ).bind(issueId, scope.circleId, scope.projectId),
+    issueEventRows(db, scope, issueId, clampedLimit),
+    db.prepare(
+      `SELECT bucket_hour,
+              occurrence_count AS occurrences,
+              sampled_dropped_count AS sampled_dropped
+       FROM issue_hourly_buckets
+       WHERE issue_id = ? AND bucket_hour >= ?
+       ORDER BY bucket_hour ASC`,
+    ).bind(issueId, sinceHour),
+    db.prepare(
+      "SELECT COALESCE(SUM(sampled_dropped_count), 0) AS total_dropped FROM issue_hourly_buckets WHERE issue_id = ?",
+    ).bind(issueId),
+    ...issueBreakdownStatements(db, issueId),
+  ]) as [D1Result<IssueRow>, D1Result<EventRow>, D1Result<TrendRow>, D1Result<{ total_dropped: number }>, ...D1Result[]];
+  const row = issues.results[0];
+  if (!row) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
+  const breakdowns = await readIssueBreakdowns(db, issueId, groups);
+  const hourlyStats = {
+    hourlyTrend: buildZeroFilledHourlyTrend(nowMs, trend.results, 24),
+    totalSampledDropped: Number(dropped.results[0]?.total_dropped ?? 0),
+  };
 
   const issue = mapIssue(row);
   const rawEvents = eventsRes.results;
@@ -3655,13 +3172,8 @@ export async function getIssueDetail(
   return {
     issue,
     events,
-    versions: breakdowns.versions,
-    platforms: breakdowns.platforms,
-    osBreakdown: breakdowns.osBreakdown,
-    gpuBreakdown: breakdowns.gpuBreakdown,
-    facets: breakdowns.facets,
-    hourlyTrend: hourlyStats.hourlyTrend,
-    totalSampledDropped: hourlyStats.totalSampledDropped,
+    ...breakdowns,
+    ...hourlyStats,
     aiContext,
   };
 }
@@ -3673,19 +3185,14 @@ export async function listIssueEvents(
   limit = 20,
   offset = 0,
 ): Promise<{ items: ErrorEventRecord[]; hasMore: boolean }> {
-  const exists = await db.prepare(
-    "SELECT 1 FROM error_issues WHERE id = ? AND circle_id = ? AND project_id = ?",
-  ).bind(issueId, scope.circleId, scope.projectId).first();
-  if (!exists) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
-
   const clamped = Math.min(Math.max(limit, 1), 50);
-  const rows = (await db.prepare(
-    `SELECT ${EVENT_SELECT_COLUMNS}
-     FROM error_events
-     WHERE issue_id = ? AND project_id = ?
-     ORDER BY received_at DESC, id DESC
-     LIMIT ? OFFSET ?`,
-  ).bind(issueId, scope.projectId, clamped + 1, Math.max(offset, 0)).all<EventRow>()).results;
+  const [exists, events] = await db.batch([
+    db.prepare("SELECT 1 FROM error_issues WHERE id = ? AND circle_id = ? AND project_id = ?")
+      .bind(issueId, scope.circleId, scope.projectId),
+    issueEventRows(db, scope, issueId, clamped + 1, Math.max(offset, 0)),
+  ]);
+  if (!exists?.results.length || !events) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
+  const rows = events.results as EventRow[];
 
   return {
     items: rows.slice(0, clamped).map((ev) => mapEvent(ev)),
@@ -3755,13 +3262,9 @@ async function readHeadBytes(stream: ReadableStream<Uint8Array>, maxBytes: numbe
   return { bytes: out, truncated };
 }
 
-export async function getEventAttachmentPreview(
-  env: StoreEnv,
-  scope: ProjectScope,
-  eventId: string,
-  filename: string,
-  maxBytes = ATTACHMENT_PREVIEW_MAX_BYTES,
-): Promise<AttachmentPreviewResult> {
+async function readAttachment(
+  env: StoreEnv, scope: ProjectScope, eventId: string, filename: string, mode: "preview" | "download",
+) {
   const row = await env.DB.prepare(
     "SELECT attachments_json FROM error_events WHERE id = ? AND circle_id = ? AND project_id = ?",
   ).bind(eventId, scope.circleId, scope.projectId).first<{ attachments_json: string | null }>();
@@ -3770,13 +3273,24 @@ export async function getEventAttachmentPreview(
   const attachments = parseJsonSafe<EventAttachmentMeta[]>(row.attachments_json, []);
   const target = attachments.find((att) => att.filename === filename);
   if (!target) throw new ApiError(404, "ATTACHMENT_NOT_FOUND", "添付ファイルが見つかりません。");
-  if (!isTextPreviewableAttachment(target)) {
+  if (mode === "preview" && !isTextPreviewableAttachment(target)) {
     throw new ApiError(415, "UNSUPPORTED_MEDIA_TYPE", "テキスト形式の添付ファイルのみプレビューできます。バイナリファイルはダウンロードしてください。");
   }
   if (!env.CLIP_EVENTS) throw new ApiError(503, "ATTACHMENT_STORAGE_UNAVAILABLE", "添付ストレージが利用できません。");
 
   const obj = await env.CLIP_EVENTS.get(target.r2Key);
   if (!obj) throw new ApiError(404, "ATTACHMENT_NOT_FOUND", "添付ファイルが見つかりません。");
+  return { target, obj };
+}
+
+export async function getEventAttachmentPreview(
+  env: StoreEnv,
+  scope: ProjectScope,
+  eventId: string,
+  filename: string,
+  maxBytes = ATTACHMENT_PREVIEW_MAX_BYTES,
+): Promise<AttachmentPreviewResult> {
+  const { target, obj } = await readAttachment(env, scope, eventId, filename, "preview");
 
   const clampedMax = Math.min(Math.max(maxBytes, 1024), ATTACHMENT_PREVIEW_MAX_BYTES);
   const { bytes, truncated } = await readHeadBytes(obj.body as ReadableStream<Uint8Array>, clampedMax);
@@ -3867,11 +3381,8 @@ export async function getCrashForensics(
   if (detail.issue.missingDebugIds.length > 0) {
     mdLines.push(`- **Missing Debug IDs**: ${detail.issue.missingDebugIds.map((id) => `\`${id}\``).join(", ")}`);
   }
-  if (detail.osBreakdown.length > 0) {
-    mdLines.push(`- **OS Breakdown**: ${detail.osBreakdown.slice(0, 5).map((b) => `${b.value} (${b.count})`).join(", ")}`);
-  }
-  if (detail.gpuBreakdown.length > 0) {
-    mdLines.push(`- **GPU Breakdown**: ${detail.gpuBreakdown.slice(0, 5).map((b) => `${b.value} (${b.count})`).join(", ")}`);
+  for (const [label, entries] of [["OS", detail.osBreakdown], ["GPU", detail.gpuBreakdown]] as const) {
+    if (entries.length) mdLines.push(`- **${label} Breakdown**: ${entries.slice(0, 5).map(b => `${b.value} (${b.count})`).join(", ")}`);
   }
   if (crashedThread) {
     mdLines.push("", `## Crashed Thread (${crashedThread.name || crashedThread.id || "main"})`);
@@ -3904,15 +3415,11 @@ export async function getCrashForensics(
       ...targetEvent.breadcrumbs.slice(-15).map((b) => `- [${b.category}] ${b.message}`),
     );
   }
-  if (Object.keys(tags).length > 0) {
-    const tagsJson = JSON.stringify(tags, null, 2);
-    const fence = markdownCodeFence(tagsJson);
-    mdLines.push("", "## Tags", `${fence}json`, tagsJson, fence);
-  }
-  if (Object.keys(customContexts).length > 0) {
-    const ctxJson = JSON.stringify(customContexts, null, 2);
-    const fence = markdownCodeFence(ctxJson);
-    mdLines.push("", "## Custom Contexts", `${fence}json`, ctxJson, fence);
+  for (const [label, value] of [["Tags", tags], ["Custom Contexts", customContexts]] as const) {
+    if (!Object.keys(value).length) continue;
+    const json = JSON.stringify(value, null, 2);
+    const fence = markdownCodeFence(json);
+    mdLines.push("", `## ${label}`, `${fence}json`, json, fence);
   }
   if (attachmentExcerpts.length > 0) {
     mdLines.push("", "## Text Attachment Excerpts");
@@ -3952,18 +3459,7 @@ export async function getEventAttachment(
   eventId: string,
   filename: string,
 ): Promise<{ body: ReadableStream | ArrayBuffer; contentType: string; filename: string; sanitized: boolean }> {
-  const row = await env.DB.prepare(
-    "SELECT attachments_json FROM error_events WHERE id = ? AND circle_id = ? AND project_id = ?",
-  ).bind(eventId, scope.circleId, scope.projectId).first<{ attachments_json: string | null }>();
-  if (!row) throw new ApiError(404, "EVENT_NOT_FOUND", "エラーイベントが見つかりません。");
-
-  const attachments = parseJsonSafe<EventAttachmentMeta[]>(row.attachments_json, []);
-  const target = attachments.find((att) => att.filename === filename);
-  if (!target) throw new ApiError(404, "ATTACHMENT_NOT_FOUND", "添付ファイルが見つかりません。");
-  if (!env.CLIP_EVENTS) throw new ApiError(503, "ATTACHMENT_STORAGE_UNAVAILABLE", "添付ストレージが利用できません。");
-
-  const obj = await env.CLIP_EVENTS.get(target.r2Key);
-  if (!obj) throw new ApiError(404, "ATTACHMENT_NOT_FOUND", "添付ファイルが見つかりません。");
+  const { target, obj } = await readAttachment(env, scope, eventId, filename, "download");
   return {
     body: obj.body,
     contentType: sanitizeMimeContentType(target.contentType),
@@ -4024,6 +3520,132 @@ function issueUpdateStatement(
   );
 }
 
+export async function mergeIssues(
+  db: D1Database,
+  scope: ProjectScope,
+  { targetIssueId, sourceIssueIds }: { targetIssueId: string; sourceIssueIds: readonly string[] },
+): Promise<{ targetIssue: IssueSummary; mergedIds: string[] }> {
+  const mergedIds = [...new Set(sourceIssueIds)].filter(id => id !== targetIssueId);
+  if (!mergedIds.length || mergedIds.length > 49) {
+    throw new ApiError(422, "VALIDATION_ERROR", "統合先以外のエラーを1〜49件選択してください。");
+  }
+
+  const { projectId, circleId } = scope;
+  const ids = [targetIssueId, ...mergedIds];
+  const allIds = JSON.stringify(ids);
+  const sources = JSON.stringify(mergedIds);
+  const { results } = await db.prepare(
+    `SELECT id, status, note, first_seen_at, last_seen_at, first_version, latest_version,
+            occurrence_count, event_count, affected_users_count, updated_at
+     FROM error_issues WHERE circle_id = ? AND project_id = ? AND id IN (SELECT value FROM json_each(?))`,
+  ).bind(circleId, projectId, allIds).all<Pick<IssueRow,
+    "id" | "status" | "note" | "first_seen_at" | "last_seen_at" | "first_version" | "latest_version" |
+    "occurrence_count" | "event_count" | "affected_users_count"
+  > & { updated_at: number }>();
+  const byId = new Map(results.map(row => [row.id, row]));
+  const rows = ids.map(id => {
+    const row = byId.get(id);
+    if (!row) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
+    return row;
+  });
+
+  const [facets, overflow] = await Promise.all([
+    db.prepare(
+      `SELECT issue_id, facet_type, facet_value, occurrence_count, last_seen_at
+       FROM issue_facets WHERE project_id = ? AND issue_id IN (SELECT value FROM json_each(?))`,
+    ).bind(projectId, sources).all<IssueFacetRow & { issue_id: string }>(),
+    db.prepare(
+      `SELECT id, r2_event_key, r2_minidump_key, r2_event_bytes, r2_minidump_bytes, attachments_json
+       FROM error_events WHERE project_id = ? AND issue_id IN (SELECT value FROM json_each(?))
+       ORDER BY received_at DESC, id DESC LIMIT -1 OFFSET ?`,
+    ).bind(projectId, allIds, MAX_EVENTS_PER_ISSUE).all<EventDeletionRow & { id: string }>(),
+  ]);
+
+  const at = now();
+  const first = [...rows].sort((a, b) => a.first_seen_at - b.first_seen_at);
+  const latest = [...rows].sort((a, b) => b.last_seen_at - a.last_seen_at);
+  const status = rows.some(row => row.status === "open") ? "open" : rows[0]!.status;
+  const note = [...new Set(rows.map(row => row.note.trim()).filter(Boolean))].join("\n\n").slice(0, 4000);
+  const sum = (key: "occurrence_count" | "event_count" | "affected_users_count") =>
+    rows.reduce((total, row) => total + row[key], 0);
+
+  // Resolve both ends at their read revisions. A missing revision violates the alias NOT NULL
+  // constraint and rolls back the batch instead of overwriting a concurrent ingest or merge.
+  const revisions = JSON.stringify(rows.slice(1).map(row => ({ id: row.id, at: row.updated_at })));
+  const statements = [
+    db.prepare(
+      `UPDATE issue_fingerprint_aliases SET target_issue_id = ?
+       WHERE project_id = ? AND target_issue_id IN (SELECT value FROM json_each(?))`,
+    ).bind(targetIssueId, projectId, sources),
+    db.prepare(
+      `INSERT OR REPLACE INTO issue_fingerprint_aliases(project_id, fingerprint, target_issue_id, created_at)
+       SELECT ?, source.fingerprint, target.id, ?
+       FROM json_each(?) requested
+       LEFT JOIN error_issues source ON source.id = json_extract(requested.value, '$.id')
+         AND source.updated_at = json_extract(requested.value, '$.at') AND source.circle_id = ? AND source.project_id = ?
+       LEFT JOIN error_issues target ON target.id = ? AND target.updated_at = ? AND target.circle_id = ? AND target.project_id = ?`,
+    ).bind(projectId, at, revisions, circleId, projectId, targetIssueId, rows[0]!.updated_at, circleId, projectId),
+    db.prepare(
+      `DELETE FROM issue_fingerprint_aliases WHERE project_id = ? AND fingerprint = (SELECT fingerprint FROM error_issues WHERE id = ?)`,
+    ).bind(projectId, targetIssueId),
+    db.prepare(
+      `INSERT INTO error_issue_reporters(issue_id, reporter_hash, first_seen_at, last_seen_at)
+       SELECT ?, reporter_hash, first_seen_at, last_seen_at FROM error_issue_reporters
+       WHERE issue_id IN (SELECT value FROM json_each(?))
+       ON CONFLICT(issue_id, reporter_hash) DO UPDATE SET
+         first_seen_at = MIN(first_seen_at, excluded.first_seen_at),
+         last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`,
+    ).bind(targetIssueId, sources),
+    db.prepare(
+      `UPDATE error_issues SET occurrence_count = ?, event_count = ?,
+         affected_users_count = COALESCE(NULLIF((SELECT COUNT(*) FROM error_issue_reporters WHERE issue_id = ?), 0), ?),
+         first_seen_at = ?, first_version = ?, last_seen_at = ?, latest_version = ?,
+         status = ?, resolved_at = CASE WHEN ? = 'open' THEN NULL ELSE resolved_at END,
+         regressed_at = CASE WHEN status = 'resolved' AND ? = 'open' THEN ? ELSE regressed_at END,
+         note = ?, updated_at = ?
+       WHERE id = ? AND project_id = ? AND circle_id = ?`,
+    ).bind(
+      sum("occurrence_count"), sum("event_count"), targetIssueId, sum("affected_users_count"),
+      first[0]!.first_seen_at, first.find(row => row.first_version.trim())?.first_version ?? "",
+      latest[0]!.last_seen_at, latest.find(row => row.latest_version.trim())?.latest_version ?? "",
+      status, status, status, at, note, at, targetIssueId, projectId, circleId,
+    ),
+    db.prepare(
+      `INSERT INTO issue_hourly_buckets(project_id, issue_id, bucket_hour, occurrence_count, sampled_dropped_count)
+       SELECT project_id, ?, bucket_hour, occurrence_count, sampled_dropped_count FROM issue_hourly_buckets
+       WHERE project_id = ? AND issue_id IN (SELECT value FROM json_each(?))
+       ON CONFLICT(issue_id, bucket_hour) DO UPDATE SET
+         occurrence_count = occurrence_count + excluded.occurrence_count,
+         sampled_dropped_count = sampled_dropped_count + excluded.sampled_dropped_count`,
+    ).bind(targetIssueId, projectId, sources),
+    ...mergedIds.flatMap(sourceIssueId => buildMergeIssueFacetStatements(db, {
+      projectId, sourceIssueId, targetIssueId,
+      sourceFacets: facets.results.filter(row => row.issue_id === sourceIssueId),
+    })),
+    db.prepare(
+      `UPDATE error_events SET issue_id = ? WHERE project_id = ? AND issue_id IN (SELECT value FROM json_each(?))`,
+    ).bind(targetIssueId, projectId, sources),
+    ...enqueueR2DeletionStatements(db, collectEventR2DeletionEntries(overflow.results), at),
+    db.prepare("DELETE FROM error_events WHERE issue_id = ? AND id IN (SELECT value FROM json_each(?))")
+      .bind(targetIssueId, JSON.stringify(overflow.results.map(row => row.id))),
+    db.prepare("DELETE FROM error_issue_reporters WHERE issue_id IN (SELECT value FROM json_each(?))").bind(sources),
+    db.prepare("DELETE FROM issue_hourly_buckets WHERE issue_id IN (SELECT value FROM json_each(?))").bind(sources),
+    db.prepare("DELETE FROM error_issues WHERE circle_id = ? AND project_id = ? AND id IN (SELECT value FROM json_each(?))")
+      .bind(circleId, projectId, sources),
+    db.prepare(`SELECT ${ISSUE_SELECT_COLUMNS} FROM error_issues WHERE id = ? AND project_id = ? AND circle_id = ?`)
+      .bind(targetIssueId, projectId, circleId),
+  ];
+  const batch = await db.batch<IssueRow>(statements).catch((error: unknown) => {
+    if (error instanceof Error && /NOT NULL constraint failed: issue_fingerprint_aliases\.(?:fingerprint|target_issue_id)\b/u.test(error.message)) {
+      throw new ApiError(409, "CONFLICT", "別の更新と競合しました。画面を再読み込みしてもう一度お試しください。");
+    }
+    throw error;
+  });
+  const updated = batch.at(-1)?.results[0];
+  if (!updated) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
+  return { targetIssue: mapIssue(updated), mergedIds };
+}
+
 export async function bulkUpdateIssues(
   db: D1Database,
   scope: ProjectScope,
@@ -4066,16 +3688,11 @@ export async function deleteIssue(
   const eventRows = (await db.prepare(
     `SELECT r2_event_key, r2_minidump_key, r2_event_bytes, r2_minidump_bytes, attachments_json
      FROM error_events WHERE issue_id = ? AND project_id = ?`,
-  ).bind(issueId, scope.projectId).all<{
-    r2_event_key: string | null;
-    r2_minidump_key: string | null;
-    r2_event_bytes: number | null;
-    r2_minidump_bytes: number | null;
-    attachments_json: string | null;
-  }>()).results;
+  ).bind(issueId, scope.projectId).all<EventDeletionRow>()).results;
 
   const stmts: D1PreparedStatement[] = [
     ...enqueueR2DeletionStatements(db, collectEventR2DeletionEntries(eventRows), now()),
+    db.prepare("DELETE FROM issue_fingerprint_aliases WHERE target_issue_id = ? AND project_id = ?").bind(issueId, scope.projectId),
     db.prepare("DELETE FROM issue_facets WHERE issue_id = ? AND project_id = ?").bind(issueId, scope.projectId),
     db.prepare("DELETE FROM error_issue_reporters WHERE issue_id = ?").bind(issueId),
     db.prepare("DELETE FROM issue_hourly_buckets WHERE issue_id = ?").bind(issueId),
@@ -4139,74 +3756,19 @@ export async function buildIssuesReport(
 export async function listFeedbackReports(
   db: D1Database,
   scope: ProjectScope,
-  options: {
-    status?: IssueStatus | "all";
-    environment?: string;
-    query?: string;
-    limit?: number;
-    offset?: number;
-  } = {},
+  options: ListOptions = {},
 ): Promise<FeedbackListResponse> {
-  const status = options.status ?? "open";
-  const limit = Math.min(Math.max(options.limit ?? 30, 1), 100);
-  const offset = Math.max(options.offset ?? 0, 0);
-
-  const filterWhere = ["circle_id = ?", "project_id = ?"];
-  const filterParams: (string | number)[] = [scope.circleId, scope.projectId];
-  if (options.environment?.trim()) {
-    filterWhere.push("environment = ?");
-    filterParams.push(options.environment.trim());
-  }
-  if (options.query?.trim()) {
-    const pattern = `%${options.query.trim().replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
-    filterWhere.push(
-      "(message LIKE ? ESCAPE '\\' OR contact_name LIKE ? ESCAPE '\\' OR game_version LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\' OR contexts_json LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')",
-    );
-    filterParams.push(pattern, pattern, pattern, pattern, pattern, pattern);
-  }
-
-  const listWhere = [...filterWhere];
-  const listParams: (string | number)[] = [...filterParams];
-  if (status !== "all") {
-    listWhere.push("status = ?");
-    listParams.push(status);
-  }
-
-  const [rowsRes, totalRes, countsRes, envsRes] = await db.batch([
-    db.prepare(
-      `SELECT ${FEEDBACK_SELECT_COLUMNS}
-       FROM feedback_reports
-       WHERE ${listWhere.join(" AND ")}
-       ORDER BY received_at DESC, id DESC
-       LIMIT ? OFFSET ?`,
-    ).bind(...listParams, limit + 1, offset),
-    db.prepare(
-      `SELECT COUNT(*) AS total FROM feedback_reports WHERE ${listWhere.join(" AND ")}`,
-    ).bind(...listParams),
-    db.prepare(
-      `SELECT status, COUNT(*) AS count
-       FROM feedback_reports
-       WHERE circle_id = ? AND project_id = ?
-       GROUP BY status`,
-    ).bind(scope.circleId, scope.projectId),
-    db.prepare(
-      `SELECT DISTINCT environment FROM feedback_reports
-       WHERE circle_id = ? AND project_id = ?`,
-    ).bind(scope.circleId, scope.projectId),
+  const list = projectList(db, scope, "feedback_reports", options);
+  list.equal("environment", options.environment?.trim());
+  list.search(["message", "contact_name", "game_version", "tags_json", "contexts_json", "note"]);
+  if (list.status !== "all") list.equal("status", list.status);
+  const [rows, totalResult, countsResult, envsResult] = await db.batch([
+    ...list.statements("received_at DESC, id DESC"),
+    list.distinct("environment"),
   ]);
-
-  const rawRows = (rowsRes?.results ?? []) as FeedbackRow[];
-  const hasMore = rawRows.length > limit;
-  const items = rawRows.slice(0, limit).map(mapFeedback);
-  const total = Number(((totalRes?.results ?? [])[0] as { total?: number } | undefined)?.total ?? 0);
-  const counts: Record<IssueStatus, number> = { open: 0, resolved: 0, ignored: 0 };
-  for (const row of (countsRes?.results ?? []) as Array<{ status: IssueStatus; count: number }>) {
-    if (row.status in counts) counts[row.status] = Number(row.count);
-  }
-  const environments = ((envsRes?.results ?? []) as Array<{ environment: string | null }>)
-    .map((r) => (r.environment || "production").trim())
-    .filter(Boolean);
-
+  const { items, total, counts, environments, hasMore } = summarizePage(
+    list.limit, mapFeedback, rows, totalResult, countsResult, envsResult,
+  );
   return {
     items,
     total,
@@ -4217,11 +3779,7 @@ export async function listFeedbackReports(
   };
 }
 
-export async function getFeedbackDetail(
-  db: D1Database,
-  scope: ProjectScope,
-  feedbackId: string,
-): Promise<FeedbackReportDetail> {
+async function requireFeedback(db: D1Database, scope: ProjectScope, feedbackId: string) {
   const row = await db.prepare(
     `SELECT ${FEEDBACK_SELECT_COLUMNS}
      FROM feedback_reports
@@ -4231,31 +3789,33 @@ export async function getFeedbackDetail(
   if (!row) {
     throw new ApiError(404, "FEEDBACK_NOT_FOUND", "フィードバックが見つかりません。");
   }
+  return row;
+}
 
+export async function getFeedbackDetail(
+  db: D1Database,
+  scope: ProjectScope,
+  feedbackId: string,
+): Promise<FeedbackReportDetail> {
+  const row = await db.prepare(
+    `SELECT f.*, i.id AS issue_id, i.title AS issue_title, i.plain_title, i.status AS issue_status
+     FROM feedback_reports f
+     LEFT JOIN error_events e ON e.project_id = f.project_id AND e.external_id = f.associated_event_id
+       AND f.associated_event_id <> ''
+     LEFT JOIN error_issues i ON i.id = e.issue_id AND i.project_id = f.project_id AND i.circle_id = f.circle_id
+     WHERE f.id = ? AND f.circle_id = ? AND f.project_id = ? LIMIT 1`,
+  ).bind(feedbackId, scope.circleId, scope.projectId).first<FeedbackRow & (
+    | { issue_id: null }
+    | { issue_id: string; issue_title: string; plain_title: string | null; issue_status: IssueStatus }
+  )>();
+  if (!row) throw new ApiError(404, "FEEDBACK_NOT_FOUND", "フィードバックが見つかりません。");
   const feedback = mapFeedback(row);
-  let linkedIssue: FeedbackLinkedIssue | null = null;
-  if (feedback.associatedEventId) {
-    const issueRow = await db.prepare(
-      `SELECT i.id, i.title, i.plain_title, i.status
-       FROM error_events e
-       JOIN error_issues i ON i.id = e.issue_id
-       WHERE e.project_id = ? AND e.external_id = ?
-       LIMIT 1`,
-    ).bind(scope.projectId, feedback.associatedEventId).first<{
-      id: string;
-      title: string;
-      plain_title: string | null;
-      status: IssueStatus;
-    }>();
-    if (issueRow) {
-      linkedIssue = {
-        id: issueRow.id,
-        title: issueRow.title,
-        plainTitle: issueRow.plain_title?.trim() || issueRow.title,
-        status: issueRow.status,
-      };
-    }
-  }
+  const linkedIssue: FeedbackLinkedIssue | null = row.issue_id === null ? null : {
+    id: row.issue_id,
+    title: row.issue_title,
+    plainTitle: row.plain_title?.trim() || row.issue_title,
+    status: row.issue_status,
+  };
 
   return {
     feedback,
@@ -4271,14 +3831,7 @@ export async function updateFeedbackReport(
   feedbackId: string,
   patch: { status?: IssueStatus; note?: string },
 ): Promise<FeedbackReportSummary> {
-  const existing = await db.prepare(
-    `SELECT ${FEEDBACK_SELECT_COLUMNS}
-     FROM feedback_reports
-     WHERE id = ? AND circle_id = ? AND project_id = ?`,
-  ).bind(feedbackId, scope.circleId, scope.projectId).first<FeedbackRow>();
-  if (!existing) {
-    throw new ApiError(404, "FEEDBACK_NOT_FOUND", "フィードバックが見つかりません。");
-  }
+  const existing = await requireFeedback(db, scope, feedbackId);
 
   const nextStatus = patch.status ?? existing.status;
   const nextNote = patch.note !== undefined ? patch.note.slice(0, 4000) : existing.note;
@@ -4290,15 +3843,28 @@ export async function updateFeedbackReport(
      WHERE id = ? AND circle_id = ? AND project_id = ?`,
   ).bind(nextStatus, nextNote, at, feedbackId, scope.circleId, scope.projectId).run();
 
-  const updated = await db.prepare(
-    `SELECT ${FEEDBACK_SELECT_COLUMNS}
-     FROM feedback_reports
-     WHERE id = ? AND circle_id = ? AND project_id = ?`,
-  ).bind(feedbackId, scope.circleId, scope.projectId).first<FeedbackRow>();
-  if (!updated) {
-    throw new ApiError(404, "FEEDBACK_NOT_FOUND", "フィードバックが見つかりません。");
-  }
-  return mapFeedback(updated);
+  return mapFeedback(await requireFeedback(db, scope, feedbackId));
+}
+
+export async function bulkUpdateFeedbackReports(
+  db: D1Database, scope: ProjectScope, feedbackIds: readonly string[], patch: { status: IssueStatus },
+) {
+  const ids = [...new Set(feedbackIds)];
+  const at = now();
+  const results = await db.batch(ids.map(id => db.prepare(
+    "UPDATE feedback_reports SET status = ?, updated_at = ? WHERE id = ? AND circle_id = ? AND project_id = ?",
+  ).bind(patch.status, at, id, scope.circleId, scope.projectId)));
+  return { updatedIds: ids.filter((_, index) => results[index]?.meta.changes), status: patch.status };
+}
+
+export async function bulkDeleteFeedbackReports(
+  db: D1Database, scope: ProjectScope, feedbackIds: readonly string[],
+) {
+  const ids = [...new Set(feedbackIds)];
+  const results = await db.batch(ids.map(id => db.prepare(
+    "DELETE FROM feedback_reports WHERE id = ? AND circle_id = ? AND project_id = ?",
+  ).bind(id, scope.circleId, scope.projectId)));
+  return { deletedIds: ids.filter((_, index) => results[index]?.meta.changes) };
 }
 
 export async function deleteFeedbackReport(
@@ -4347,208 +3913,102 @@ async function runDeletionBatch(db: D1Database, stmts: readonly D1PreparedStatem
   }
 }
 
+type SymbolObjectRow = { r2_key: string; size_bytes: number };
+
+async function circleProjectIds(db: D1Database, circleId: string) {
+  const tables = [
+    "project_settings", "error_issues", "error_events", "feedback_reports", "debug_files", "releases", "project_keys",
+  ];
+  const results = await db.batch<{ project_id: string }>(tables.map(table =>
+    db.prepare(`SELECT DISTINCT project_id FROM ${table} WHERE circle_id = ?`).bind(circleId)
+  ));
+  const ids = new Set([circleId]);
+  for (const result of results) {
+    for (const row of result?.results ?? []) if (row.project_id) ids.add(row.project_id);
+  }
+  return [...ids];
+}
+
+async function verifyWorkOwner(db: D1Database, workId: string, circleId: string) {
+  const tables = [
+    "project_settings", "error_issues", "error_events", "debug_files", "feedback_reports", "project_keys", "releases",
+  ];
+  const mismatchRows = await db.batch(tables.map(table =>
+    db.prepare(`SELECT circle_id FROM ${table} WHERE project_id = ? AND circle_id <> ? LIMIT 1`).bind(workId, circleId)
+  ));
+  if (mismatchRows.some(res => res.results?.length)) {
+    throw new ApiError(409, "WORK_CIRCLE_MISMATCH", "作品とサークルの対応を確認できませんでした。");
+  }
+}
+
 export async function deleteAccountDeletedData(
   env: Pick<ClipEnv, "DB">,
   input: AccountDeletionEvent,
 ): Promise<AccountDeletionSummary> {
   const deletedAt = now();
+  const { DB: db } = env;
+  const { circleId, workId } = input;
+  const isWork = input.type === "work.deleted";
+  if (isWork) await verifyWorkOwner(db, input.workId, circleId);
+  const projectIds = isWork ? [] : await circleProjectIds(db, circleId);
 
-  if (input.type === "work.deleted") {
-    const mismatchRows = await env.DB.batch<{ circle_id: string }>([
-      env.DB.prepare("SELECT circle_id FROM project_settings WHERE project_id = ? AND circle_id <> ? LIMIT 1").bind(input.workId, input.circleId),
-      env.DB.prepare("SELECT circle_id FROM error_issues WHERE project_id = ? AND circle_id <> ? LIMIT 1").bind(input.workId, input.circleId),
-      env.DB.prepare("SELECT circle_id FROM error_events WHERE project_id = ? AND circle_id <> ? LIMIT 1").bind(input.workId, input.circleId),
-      env.DB.prepare("SELECT circle_id FROM debug_files WHERE project_id = ? AND circle_id <> ? LIMIT 1").bind(input.workId, input.circleId),
-      env.DB.prepare("SELECT circle_id FROM feedback_reports WHERE project_id = ? AND circle_id <> ? LIMIT 1").bind(input.workId, input.circleId),
-      env.DB.prepare("SELECT circle_id FROM project_keys WHERE project_id = ? AND circle_id <> ? LIMIT 1").bind(input.workId, input.circleId),
-      env.DB.prepare("SELECT circle_id FROM releases WHERE project_id = ? AND circle_id <> ? LIMIT 1").bind(input.workId, input.circleId),
-    ]);
-    if (mismatchRows.some((res) => (res.results ?? []).length > 0)) {
-      throw new ApiError(409, "WORK_CIRCLE_MISMATCH", "作品とサークルの対応を確認できませんでした。");
-    }
-
-    const [eventRowsRes, debugFileRowsRes, chunkRowsRes, issueCountRes] = await Promise.all([
-      env.DB.prepare(
-        `SELECT r2_event_key, r2_minidump_key, r2_event_bytes, r2_minidump_bytes, attachments_json
-         FROM error_events WHERE project_id = ? AND circle_id = ?`,
-      ).bind(input.workId, input.circleId).all<{
-        r2_event_key: string | null;
-        r2_minidump_key: string | null;
-        r2_event_bytes: number | null;
-        r2_minidump_bytes: number | null;
-        attachments_json: string | null;
-      }>(),
-      env.DB.prepare(
-        "SELECT r2_key, size_bytes FROM debug_files WHERE project_id = ? AND circle_id = ?",
-      ).bind(input.workId, input.circleId).all<{ r2_key: string; size_bytes: number }>(),
-      env.DB.prepare(
-        "SELECT r2_key, size_bytes FROM symbol_upload_chunks WHERE project_id = ?",
-      ).bind(input.workId).all<{ r2_key: string; size_bytes: number }>(),
-      env.DB.prepare(
-        "SELECT COUNT(*) AS cnt FROM error_issues WHERE project_id = ? AND circle_id = ?",
-      ).bind(input.workId, input.circleId).first<{ cnt: number }>(),
-    ]);
-
-    const r2Entries = [
-      ...collectEventR2DeletionEntries(eventRowsRes.results),
-      ...debugFileRowsRes.results.map((row) => ({
-        bucket: "symbols" as const,
-        r2Key: row.r2_key,
-        sizeBytes: Math.max(0, Number(row.size_bytes ?? 0)),
-      })),
-      ...chunkRowsRes.results.map((row) => ({
-        bucket: "symbols" as const,
-        r2Key: row.r2_key,
-        sizeBytes: Math.max(0, Number(row.size_bytes ?? 0)),
-      })),
-    ];
-
-    const enqueueStmts = enqueueR2DeletionStatements(env.DB, r2Entries, deletedAt);
-    await runDeletionBatch(env.DB, enqueueStmts);
-
-    await env.DB.batch([
-      env.DB.prepare(
-        `DELETE FROM error_issue_reporters
-         WHERE issue_id IN (SELECT id FROM error_issues WHERE project_id = ? AND circle_id = ?)`,
-      ).bind(input.workId, input.circleId),
-      env.DB.prepare(
-        `DELETE FROM issue_facets
-         WHERE project_id = ? OR issue_id IN (SELECT id FROM error_issues WHERE project_id = ? AND circle_id = ?)`,
-      ).bind(input.workId, input.workId, input.circleId),
-      env.DB.prepare(
-        `DELETE FROM issue_hourly_buckets
-         WHERE project_id = ? OR issue_id IN (SELECT id FROM error_issues WHERE project_id = ? AND circle_id = ?)`,
-      ).bind(input.workId, input.workId, input.circleId),
-      env.DB.prepare("DELETE FROM issue_spike_windows WHERE project_id = ?").bind(input.workId),
-      env.DB.prepare("DELETE FROM error_events WHERE project_id = ? AND circle_id = ?").bind(input.workId, input.circleId),
-      env.DB.prepare("DELETE FROM error_issues WHERE project_id = ? AND circle_id = ?").bind(input.workId, input.circleId),
-      env.DB.prepare("DELETE FROM feedback_reports WHERE project_id = ? AND circle_id = ?").bind(input.workId, input.circleId),
-      env.DB.prepare("DELETE FROM debug_files WHERE project_id = ? AND circle_id = ?").bind(input.workId, input.circleId),
-      env.DB.prepare("DELETE FROM symbol_upload_chunks WHERE project_id = ?").bind(input.workId),
-      env.DB.prepare("DELETE FROM releases WHERE project_id = ? AND circle_id = ?").bind(input.workId, input.circleId),
-      env.DB.prepare("DELETE FROM session_dedup WHERE project_id = ?").bind(input.workId),
-      env.DB.prepare("DELETE FROM project_keys WHERE project_id = ? AND circle_id = ?").bind(input.workId, input.circleId),
-      env.DB.prepare("DELETE FROM project_settings WHERE project_id = ? AND circle_id = ?").bind(input.workId, input.circleId),
-    ]);
-
-    return {
-      deletedIssues: Number(issueCountRes?.cnt ?? 0),
-      deletedEvents: eventRowsRes.results.length,
-      deletedDebugFiles: debugFileRowsRes.results.length,
-      queuedR2Deletions: enqueueStmts.length,
-    };
-  }
-
-  const [projSettingsIds, issueProjIds, eventProjIds, feedbackProjIds, debugProjIds, releaseProjIds, keyProjIds] =
-    await env.DB.batch<{ project_id: string }>([
-      env.DB.prepare("SELECT DISTINCT project_id FROM project_settings WHERE circle_id = ?").bind(input.circleId),
-      env.DB.prepare("SELECT DISTINCT project_id FROM error_issues WHERE circle_id = ?").bind(input.circleId),
-      env.DB.prepare("SELECT DISTINCT project_id FROM error_events WHERE circle_id = ?").bind(input.circleId),
-      env.DB.prepare("SELECT DISTINCT project_id FROM feedback_reports WHERE circle_id = ?").bind(input.circleId),
-      env.DB.prepare("SELECT DISTINCT project_id FROM debug_files WHERE circle_id = ?").bind(input.circleId),
-      env.DB.prepare("SELECT DISTINCT project_id FROM releases WHERE circle_id = ?").bind(input.circleId),
-      env.DB.prepare("SELECT DISTINCT project_id FROM project_keys WHERE circle_id = ?").bind(input.circleId),
-    ]);
-
-  const ownerAndProjectIds = new Set<string>([input.circleId]);
-  for (const res of [projSettingsIds, issueProjIds, eventProjIds, feedbackProjIds, debugProjIds, releaseProjIds, keyProjIds]) {
-    if (!res) continue;
-    for (const row of res.results ?? []) {
-      if (row.project_id) ownerAndProjectIds.add(row.project_id);
-    }
-  }
-  const projectIdList = [...ownerAndProjectIds];
-
-  const [eventRowsRes, debugFileRowsRes, issueCountRes] = await Promise.all([
-    env.DB.prepare(
+  const where = isWork ? "project_id = ? AND circle_id = ?" : "circle_id = ?";
+  const params = isWork ? [workId, circleId] : [circleId];
+  const chunkSql = "SELECT r2_key, size_bytes FROM symbol_upload_chunks WHERE project_id";
+  const [events, debugFiles, chunks, issues] = await Promise.all([
+    db.prepare(
       `SELECT r2_event_key, r2_minidump_key, r2_event_bytes, r2_minidump_bytes, attachments_json
-       FROM error_events WHERE circle_id = ?`,
-    ).bind(input.circleId).all<{
-      r2_event_key: string | null;
-      r2_minidump_key: string | null;
-      r2_event_bytes: number | null;
-      r2_minidump_bytes: number | null;
-      attachments_json: string | null;
-    }>(),
-    env.DB.prepare(
-      "SELECT r2_key, size_bytes FROM debug_files WHERE circle_id = ?",
-    ).bind(input.circleId).all<{ r2_key: string; size_bytes: number }>(),
-    env.DB.prepare(
-      "SELECT COUNT(*) AS cnt FROM error_issues WHERE circle_id = ?",
-    ).bind(input.circleId).first<{ cnt: number }>(),
+       FROM error_events WHERE ${where}`,
+    ).bind(...params).all<EventDeletionRow>(),
+    db.prepare(`SELECT r2_key, size_bytes FROM debug_files WHERE ${where}`).bind(...params).all<SymbolObjectRow>(),
+    isWork ? db.prepare(`${chunkSql} = ?`).bind(workId).all<SymbolObjectRow>() : null,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM error_issues WHERE ${where}`).bind(...params).first<{ cnt: number }>(),
   ]);
 
-  const chunkEntries: Array<{ bucket: BudgetR2Bucket; r2Key: string; sizeBytes: number }> = [];
-  for (let i = 0; i < projectIdList.length; i += DELETION_BATCH_CHUNK) {
-    const slice = projectIdList.slice(i, i + DELETION_BATCH_CHUNK);
-    const placeholders = slice.map(() => "?").join(", ");
-    const rows = (await env.DB.prepare(
-      `SELECT r2_key, size_bytes FROM symbol_upload_chunks WHERE project_id IN (${placeholders})`,
-    ).bind(...slice).all<{ r2_key: string; size_bytes: number }>()).results;
+  const issueScope = `issue_id IN (SELECT id FROM error_issues WHERE ${where})`;
+  const deletes = [
+    db.prepare(`DELETE FROM error_issue_reporters WHERE ${issueScope}`).bind(...params),
+    ...["issue_facets", "issue_hourly_buckets"].map(table =>
+      db.prepare(`DELETE FROM ${table} WHERE ${isWork ? "project_id = ? OR " : ""}${issueScope}`)
+        .bind(...(isWork ? [workId, ...params] : params))
+    ),
+  ];
+  const entries = collectEventR2DeletionEntries(events.results);
+  function queueSymbols(rows: SymbolObjectRow[]) {
     for (const row of rows) {
-      chunkEntries.push({
-        bucket: "symbols",
-        r2Key: row.r2_key,
-        sizeBytes: Math.max(0, Number(row.size_bytes ?? 0)),
-      });
+      entries.push({ bucket: "symbols", r2Key: row.r2_key, sizeBytes: Math.max(0, Number(row.size_bytes ?? 0)) });
+    }
+  }
+  queueSymbols(debugFiles.results);
+  if (chunks) queueSymbols(chunks.results);
+  for (let i = 0; i < projectIds.length; i += DELETION_BATCH_CHUNK) {
+    const ids = projectIds.slice(i, i + DELETION_BATCH_CHUNK);
+    const inList = `IN (${ids.map(() => "?").join(", ")})`;
+    queueSymbols((await db.prepare(`${chunkSql} ${inList}`).bind(...ids).all<SymbolObjectRow>()).results);
+    for (const table of ["issue_facets", "issue_hourly_buckets", "issue_spike_windows", "symbol_upload_chunks", "session_dedup"]) {
+      deletes.push(db.prepare(`DELETE FROM ${table} WHERE project_id ${inList}`).bind(...ids));
     }
   }
 
-  const r2Entries = [
-    ...collectEventR2DeletionEntries(eventRowsRes.results),
-    ...debugFileRowsRes.results.map((row) => ({
-      bucket: "symbols" as const,
-      r2Key: row.r2_key,
-      sizeBytes: Math.max(0, Number(row.size_bytes ?? 0)),
-    })),
-    ...chunkEntries,
-  ];
-  const enqueueStmts = enqueueR2DeletionStatements(env.DB, r2Entries, deletedAt);
-  await runDeletionBatch(env.DB, enqueueStmts);
+  const enqueueStmts = enqueueR2DeletionStatements(db, entries, deletedAt);
+  await runDeletionBatch(db, enqueueStmts);
 
-  const deleteStmts: D1PreparedStatement[] = [
-    env.DB.prepare(
-      `DELETE FROM error_issue_reporters
-       WHERE issue_id IN (SELECT id FROM error_issues WHERE circle_id = ?)`,
-    ).bind(input.circleId),
-    env.DB.prepare(
-      `DELETE FROM issue_facets
-       WHERE issue_id IN (SELECT id FROM error_issues WHERE circle_id = ?)`,
-    ).bind(input.circleId),
-    env.DB.prepare(
-      `DELETE FROM issue_hourly_buckets
-       WHERE issue_id IN (SELECT id FROM error_issues WHERE circle_id = ?)`,
-    ).bind(input.circleId),
-  ];
+  const removeProject = (table: string) => db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).bind(workId);
+  const removeOwned = (table: string) => db.prepare(`DELETE FROM ${table} WHERE ${where}`).bind(...params);
+  if (isWork) deletes.push(removeProject("issue_spike_windows"));
+  deletes.push(...["error_events", "error_issues", "feedback_reports", "debug_files"].map(removeOwned));
+  if (isWork) deletes.push(removeProject("symbol_upload_chunks"));
+  deletes.push(removeOwned("releases"));
+  if (isWork) deletes.push(removeProject("session_dedup"));
+  deletes.push(removeOwned("project_keys"), removeOwned("project_settings"));
 
-  for (let i = 0; i < projectIdList.length; i += DELETION_BATCH_CHUNK) {
-    const slice = projectIdList.slice(i, i + DELETION_BATCH_CHUNK);
-    const placeholders = slice.map(() => "?").join(", ");
-    deleteStmts.push(
-      env.DB.prepare(`DELETE FROM issue_facets WHERE project_id IN (${placeholders})`).bind(...slice),
-      env.DB.prepare(`DELETE FROM issue_hourly_buckets WHERE project_id IN (${placeholders})`).bind(...slice),
-      env.DB.prepare(`DELETE FROM issue_spike_windows WHERE project_id IN (${placeholders})`).bind(...slice),
-      env.DB.prepare(`DELETE FROM symbol_upload_chunks WHERE project_id IN (${placeholders})`).bind(...slice),
-      env.DB.prepare(`DELETE FROM session_dedup WHERE project_id IN (${placeholders})`).bind(...slice),
-    );
-  }
-
-  deleteStmts.push(
-    env.DB.prepare("DELETE FROM error_events WHERE circle_id = ?").bind(input.circleId),
-    env.DB.prepare("DELETE FROM error_issues WHERE circle_id = ?").bind(input.circleId),
-    env.DB.prepare("DELETE FROM feedback_reports WHERE circle_id = ?").bind(input.circleId),
-    env.DB.prepare("DELETE FROM debug_files WHERE circle_id = ?").bind(input.circleId),
-    env.DB.prepare("DELETE FROM releases WHERE circle_id = ?").bind(input.circleId),
-    env.DB.prepare("DELETE FROM project_keys WHERE circle_id = ?").bind(input.circleId),
-    env.DB.prepare("DELETE FROM project_settings WHERE circle_id = ?").bind(input.circleId),
-  );
-
-  await runDeletionBatch(env.DB, deleteStmts);
+  if (isWork) await db.batch(deletes);
+  else await runDeletionBatch(db, deletes);
 
   return {
-    deletedIssues: Number(issueCountRes?.cnt ?? 0),
-    deletedEvents: eventRowsRes.results.length,
-    deletedDebugFiles: debugFileRowsRes.results.length,
+    deletedIssues: Number(issues?.cnt ?? 0),
+    deletedEvents: events.results.length,
+    deletedDebugFiles: debugFiles.results.length,
     queuedR2Deletions: enqueueStmts.length,
   };
 }

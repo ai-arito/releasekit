@@ -1,8 +1,8 @@
 import { Spinner } from '@service-arito/ui';
 import { ImageSquare, MagnifyingGlassMinus, MagnifyingGlassPlus } from "@phosphor-icons/react";
-import { useEffect, useId, useState, type ChangeEvent, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useState, type ChangeEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import Cropper, { type Area, type Point } from "react-easy-crop";
+import type { Area, Point } from "react-easy-crop";
 import "react-easy-crop/react-easy-crop.css";
 import {
   IMAGE_FILE_ACCEPT,
@@ -13,6 +13,8 @@ import {
   IMAGE_OUTPUT_MAX_DIMENSION,
 } from "../../shared/media";
 import { Button, Modal, Notice } from "./ui";
+
+const Cropper = lazy(() => import("react-easy-crop"));
 
 type ImageUploadProps = {
   children?: ReactNode;
@@ -135,24 +137,26 @@ export function ImageUpload({ children, disabled = false, onError, onCrop }: Ima
         >
           {dialogError && <Notice announce tone="danger">{dialogError}</Notice>}
           <div className="image-crop-stage">
-            <Cropper
-              image={sourceUrl}
-              crop={crop}
-              zoom={zoom}
-              aspect={1}
-              cropShape="rect"
-              objectFit="cover"
-              roundCropAreaPixels
-              disableAutomaticStylesInjection
-              keyboardStep={4}
-              onCropChange={setCrop}
-              onZoomChange={setZoom}
-              onCropComplete={(_area, pixels) => setCroppedArea(pixels)}
-              mediaProps={{ alt: "切り抜く画像" }}
-              cropperProps={{
-                "aria-label": "画像の切り抜き位置。矢印キーでも移動できます。",
-              }}
-            />
+            <Suspense fallback={null}>
+              <Cropper
+                image={sourceUrl}
+                crop={crop}
+                zoom={zoom}
+                aspect={1}
+                cropShape="rect"
+                objectFit="cover"
+                roundCropAreaPixels
+                disableAutomaticStylesInjection
+                keyboardStep={4}
+                onCropChange={setCrop}
+                onZoomChange={setZoom}
+                onCropComplete={(_area, pixels) => setCroppedArea(pixels)}
+                mediaProps={{ alt: "切り抜く画像" }}
+                cropperProps={{
+                  "aria-label": "画像の切り抜き位置。矢印キーでも移動できます。",
+                }}
+              />
+            </Suspense>
           </div>
           <div className="image-crop-zoom">
             <MagnifyingGlassMinus size={18} aria-hidden="true" />

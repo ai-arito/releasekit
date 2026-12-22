@@ -1,5 +1,4 @@
 import { Hono } from "hono";
-import { z } from "zod";
 import {
   bannerCreateInputFromForm,
   bannerCreateLi1LinkSchema,
@@ -32,23 +31,18 @@ import {
   updateVariantsFromForm,
   type BannerCacheFlushOptions,
 } from "@service-arito/banner-core/worker";
-import { requireAuth } from "../core/auth";
+
+import { requireServiceAuth, sessionIdentity } from "../core/auth";
 import { createAccountBannerRuntime } from "../core/banner-runtime";
-import { ApiError, jsonData, parseJson } from "../core/http";
+import { ApiError, jsonData, parseJson, matchesETag } from "../core/http";
+import { resourceId } from "../core/resource-id";
 import { authorizeBannerSession } from "../core/internal-sso";
 import { readContext } from "../core/shared-account";
 import { createBannerPublicJsonLink, listBannerLi1Links } from "../internal/banner";
 import type { AppEnv } from "../types";
 
 const banner = new Hono<AppEnv>();
-banner.use("*", requireAuth);
-
-function sessionIdentity(c: import("hono").Context<AppEnv>) {
-  return {
-    userId: c.get("user").id,
-    accountSessionId: c.get("session").id,
-  };
-}
+banner.use("*", requireServiceAuth);
 
 function flushOptions(c: import("hono").Context<AppEnv>): BannerCacheFlushOptions {
   try {
@@ -78,7 +72,7 @@ banner.get("/bootstrap", async (c) => {
   const runtime = createAccountBannerRuntime(c.env);
   const [authorization, savedContext] = await Promise.all([
     authorizeBannerSession(c.env, identity),
-    readContext(c.env.DB, identity.userId)
+    readContext(c.env.DB, identity.userId, identity.rows)
       .then((value) => ({ value, revision: value.revision, error: null as string | null }))
       .catch((caught) => {
         const deniedRevision = caught instanceof ApiError
@@ -125,9 +119,7 @@ banner.get("/li1-links", async (c) => {
     ...(parsed.data.workId !== undefined ? { workId: parsed.data.workId } : {}),
     ...(parsed.data.q ? { query: parsed.data.q } : {}),
     ...(parsed.data.limit !== undefined ? { limit: parsed.data.limit } : {}),
-  }, (op) => {
-    try { c.executionCtx.waitUntil(op); } catch { /* ignore in unit contexts */ }
-  }));
+  }, await authorizeBannerSession(c.env, identity)));
 });
 
 banner.post("/public-json-links", async (c) => {
@@ -150,7 +142,7 @@ banner.post("/public-json-links", async (c) => {
     circleId: target.circleId,
     workId: target.workId,
     locale: target.locale,
-  }) as { id: string; code: string; fixedUrl: string; destinationUrl: string; source: string; workId: string };
+  }, authorization) as { id: string; code: string; fixedUrl: string; destinationUrl: string; source: string; workId: string };
   if (
     issued.source !== "banner"
     || issued.workId !== target.workId
@@ -180,103 +172,81 @@ banner.get("/circles", async (c) => {
 });
 
 banner.put("/works/:workId/media-guidance", async (c) => {
-  const workId = z.uuid().safeParse(c.req.param("workId"));
-  if (!workId.success) throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
+  const workId = resourceId("work", c.req.param("workId"));
   await limitUserOperation(c);
   const input = await parseJson(c, bannerMediaGuidanceSchema);
   const authorization = await authorizeBannerSession(c.env, sessionIdentity(c));
   return jsonData(c, await setWorkMediaGuidance(createAccountBannerRuntime(c.env), authorization, {
-    workId: workId.data,
+    workId,
     ...input,
   }));
 });
 
-banner.get("/works/:workId/note", async (c) => {
-  const workId = z.uuid().safeParse(c.req.param("workId"));
-  if (!workId.success) throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
-  const target = { scope: "work", workId: workId.data } as const;
-  const authorization = await authorizeBannerSession(c.env, sessionIdentity(c), target);
-  return jsonData(c, await getNote(createAccountBannerRuntime(c.env), authorization, target));
-});
+for (const scope of ["work", "circle"] as const) {
+  const path = scope === "work" ? "/works/:workId/note" : "/circles/:circleId/note";
+  function noteTarget(c: import("hono").Context<AppEnv>) {
+    return scope === "work"
+      ? { scope, workId: resourceId(scope, c.req.param("workId")) }
+      : { scope, circleId: resourceId(scope, c.req.param("circleId")) };
+  }
 
-banner.put("/works/:workId/note", async (c) => {
-  const workId = z.uuid().safeParse(c.req.param("workId"));
-  if (!workId.success) throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
-  await limitUserOperation(c);
-  const input = await parseJson(c, bannerNoteWriteSchema);
-  const target = { scope: "work", workId: workId.data } as const;
-  const authorization = await authorizeBannerSession(c.env, sessionIdentity(c), target);
-  return jsonData(c, await saveNote(createAccountBannerRuntime(c.env), authorization, target, input));
-});
+  banner.get(path, async (c) => {
+    const target = noteTarget(c);
+    const authorization = await authorizeBannerSession(c.env, sessionIdentity(c), target);
+    return jsonData(c, await getNote(createAccountBannerRuntime(c.env), authorization, target));
+  });
 
-banner.get("/circles/:circleId/note", async (c) => {
-  const circleId = z.uuid().safeParse(c.req.param("circleId"));
-  if (!circleId.success) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
-  const target = { scope: "circle", circleId: circleId.data } as const;
-  const authorization = await authorizeBannerSession(c.env, sessionIdentity(c), target);
-  return jsonData(c, await getNote(createAccountBannerRuntime(c.env), authorization, target));
-});
-
-banner.put("/circles/:circleId/note", async (c) => {
-  const circleId = z.uuid().safeParse(c.req.param("circleId"));
-  if (!circleId.success) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
-  await limitUserOperation(c);
-  const input = await parseJson(c, bannerNoteWriteSchema);
-  const target = { scope: "circle", circleId: circleId.data } as const;
-  const authorization = await authorizeBannerSession(c.env, sessionIdentity(c), target);
-  return jsonData(c, await saveNote(createAccountBannerRuntime(c.env), authorization, target, input));
-});
+  banner.put(path, async (c) => {
+    const target = noteTarget(c);
+    await limitUserOperation(c);
+    const input = await parseJson(c, bannerNoteWriteSchema);
+    const authorization = await authorizeBannerSession(c.env, sessionIdentity(c), target);
+    return jsonData(c, await saveNote(createAccountBannerRuntime(c.env), authorization, target, input));
+  });
+}
 
 banner.get("/banners", async (c) => {
   const authorization = await authorizeBannerSession(c.env, sessionIdentity(c));
-  const parsedWorkId = c.req.query("workId") === undefined
-    ? undefined
-    : z.uuid().safeParse(c.req.query("workId"));
-  if (parsedWorkId !== undefined && !parsedWorkId.success) {
-    throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
-  }
-  return jsonData(c, await listBanners(createAccountBannerRuntime(c.env), authorization, parsedWorkId?.data));
+  const value = c.req.query("workId");
+  const workId = value === undefined ? undefined : resourceId("work", value);
+  return jsonData(c, await listBanners(createAccountBannerRuntime(c.env), authorization, workId));
 });
 
 banner.post("/banners", async (c) => {
   await limitUserOperation(c);
   const authorization = await authorizeBannerSession(c.env, sessionIdentity(c));
   const form = await readBannerFormData(c.req.raw);
-  const workId = z.uuid().safeParse(stringField(form, "workId"));
-  if (!workId.success) throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
+  const workId = resourceId("work", stringField(form, "workId"));
   return jsonData(c, await createWorkBanner(createAccountBannerRuntime(c.env), authorization, {
-    workId: workId.data,
+    workId,
     ...await bannerCreateInputFromForm(form),
   }, flushOptions(c)), 201);
 });
 
 banner.get("/circles/:circleId/banners", async (c) => {
-  const circleId = z.uuid().safeParse(c.req.param("circleId"));
-  if (!circleId.success) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
+  const circleId = resourceId("circle", c.req.param("circleId"));
   const authorization = await authorizeBannerSession(c.env, sessionIdentity(c));
-  return jsonData(c, await listCircleBanners(createAccountBannerRuntime(c.env), authorization, circleId.data));
+  return jsonData(c, await listCircleBanners(createAccountBannerRuntime(c.env), authorization, circleId));
 });
 
 banner.post("/circles/:circleId/banners", async (c) => {
-  const circleId = z.uuid().safeParse(c.req.param("circleId"));
-  if (!circleId.success) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
+  const circleId = resourceId("circle", c.req.param("circleId"));
   await limitUserOperation(c);
   const authorization = await authorizeBannerSession(c.env, sessionIdentity(c));
   const form = await readBannerFormData(c.req.raw);
   return jsonData(c, await createCircleBanner(createAccountBannerRuntime(c.env), authorization, {
-    circleId: circleId.data,
+    circleId,
     ...await bannerCreateInputFromForm(form),
   }, flushOptions(c)), 201);
 });
 
 banner.get("/banners/:bannerId/media/:locale", async (c) => {
-  const bannerId = z.uuid().safeParse(c.req.param("bannerId"));
-  if (!bannerId.success) throw new ApiError(404, "BANNER_NOT_FOUND", "バナーが見つかりません。");
+  const bannerId = resourceId("banner", c.req.param("bannerId"));
   const authorization = await authorizeBannerSession(c.env, sessionIdentity(c));
   const media = await managedMedia(
     createAccountBannerRuntime(c.env),
     authorization,
-    bannerId.data,
+    bannerId,
     c.req.param("locale"),
     c.req.method === "GET" ? c.req.header("Range") ?? null : null,
     c.req.method === "GET" ? c.req.header("If-Range") ?? null : null,
@@ -288,10 +258,14 @@ banner.get("/banners/:bannerId/media/:locale", async (c) => {
   headers.set("Accept-Ranges", "bytes");
   const versionParam = c.req.query("v");
   const cacheablePreview = typeof versionParam === "string" && /^\d{1,16}$/u.test(versionParam);
-  headers.set("Cache-Control", cacheablePreview ? "private, max-age=300" : "private, no-store");
+  headers.set("Cache-Control", cacheablePreview ? "private, max-age=3600" : "private, no-store");
   headers.set("Vary", "Cookie");
   headers.set("Cloudflare-CDN-Cache-Control", "no-store");
   headers.set("X-Content-Type-Options", "nosniff");
+  if (media.status !== 416 && matchesETag(c.req.header("If-None-Match"), media.object.httpEtag)) {
+    await media.object.body.cancel();
+    return new Response(null, { status: 304, headers });
+  }
   if (media.status === 416) {
     headers.set("Content-Range", `bytes */${media.object.size}`);
     headers.set("Content-Length", "0");
@@ -308,8 +282,7 @@ banner.get("/banners/:bannerId/media/:locale", async (c) => {
 });
 
 banner.patch("/banners/:bannerId", async (c) => {
-  const bannerId = z.uuid().safeParse(c.req.param("bannerId"));
-  if (!bannerId.success) throw new ApiError(404, "BANNER_NOT_FOUND", "バナーが見つかりません。");
+  const bannerId = resourceId("banner", c.req.param("bannerId"));
   await limitUserOperation(c);
   const authorization = await authorizeBannerSession(c.env, sessionIdentity(c));
   const form = await readBannerFormData(c.req.raw);
@@ -319,7 +292,7 @@ banner.patch("/banners/:bannerId", async (c) => {
   const startsAt = displayTimeField(form, "startsAt");
   const endsAt = displayTimeField(form, "endsAt");
   return jsonData(c, await updateBanner(createAccountBannerRuntime(c.env), authorization, {
-    bannerId: bannerId.data,
+    bannerId,
     expectedUpdatedAt,
     variants,
     name: nameField(form),
@@ -332,13 +305,12 @@ banner.patch("/banners/:bannerId", async (c) => {
 });
 
 banner.delete("/banners/:bannerId", async (c) => {
-  const bannerId = z.uuid().safeParse(c.req.param("bannerId"));
-  if (!bannerId.success) throw new ApiError(404, "BANNER_NOT_FOUND", "バナーが見つかりません。");
+  const bannerId = resourceId("banner", c.req.param("bannerId"));
   const expectedUpdatedAt = parseExpectedUpdatedAt(c.req.query("expectedUpdatedAt"));
   await limitUserOperation(c);
   const authorization = await authorizeBannerSession(c.env, sessionIdentity(c));
   return jsonData(c, await deleteBanner(createAccountBannerRuntime(c.env), authorization, {
-    bannerId: bannerId.data,
+    bannerId,
     expectedUpdatedAt,
   }, flushOptions(c)));
 });

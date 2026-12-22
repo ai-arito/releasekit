@@ -13,8 +13,17 @@ export function useSessionRevalidation<T>(load: (signal: AbortSignal) => Promise
     pending.current = task; return task;
   }, [key]);
   useEffect(() => {
-    const visible = () => { if (document.visibilityState === 'visible') void refresh(); };
-    const shown = () => { void refresh(); };
+    let lastFocus = -Infinity;
+    let lastPath = "";
+    const visible = () => {
+      if (document.visibilityState !== 'visible' || pending.current) return;
+      const now = performance.now();
+      if (lastPath === location.pathname && now - lastFocus < 15_000) return;
+      lastPath = location.pathname;
+      lastFocus = now;
+      void refresh();
+    };
+    const shown = (event: PageTransitionEvent) => { if (event.persisted) void refresh(); };
     void refresh();
     document.addEventListener('visibilitychange', visible); window.addEventListener('pageshow', shown); window.addEventListener('focus', visible);
     return () => { controller.current?.abort(); pending.current = null; document.removeEventListener('visibilitychange', visible); window.removeEventListener('pageshow', shown); window.removeEventListener('focus', visible); };

@@ -1,20 +1,11 @@
+import { readBuiltVars, sha256Base64Url } from './support/account-worker';
+import { workerModules } from './support/worker-modules';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { expect, test } from '@playwright/test';
-
-function sha256Base64Url(value: string): string {
-  return createHash('sha256').update(value).digest('base64url');
-}
-
-function readBuiltVars(): Record<string, string> {
-  const builtConfig = JSON.parse(
-    readFileSync(path.resolve('dist/releasekit_account/wrangler.json'), 'utf8'),
-  ) as { vars: Record<string, string> };
-  return builtConfig.vars;
-}
 
 test('0071 migration rebuilds service_deletion_notifications for clip, preserves existing rows, and backfills deleted targets', () => {
   const migrationsDir = path.resolve('migrations');
@@ -185,9 +176,8 @@ test('circle.deleted and work.deleted outbox rows include clip, deliver to CLIP 
     workers: [
       {
         name: 'releasekit-account',
-        scriptPath: path.resolve('dist/releasekit_account/index.js'),
-        modules: true,
-        compatibilityDate: '2026-08-08',
+        ...workerModules(),
+        compatibilityDate: '2026-12-01',
         compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
         bindings: {
           ...builtVars,
@@ -233,7 +223,7 @@ test('circle.deleted and work.deleted outbox rows include clip, deliver to CLIP 
         name: 'account-e2e-sister-services',
         scriptPath: path.resolve('tests/e2e/sister-services/worker.js'),
         modules: true,
-        compatibilityDate: '2026-08-08',
+        compatibilityDate: '2026-12-01',
         routes: ['sister-log.internal/*'],
       },
     ],
@@ -511,6 +501,7 @@ test('circle.deleted and work.deleted outbox rows include clip, deliver to CLIP 
     const logRes = await mf.dispatchFetch('https://sister-log.internal/');
     expect(logRes.ok).toBe(true);
     recordedCalls = (await logRes.json()) as typeof recordedCalls;
+    expect(recordedCalls.filter(entry => entry.path === '/flushPublicCachePurges').length).toBeGreaterThanOrEqual(2);
     const deletionCalls = recordedCalls.filter((entry) => entry.path === '/account/deletions');
     expect(deletionCalls).toEqual([]);
   } finally {

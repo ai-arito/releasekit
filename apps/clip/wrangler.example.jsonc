@@ -1,0 +1,102 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "releasekit-clip",
+  "main": "./worker/domain-index.ts",
+  "workers_dev": false,
+  "preview_urls": false,
+  "ratelimits": [
+    { "name": "INGEST_IP_LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } },
+    { "name": "INGEST_CONNECTOR_LIMITER", "namespace_id": "1002", "simple": { "limit": 240, "period": 60 } },
+    { "name": "INGEST_GLOBAL_LIMITER", "namespace_id": "1003", "simple": { "limit": 600, "period": 60 } },
+    { "name": "SYMBOL_UPLOAD_LIMITER", "namespace_id": "1004", "simple": { "limit": 30, "period": 60 } },
+    { "name": "INGEST_SESSION_LIMITER", "namespace_id": "1005", "simple": { "limit": 300, "period": 60 } },
+    { "name": "INGEST_FEEDBACK_LIMITER", "namespace_id": "1006", "simple": { "limit": 30, "period": 60 } }
+  ],
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "routes": [{ "pattern": "clip.releasekit.example.com", "custom_domain": true }],
+  "assets": {
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/*",
+      "!/app-assets/*",
+      "!/llms.txt"
+    ]
+  },
+  // Disable Workers Cache so Static Assets serve at 0 Worker Requests and RPC exports avoid double billing.
+  "cache": { "enabled": false },
+  "exports": {
+    "AccountHubInternalApi": { "type": "worker", "cache": { "enabled": false } }
+  },
+  "vars": {
+    "APP_ORIGIN": "https://clip.releasekit.example.com",
+    "ACCOUNT_ORIGIN": "https://releasekit.app",
+    "REDIRECT_APP_TO_ACCOUNT": "true",
+    "CLIP_DAILY_QUEUE_LIMIT": "6500",
+    "CLIP_PROJECT_DAILY_QUEUE_LIMIT": "3250",
+    "CLIP_DAILY_R2_PUT_LIMIT": "20000",
+    "CLIP_DAILY_STORED_EVENT_LIMIT": "200000",
+    "CLIP_DAILY_CONTAINER_GIB_S_LIMIT": "1080",
+    "CLIP_MONTHLY_CONTAINER_GIB_S_LIMIT": "32400",
+    "CLIP_MAX_SYMBOLS_BYTES": "1288490188",
+    "CLIP_PROJECT_SYMBOLS_MAX_BYTES": "209715200",
+    "CLIP_MAX_EVENTS_BYTES": "643825664",
+    "CLIP_MAX_RAW_BYTES": "209715200",
+    "CLIP_DAILY_FEEDBACK_LIMIT": "2000",
+    "CLIP_PROJECT_DAILY_FEEDBACK_LIMIT": "500"
+  },
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "releasekit-clip",
+    "database_id": "<YOUR_D1_DATABASE_ID>",
+    "migrations_dir": "./database/migrations",
+    "migrations_table": "clip_v2_migrations"
+  }],
+  "r2_buckets": [
+    { "binding": "CLIP_INGEST_RAW", "bucket_name": "releasekit-clip-ingest-raw" },
+    { "binding": "CLIP_EVENTS", "bucket_name": "releasekit-clip-events" },
+    { "binding": "CLIP_SYMBOLS", "bucket_name": "releasekit-clip-symbols" }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "CLIP_INGEST_QUEUE", "queue": "releasekit-clip-ingest" }
+    ],
+    "consumers": [
+      {
+        "queue": "releasekit-clip-ingest",
+        "max_batch_size": 25,
+        "max_batch_timeout": 5,
+        "max_retries": 1,
+        "max_concurrency": 2,
+        "dead_letter_queue": "releasekit-clip-ingest-dlq"
+      }
+    ]
+  },
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "analytics_engine_datasets": [
+    { "binding": "CLIP_METRICS", "dataset": "releasekit_metrics" }
+  ],
+  "containers": [
+    {
+      "class_name": "SymbolicatorContainer",
+      "image": "./containers/symbolicator/Dockerfile",
+      "max_instances": 1,
+      "instance_type": "basic"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "SYMBOLICATOR", "class_name": "SymbolicatorContainer" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SymbolicatorContainer"] }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 0.01 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.002 }
+  }
+}

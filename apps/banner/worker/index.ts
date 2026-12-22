@@ -1,6 +1,9 @@
+import { clearPublicWorkCache } from "./core/account";
 import * as Sentry from "@sentry/cloudflare";
-import { deletePendingMedia } from "./core/banners";
-import { queueLegacyWorkLanguagePurges, reconcileWorkLanguageCacheReceipts } from "./core/work-languages";
+import {
+  deletePendingMedia, drainLegacyBannerCacheMutations, now,
+  queueLegacyWorkLanguagePurges, reconcileWorkLanguageCacheReceipts,
+} from "@service-arito/banner-core/worker";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { handleLogsetEdgeRequest, tryServeBannerStaticDoc } from "./edge-logset";
 import {
@@ -9,22 +12,13 @@ import {
   type UnifiedEdgeFlushResult,
 } from "./edge-purge";
 import { Hono } from "hono";
-import { getCookie } from "hono/cookie";
-import { bodyLimit } from "hono/body-limit";
 import { secureHeaders } from "hono/secure-headers";
-import { THEME_COLORS, type Theme } from "@service-arito/brand";
-import { now } from "./core/crypto";
-import { ApiError, errorResponse, requireSameOrigin } from "./core/http";
+import { ApiError, errorResponse } from "./core/http";
 import { normalizePublicCacheRequest } from "./core/public-cache";
 import { limitPublicRequest } from "./core/rate-limit";
-import authRoutes from "./routes/auth";
-import bannerRoutes from "./routes/banners";
-import sharedRoutes from './routes/shared';
 import publicRoutes, { mediaRoutes, PUBLIC_SECURITY_HEADERS } from "./routes/public";
 import { sanitizeSentryBreadcrumb, sanitizeSentryEvent, CLIP_TELEMETRY } from "../shared/tracking";
 import type { AppEnv, Bindings } from "./types";
-
-export { AccountHubInternalApi } from "./internal/account-hub";
 
 const app = new Hono<AppEnv>();
 const PUBLIC_MEDIA_PATH_PREFIX = "/public/v2/media/";
@@ -80,7 +74,7 @@ app.use("*", async (c, next) => {
 
 app.use("/public/*", async (c, next) => {
   try {
-    await limitPublicRequest(c.env, c.req.raw);
+    if (c.req.method !== "OPTIONS") await limitPublicRequest(c.env, c.req.raw);
   } catch (error) {
     if (error instanceof ApiError && error.code === "RATE_LIMITED") c.header("Retry-After", "60");
     throw error;
@@ -93,19 +87,6 @@ app.use("/api/*", async (c, next) => {
   c.header("Cloudflare-CDN-Cache-Control", "no-store");
   await next();
 });
-app.use("/api/*", bodyLimit({
-  maxSize: 6 * 1024 * 1024,
-  onError: (c) => {
-    const maxMegabytes = Math.floor(Number.parseInt(c.env.MAX_MEDIA_BYTES, 10) / 1024 / 1024);
-    throw new ApiError(
-      413,
-      "PAYLOAD_TOO_LARGE",
-      `ファイルが大きすぎます。画像または動画はファイル1つあたり${maxMegabytes}MB以下にしてください。`,
-    );
-  },
-}));
-app.use("/api/*", requireSameOrigin);
-
 app.get("/api/health", (c) => c.json({ status: "ok", service: "banner.arito" }));
 
 function redirectToAccount(c: import("hono").Context<AppEnv>, targetPath: string): Response {
@@ -115,39 +96,8 @@ function redirectToAccount(c: import("hono").Context<AppEnv>, targetPath: string
   return c.redirect(`${c.env.ACCOUNT_ORIGIN}${targetPath}${search}`, 302);
 }
 
-app.get("/", (c) => {
-  if (c.env.REDIRECT_APP_TO_ACCOUNT === "true") {
-    return redirectToAccount(c, "/app/banners");
-  }
-  c.header("Cache-Control", "no-store");
-  c.header("Cloudflare-CDN-Cache-Control", "no-store");
-  return c.redirect("/app", 302);
-});
-app.all("/index.html", (c) => {
-  if (c.env.REDIRECT_APP_TO_ACCOUNT === "true") {
-    return redirectToAccount(c, "/app/banners");
-  }
-  c.header("Cache-Control", "no-store");
-  c.header("Cloudflare-CDN-Cache-Control", "no-store");
-  return c.redirect("/app", 302);
-});
-
-app.all("/app", (c, next) => {
-  if ((c.req.method === "GET" || c.req.method === "HEAD") && c.env.REDIRECT_APP_TO_ACCOUNT === "true") {
-    return redirectToAccount(c, "/app/banners");
-  }
-  return next();
-});
-
-app.all("/app/*", (c, next) => {
-  if ((c.req.method === "GET" || c.req.method === "HEAD") && c.env.REDIRECT_APP_TO_ACCOUNT === "true") {
-    return redirectToAccount(c, "/app/banners");
-  }
-  return next();
-});
-app.route("/api/v1/auth", authRoutes);
-app.route('/api/v1/shared', sharedRoutes);
-app.route("/api/v1", bannerRoutes);
+app.on("GET", ["/", "/login", "/app", "/app/*"], (c) => redirectToAccount(c, "/app/banners"));
+app.all("/index.html", (c) => redirectToAccount(c, "/app/banners"));
 app.route("/public/v1", publicRoutes);
 app.route("/public/v2", mediaRoutes);
 
@@ -177,31 +127,11 @@ app.notFound(async (c) => {
   const headers = new Headers(asset.headers);
   const type = asset.headers.get("Content-Type");
   if (type?.startsWith("text/") && !/;\s*charset=/iu.test(type)) headers.set("Content-Type", `${type}; charset=utf-8`);
-  const response = new Response(asset.body, {
+  return new Response(asset.body, {
     status: asset.status,
     statusText: asset.statusText,
     headers,
   });
-  if (!response.headers.get("Content-Type")?.toLowerCase().includes("text/html")) return response;
-  const rawTheme = getCookie(c, "banner_theme");
-  const cookieTheme: Theme | null = rawTheme === "dark" || rawTheme === "light" || rawTheme === "system" ? rawTheme : null;
-  const theme: Theme = cookieTheme ?? "system";
-  response.headers.delete("ETag");
-  response.headers.set("Cache-Control", "private, no-cache");
-  response.headers.set("Cloudflare-CDN-Cache-Control", "no-store");
-  return new HTMLRewriter()
-    .on("html", {
-      element(element) {
-        element.setAttribute("data-theme", theme);
-        if (cookieTheme !== null) element.setAttribute("data-theme-source", "server");
-      },
-    })
-    .on('meta[name="theme-color"]', {
-      element(element) {
-        if (theme !== "system") element.setAttribute("content", THEME_COLORS[theme]);
-      },
-    })
-    .transform(response);
 });
 
 app.onError((error, c) => errorResponse(c, error));
@@ -238,13 +168,13 @@ export default class BannerWorker extends WorkerEntrypoint<Bindings> {
 
   purgeTags(tags: string[]): Promise<CachePurgeResult> {
     if (!this.ctx.cache) throw new Error("Workers Cache is not enabled for BannerWorker.");
+    clearPublicWorkCache();
     return this.ctx.cache.purge({ tags });
   }
 
   flushPublicCachePurges(): Promise<UnifiedEdgeFlushResult> {
     if (!this.ctx.cache) throw new Error("Workers Cache is not enabled for BannerWorker.");
-    const cache = this.ctx.cache;
-    return flushUnifiedEdgeCachePurges(this.env.DB, this.env.LOGSET_DB, (tags) => cache.purge({ tags }));
+    return flushUnifiedEdgeCachePurges(this.env.DB, this.env.LOGSET_DB, (tags) => this.purgeTags(tags));
   }
 
   override async scheduled(controller: ScheduledController): Promise<void> {
@@ -252,7 +182,7 @@ export default class BannerWorker extends WorkerEntrypoint<Bindings> {
   }
 }
 
-const managementHandler = {
+const edgeHandler = {
   fetch: async (request: Request, env: Bindings, ctx: ExecutionContext) => app.fetch(request, env, ctx),
   scheduled: (_controller: ScheduledController, env: Bindings, ctx: ExecutionContext) => cleanup(env, ctx),
 } satisfies ExportedHandler<Bindings>;
@@ -273,16 +203,20 @@ const sentryHandler = Sentry.withSentry(() => ({
   beforeBreadcrumb(breadcrumb) {
     return sanitizeSentryBreadcrumb(breadcrumb);
   },
-}), managementHandler);
+}), edgeHandler);
 
 async function cleanup(env: Bindings, ctx: ExecutionContext): Promise<void> {
-  await queueLegacyWorkLanguagePurges(env);
+  await queueLegacyWorkLanguagePurges(env.DB);
+  await drainLegacyBannerCacheMutations(env.DB);
   if (ctx.cache) {
     const cache = ctx.cache;
-    await flushUnifiedEdgeCachePurgesOnSchedule(env.DB, env.LOGSET_DB, (tags) => cache.purge({ tags }));
+    await flushUnifiedEdgeCachePurgesOnSchedule(env.DB, env.LOGSET_DB, (tags) => {
+      clearPublicWorkCache();
+      return cache.purge({ tags });
+    });
   }
-  await reconcileWorkLanguageCacheReceipts(env);
-  await deletePendingMedia(env);
+  await reconcileWorkLanguageCacheReceipts(env.DB);
+  await deletePendingMedia({ db: env.DB, media: env.MEDIA });
   const current = now();
   const databaseCleanup = await env.DB.batch([
     env.DB.prepare("DELETE FROM sso_flows WHERE expires_at <= ?").bind(current),

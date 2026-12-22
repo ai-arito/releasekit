@@ -151,11 +151,11 @@ export async function circleApiMcpUsage(
   period = apiMcpUsagePeriod(),
   access?: CircleApiMcpUsageAccess,
 ): Promise<CircleApiMcpUsage> {
-  const [entitlement, rows, integrationRows, integrationPerms, integrationWorks] = await Promise.all([
+  const results = await db.batch([
     db.prepare(
       `SELECT monthly_api_mcp_request_limit
        FROM circle_entitlements WHERE circle_id = ?`,
-    ).bind(circleId).first<{ monthly_api_mcp_request_limit: number | null }>(),
+    ).bind(circleId),
     db.prepare(
       `SELECT
          usage.actor_kind,
@@ -172,42 +172,40 @@ export async function circleApiMcpUsage(
        WHERE usage.circle_id = ? AND usage.period = ?
        GROUP BY usage.actor_kind, usage.actor_id, actor_name
        ORDER BY total_count DESC, actor_name COLLATE NOCASE`,
-    ).bind(circleId, period).all<{
-      actor_kind: ApiMcpUsageActorKind;
-      actor_id: string;
-      actor_name: string;
-      api_count: number;
-      mcp_count: number;
-      total_count: number;
-    }>(),
-    access
-      ? db.prepare("SELECT id FROM circle_integrations WHERE circle_id = ?").bind(circleId).all<{ id: string }>()
-      : Promise.resolve(null),
-    access
-      ? db.prepare(
+    ).bind(circleId, period),
+    ...(access ? [
+      db.prepare("SELECT id FROM circle_integrations WHERE circle_id = ?").bind(circleId),
+      db.prepare(
         `SELECT p.integration_id, p.permission
          FROM circle_integration_permissions p
          JOIN circle_integrations i ON i.id = p.integration_id
          WHERE i.circle_id = ?`,
-      ).bind(circleId).all<{ integration_id: string; permission: Permission }>()
-      : Promise.resolve(null),
-    access
-      ? db.prepare(
+      ).bind(circleId),
+      db.prepare(
         `SELECT w.integration_id, w.work_id
          FROM circle_integration_works w
          JOIN circle_integrations i ON i.id = w.integration_id
          WHERE i.circle_id = ?`,
-      ).bind(circleId).all<{ integration_id: string; work_id: string }>()
-      : Promise.resolve(null),
+      ).bind(circleId),
+    ] : []),
   ]);
+  const entitlement = (results[0]!.results as { monthly_api_mcp_request_limit: number | null }[])[0];
+  const rows = results[1]!.results as {
+    actor_kind: ApiMcpUsageActorKind;
+    actor_id: string;
+    actor_name: string;
+    api_count: number;
+    mcp_count: number;
+    total_count: number;
+  }[];
   if (!entitlement) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
-  const current = rows.results.reduce((total, row) => total + row.total_count, 0);
+  const current = rows.reduce((total, row) => total + row.total_count, 0);
   if (!access) {
     return {
       period,
       current,
       limit: entitlement.monthly_api_mcp_request_limit,
-      actors: rows.results.map((row) => ({
+      actors: rows.map((row) => ({
         actorKind: row.actor_kind,
         actorId: row.actor_id,
         name: row.actor_name,
@@ -219,12 +217,12 @@ export async function circleApiMcpUsage(
   }
 
   const visibleIntegrationIds = new Set<string>();
-  const existingIntegrationIds = new Set((integrationRows?.results ?? []).map((r) => r.id));
+  const existingIntegrationIds = new Set((results[2]!.results as { id: string }[]).map((r) => r.id));
   for (const id of existingIntegrationIds) {
-    const perms = (integrationPerms?.results ?? [])
+    const perms = (results[3]!.results as { integration_id: string; permission: Permission }[])
       .filter((p) => p.integration_id === id)
       .map((p) => p.permission);
-    const works = (integrationWorks?.results ?? [])
+    const works = (results[4]!.results as { integration_id: string; work_id: string }[])
       .filter((w) => w.integration_id === id)
       .map((w) => w.work_id);
     if (access.allowedPermissions && perms.some((perm) => !access.allowedPermissions!.has(perm))) {
@@ -243,7 +241,7 @@ export async function circleApiMcpUsage(
   let aggregatedUserMcp = 0;
   let aggregatedUserTotal = 0;
 
-  for (const row of rows.results) {
+  for (const row of rows) {
     if (row.actor_kind === "user") {
       if (access.allowedWorkIds !== null) continue;
       if (access.canViewMembers) {

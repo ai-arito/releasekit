@@ -1,6 +1,4 @@
-import { Heading } from '@astryxdesign/core/Heading';
 import { IconButton } from './primitives.js';
-import { Spinner } from '@astryxdesign/core/Spinner';
 import {
   useCallback,
   useEffect,
@@ -47,120 +45,11 @@ function writeCollapsed(value: boolean): void {
   }
 }
 
-export type AppShellSkeletonBodyVariant =
-  | "list"
-  | "grid"
-  | "detail"
-  | "form"
-  | "spinner";
+export type AppShellSkeletonProps = Pick<AppShellProps,
+  "service" | "tabs" | "mobileTabs" | "mobileEnd" | "contentWidth"
+> & { label: string };
 
-/** `AppShellSkeleton` に渡せるのは、読み込み前から決まっている枠の部品だけ。 */
-export type AppShellSkeletonProps = Pick<
-  AppShellProps,
-  | "service"
-  | "services"
-  | "mobileServices"
-  | "tabs"
-  | "mobileTabs"
-  | "brand"
-  | "brandHref"
-  | "onBrandClick"
-  | "mobileBrand"
-  | "defaultCollapsed"
-  | "autoCollapseSidebar"
-  | "productLabel"
-  | "navigationLabel"
-  | "mainClassName"
-  | "contentWidth"
-  | "breadcrumb"
-  | "mobileEnd"
-  | "headerEnd"
-> & {
-  /** 読み上げ用の状態名。画面には出さない。 */
-  label?: string;
-  /**
-   * 本文の見出し。文字を渡すとその見出しを、省略すると同じ高さの見出しの枠を出す。
-   * null は見出しを出さない（読み込み後の最初の表示も見出しのない画面のとき）。
-   */
-  title?: string | null;
-  /**
-   * サイドバー下部。`SidebarFooter` に `accountMenu={<AccountMenuSkeleton />}` を渡したものを置くと、読み込み後と同じ大きさになる。
-   * 省略すると、サポート・アカウント・規約の行と同じ大きさの枠を出す。
-   */
-  footer?: ReactNode;
-  /**
-   * 本文領域の共通スケルトン形状。
-   * - "list": 一覧・テーブル向け行スケルトン（既定）
-   * - "grid": バナー等のカードグリッド向け
-   * - "detail": 概要・詳細向け
-   * - "form": 設定フォーム向け
-   * - "spinner": 従来の最小スピナー（特殊画面向け）
-   */
-  bodyVariant?: AppShellSkeletonBodyVariant;
-  /** list / grid / form で描画する仮行数・カード数（既定: list=5, grid=6, form=4） */
-  rows?: number;
-  /** サービス固有のスケルトン本文を直接差し込む場合に使用（指定時は bodyVariant より優先） */
-  body?: ReactNode;
-};
-
-function renderSkeletonBody(variant: AppShellSkeletonBodyVariant, rows?: number): ReactNode {
-  if (variant === "grid") {
-    const count = Math.max(1, rows ?? 6);
-    return (
-      <div className="skel-grid" aria-hidden="true">
-        {Array.from({ length: count }, (_, index) => (
-          <Skeleton key={index} variant="card" />
-        ))}
-      </div>
-    );
-  }
-  if (variant === "detail") {
-    return (
-      <div className="skel-stack" aria-hidden="true">
-        <Skeleton variant="card" height={140} />
-        <div className="grid-2">
-          <Skeleton variant="card" />
-          <Skeleton variant="card" />
-        </div>
-      </div>
-    );
-  }
-  if (variant === "form") {
-    const count = Math.max(1, rows ?? 4);
-    return (
-      <div className="panel panel__body skel-stack" aria-hidden="true">
-        {Array.from({ length: count }, (_, index) => (
-          <div key={index} className="field">
-            <Skeleton variant="text" width="6em" />
-            <Skeleton variant="block" />
-          </div>
-        ))}
-      </div>
-    );
-  }
-  const count = Math.max(1, rows ?? 5);
-  return (
-    <div className="skel-stack" aria-hidden="true">
-      {Array.from({ length: count }, (_, index) => (
-        <Skeleton key={index} variant="row" />
-      ))}
-    </div>
-  );
-}
-
-/**
- * アカウントや作業対象が届く前に出す、AppShell と同じ枠組み（サイドバー・上部バー・見出し・本文の位置）。
- * 届いたら同じ props で AppShell に置き換えると、ナビゲーションと作業対象の中身が入るだけで、本文の位置は変わらない。
- */
-export function AppShellSkeleton({
-  label = "読み込み中",
-  title,
-  footer,
-  bodyVariant = "list",
-  rows,
-  body,
-  ...shell
-}: AppShellSkeletonProps) {
+export function AppShellSkeleton({ label, ...shell }: AppShellSkeletonProps) {
   return (
     <AppShell
       {...shell}
@@ -177,33 +66,14 @@ export function AppShellSkeleton({
           </span>
         </div>
       }
-      footer={footer ?? <SidebarFooterSkeleton />}
+      footer={<SidebarFooterSkeleton />}
     >
-      {title !== null && (
-        <div className="page-head">
-          <div className="page-head__title">
-            {title === undefined
-              ? <Heading level={1} aria-hidden="true"><span className="skel skel--heading">{"\u00a0"}</span></Heading>
-              : <Heading level={1}>{title}</Heading>}
-          </div>
+      <div role="status" aria-busy="true">
+        <span className="vh">{label}</span>
+        <div className="skel-stack" aria-hidden="true">
+          {Array.from({ length: 5 }, (_, index) => <Skeleton key={index} variant="row" />)}
         </div>
-      )}
-      {body !== undefined ? (
-        <div role="status" aria-busy="true">
-          <span className="vh">{label}</span>
-          <div aria-hidden="true">{body}</div>
-        </div>
-      ) : bodyVariant === "spinner" ? (
-        <div className="shell-loading" role="status" aria-busy="true">
-          <Spinner className="spinner" aria-hidden="true" />
-          <span className="vh">{label}</span>
-        </div>
-      ) : (
-        <div role="status" aria-busy="true">
-          <span className="vh">{label}</span>
-          {renderSkeletonBody(bodyVariant, rows)}
-        </div>
-      )}
+      </div>
     </AppShell>
   );
 }
@@ -247,10 +117,7 @@ export type AppShellProps = {
   service: ServiceId;
   navigation: ReactNode;
   children: ReactNode;
-  /** Optional legacy rail slot. Unified sidebar uses `tabs` (`WorkTabs variant="sidebar"`). */
-  services?: ReactNode;
-  /** Optional mobile bottom service bar fallback when `mobileTabs` is not provided. */
-  mobileServices?: ReactNode;
+  mobileNavigation?: ReactNode;
   /** Unified sidebar service list (`WorkTabs variant="sidebar"` with optional inline sub-navigation). */
   tabs?: ReactNode;
   /** Optional supplementary navigation rendered between `tabs` and `SidebarFooter` in desktop sidebar and mobile drawer. */
@@ -265,12 +132,10 @@ export type AppShellProps = {
   mobileEnd?: ReactNode;
   /** Optional right-side desktop topbar controls after the search button. */
   headerEnd?: ReactNode;
-  brand?: ReactNode;
   /** 左上ロゴ・モバイルヘッダロゴの遷移先（既定 "/app"）。 */
   brandHref?: string;
   /** 左上ロゴクリック時のカスタムハンドラ（SPA ルーター遷移向け）。 */
   onBrandClick?: MouseEventHandler<HTMLAnchorElement>;
-  mobileBrand?: ReactNode;
   /** Overrides the displayed brand label and document title suffix when omitted from the standard `ServiceId` catalog. */
   productLabel?: string;
   routeKey?: string;
@@ -279,8 +144,6 @@ export type AppShellProps = {
   breadcrumb?: ReactNode;
   /** Canvas width profile: `"wide"` (1440px centered) for lists/grids, `"narrow"` (960px centered) for forms/settings. */
   contentWidth?: "wide" | "narrow";
-  /** Allow collapsing the desktop sidebar to 60px mini icon bar (`[` shortcut). Defaults to true. */
-  collapsible?: boolean;
   /** Initial desktop sidebar collapse state when no `localStorage["arito:sidebar-collapsed"]` value is saved. */
   defaultCollapsed?: boolean;
   /**
@@ -292,8 +155,6 @@ export type AppShellProps = {
    */
   autoCollapseSidebar?: boolean;
   navigationLabel?: string;
-  mainClassName?: string;
-  contextBar?: ReactNode;
   /** Opens the command palette. Given, the desktop topbar shows the search control and the drawer a search row. */
   onSearch?: () => void;
   /** 読み込み中の枠（AppShellSkeleton が使う）。上部バー・サイドバー・下部導線を操作できなくする。 */
@@ -301,10 +162,9 @@ export type AppShellProps = {
 };
 export function AppShell({
   service,
-  navigation,
+  navigation: desktopNavigation,
+  mobileNavigation,
   children,
-  services,
-  mobileServices,
   tabs,
   extraNav,
   mobileTabs,
@@ -312,21 +172,16 @@ export function AppShell({
   footer,
   mobileEnd,
   headerEnd,
-  brand,
   brandHref = "/app",
   onBrandClick,
-  mobileBrand,
   productLabel,
   routeKey,
   title,
   breadcrumb,
   contentWidth = "wide",
-  collapsible = true,
   defaultCollapsed = false,
   autoCollapseSidebar = false,
   navigationLabel = "メインメニュー",
-  mainClassName,
-  contextBar,
   onSearch,
   pending = false,
 }: AppShellProps) {
@@ -372,7 +227,7 @@ export function AppShell({
 
   // `[` toggles sidebar collapse on desktop when not typing in a field or dialog.
   useEffect(() => {
-    if (!collapsible || mobile) return;
+    if (mobile) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "[" || event.metaKey || event.ctrlKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
@@ -389,13 +244,13 @@ export function AppShell({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [collapsible, mobile, toggleCollapsed]);
+  }, [mobile, toggleCollapsed]);
 
   // サービスの行き先は権限が届くまで決まらないので、読み込み中は導線とサイドバー下部を操作できなくする。
   useLayoutEffect(() => {
     if (!pending) return;
     const nodes = [
-      ...(rootRef.current?.querySelectorAll<HTMLElement>(".sidebar, .topbar__end, .mhead__end, .wtabs--mobile, .mnav") ?? []),
+      ...(rootRef.current?.querySelectorAll<HTMLElement>(".sidebar, .topbar__end, .mhead__end, .wtabs--mobile") ?? []),
     ];
     for (const node of nodes) {
       node.inert = true;
@@ -407,7 +262,7 @@ export function AppShell({
         node.removeAttribute("aria-disabled");
       }
     };
-  }, [pending, services, mobileServices, tabs, mobileTabs]);
+  }, [pending, tabs, mobileTabs]);
 
   useEffect(() => {
     const media = window.matchMedia(MOBILE_SHELL_QUERY);
@@ -446,15 +301,16 @@ export function AppShell({
     return () => cancelAnimationFrame(frame);
   }, [routeKey, service, title, productLabel, dismissSeenToasts]);
 
-  const mark = brand ?? <Brand service={service} label={productLabel} href={brandHref} onClick={onBrandClick} />;
-  const compactMark = mobileBrand ?? <Brand service={service} label={productLabel} compact href={brandHref} onClick={onBrandClick} />;
+  const mark = <Brand service={service} label={productLabel} href={brandHref} onClick={onBrandClick} />;
+  const compactMark = <Brand service={service} label={productLabel} compact href={brandHref} onClick={onBrandClick} />;
   const effectiveCollapsed = isAutoCollapsed
     ? (autoCollapseOverride.active && autoCollapseOverride.collapsed !== null
       ? autoCollapseOverride.collapsed
       : true)
     : collapsed;
-  const desktopCollapsed = collapsible && !mobile && effectiveCollapsed;
-  const bottomBar = mobileTabs ?? mobileServices;
+  const desktopCollapsed = !mobile && effectiveCollapsed;
+  const drawer = mobile && mobileNavigation !== undefined;
+  const navigation = drawer ? mobileNavigation : desktopNavigation;
 
   const sidebar = (
     <aside
@@ -500,7 +356,6 @@ export function AppShell({
         }
       }}
     >
-      {services}
       <div className="navpanel">
         <div className="navpanel__top">
           {mark}
@@ -516,7 +371,7 @@ export function AppShell({
         </div>
         {workspace}
         <div className="navpanel__body">
-          {tabs}
+          {!drawer && tabs}
           {navigation && (
             <nav className="nav" aria-label={navigationLabel}>
               {navigation}
@@ -586,47 +441,43 @@ export function AppShell({
               <span className="mhead__title">{title}</span>
             </>
           ) : (
-            <span className="mhead__title">{mobileBrand ?? mark}</span>
+            <span className="mhead__title">{mark}</span>
           )}
           <div className="mhead__end">
             {mobileEnd}
           </div>
         </header>
-        {contextBar ?? (
-          <header className="topbar">
-            <div className="topbar__start">
-              {collapsible && (
-                <IconButton
-                  label={desktopCollapsed ? "サイドバーを展開" : "サイドバーを折りたたむ"}
-                  title={desktopCollapsed ? "サイドバーを展開 ([)" : "サイドバーを折りたたむ ([)"}
-                  type="button"
-                  className="icon-btn topbar__toggle"
-                  aria-expanded={!desktopCollapsed}
-                  aria-controls={sidebarId}
-                  onClick={toggleCollapsed}
-                >
-                  <SidebarSimple size={18} aria-hidden="true" />
-                </IconButton>
-              )}
-              <nav className="topbar__crumb" aria-label="パンくず">
-                {breadcrumb ?? (title ? <span className="topbar__title" aria-current="page">{title}</span> : null)}
-              </nav>
-            </div>
-            <div className="topbar__end">
-              {onSearch && <SearchButton variant="compact" onClick={onSearch} />}
-              {headerEnd}
-            </div>
-          </header>
-        )}
+        <header className="topbar">
+          <div className="topbar__start">
+            <IconButton
+              label={desktopCollapsed ? "サイドバーを展開" : "サイドバーを折りたたむ"}
+              title={desktopCollapsed ? "サイドバーを展開 ([)" : "サイドバーを折りたたむ ([)"}
+              type="button"
+              className="icon-btn topbar__toggle"
+              aria-expanded={!desktopCollapsed}
+              aria-controls={sidebarId}
+              onClick={toggleCollapsed}
+            >
+              <SidebarSimple size={18} aria-hidden="true" />
+            </IconButton>
+            <nav className="topbar__crumb" aria-label="パンくず">
+              {breadcrumb ?? (title ? <span className="topbar__title" aria-current="page">{title}</span> : null)}
+            </nav>
+          </div>
+          <div className="topbar__end">
+            {onSearch && <SearchButton variant="compact" onClick={onSearch} />}
+            {headerEnd}
+          </div>
+        </header>
         <main
           ref={mainRef}
           id={mainId}
           tabIndex={-1}
-          className={`main main--${contentWidth}${mainClassName ? ` ${mainClassName}` : ""}`}
+          className={`main main--${contentWidth}`}
         >
           <div className="main__inner">{children}</div>
         </main>
-        {bottomBar}
+        {mobileTabs}
       </div>
     </div>
   );

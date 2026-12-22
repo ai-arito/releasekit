@@ -19,7 +19,7 @@ import { LogsetApiError } from "./http";
 import type { LogsetAuthorizationContext, LogsetRuntime } from "./runtime";
 
 const outputIdInput = z.object({ outputId: z.uuid().describe("更新履歴出力ID") }).strict();
-const entryInput = z.object({ ...entryInputSchema.shape }).strict();
+const entryIdInput = z.object({ entryId: z.uuid().describe("更新履歴ID") }).strict();
 
 export const CHANGELOG_TOOL_INPUT_SCHEMAS = {
   list_changelog_outputs: z.object({}).strict(),
@@ -29,12 +29,9 @@ export const CHANGELOG_TOOL_INPUT_SCHEMAS = {
   }).strict(),
   delete_changelog_output: outputIdInput,
   list_changelog_entries: outputIdInput.extend({ offset: z.number().int().min(0).default(0) }),
-  create_changelog_entry: outputIdInput.extend(entryInput.shape),
-  update_changelog_entry: z.object({
-    entryId: z.uuid().describe("更新履歴ID"),
-    ...entryInput.shape,
-  }).strict(),
-  delete_changelog_entry: z.object({ entryId: z.uuid().describe("更新履歴ID") }).strict(),
+  create_changelog_entry: outputIdInput.extend(entryInputSchema.shape),
+  update_changelog_entry: entryIdInput.extend(entryInputSchema.shape),
+  delete_changelog_entry: entryIdInput,
 } satisfies Record<ChangelogToolName, z.ZodType>;
 
 export function logsetToolCatalog() {
@@ -70,15 +67,8 @@ export async function executeChangelogTool(
     return listOutputs(runtime, authorization);
   }
   if (name === "configure_changelog_output") {
-    const input = parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.configure_changelog_output, rawInput);
-    return saveOutputSettings(runtime, authorization, {
-      workId: input.workId,
-      settings: {
-        updateTypes: input.updateTypes,
-        ...(input.hiddenPublicUpdateTypes !== undefined ? { hiddenPublicUpdateTypes: input.hiddenPublicUpdateTypes } : {}),
-        optionalFields: input.optionalFields,
-      },
-    });
+    const { workId, ...settings } = parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.configure_changelog_output, rawInput);
+    return saveOutputSettings(runtime, authorization, { workId, settings });
   }
   if (name === "delete_changelog_output") {
     const input = parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.delete_changelog_output, rawInput);
@@ -89,18 +79,12 @@ export async function executeChangelogTool(
     return getOutput(runtime, authorization, input.outputId, input.offset);
   }
   if (name === "create_changelog_entry") {
-    return createEntry(
-      runtime,
-      authorization,
-      parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.create_changelog_entry, rawInput),
-    );
+    const input = parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.create_changelog_entry, rawInput);
+    return createEntry(runtime, authorization, input);
   }
   if (name === "update_changelog_entry") {
-    return updateEntry(
-      runtime,
-      authorization,
-      parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.update_changelog_entry, rawInput),
-    );
+    const input = parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.update_changelog_entry, rawInput);
+    return updateEntry(runtime, authorization, input);
   }
   const input = parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.delete_changelog_entry, rawInput);
   return deleteEntry(runtime, authorization, input.entryId);

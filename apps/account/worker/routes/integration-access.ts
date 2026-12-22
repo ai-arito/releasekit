@@ -1,11 +1,12 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
   ACCOUNT_TOOL_NAMES,
   type AccountToolName,
 } from "../../shared/account-tools";
+import { authorizeCircle, authorizedIntegrationUserId, requireAllowedWork } from "../core/account-tools";
+import { serveMediaObject } from "../core/media";
 import { externalToolCatalog } from "../core/external-tool-catalog";
-import { loadHubToolCatalog } from "../core/hub-tools";
 import { executeExternalAccountTool, executeExternalHubTool } from "../core/external-tool-execution";
 import { parseInternalNavConfig } from "../core/internal-nav";
 import { recordIntegrationClientUse } from "../core/oauth-grants";
@@ -22,46 +23,43 @@ import type { Theme } from "../../shared/theme";
 import type { AppEnv } from "../types";
 
 const integrationAccess = new Hono<AppEnv>();
-const toolCatalogCacheKey = new Request("https://account-catalog.internal/v5/latest", { method: "GET" });
+type CatalogResponse = { body: string; version: string; etag: string; cacheable: boolean };
+let cachedCatalog: CatalogResponse | undefined;
+
+async function integrationCatalog(env: AppEnv["Bindings"]): Promise<CatalogResponse> {
+  if (cachedCatalog) return cachedCatalog;
+  const data = await externalToolCatalog(env, "integration_api");
+  const version = data.catalogVersion;
+  const catalog = {
+    body: JSON.stringify({ data }),
+    version,
+    etag: `"${version}"`,
+    cacheable: !data.unavailableServices?.length,
+  };
+  if (catalog.cacheable) cachedCatalog = catalog;
+  return catalog;
+}
 
 integrationAccess.get("/tools/list", async (c) => {
   await enforceBindingRateLimit(
     c.env.AUTH_IP_LIMITER,
     `integration-tools-list:${requestNetworkKey(c.req.raw)}`,
   );
-  const cache = await caches.open("account:integration-tool-catalog:v5");
-  let response = await cache.match(toolCatalogCacheKey);
-  if (!response) {
-    const services = await loadHubToolCatalog(c.env);
-    const serviceCatalog = await externalToolCatalog(services.tools, services.unavailableServices);
-    response = jsonData(c, serviceCatalog);
-    response.headers.set("Cache-Control", services.unavailableServices.length ? "no-store" : "public, max-age=60");
-    response.headers.set("X-Account-Catalog-Version", serviceCatalog.catalogVersion);
-    if (!services.unavailableServices.length) c.executionCtx.waitUntil(cache.put(toolCatalogCacheKey, response.clone()));
+  const { body, version, etag, cacheable } = await integrationCatalog(c.env);
+  const headers = new Headers({
+    ETag: etag,
+    "Cache-Control": cacheable ? "public, max-age=0, must-revalidate" : "no-store",
+    "Cloudflare-CDN-Cache-Control": "no-store",
+    "X-Account-Catalog-Version": version,
+  });
+  if (cacheable && c.req.header("If-None-Match") === etag) {
+    return new Response(null, { status: 304, headers });
   }
-  const catalogVersion = response.headers.get("X-Account-Catalog-Version");
-  if (!catalogVersion) throw new ApiError(503, "CATALOG_CACHE_INVALID", "ツール一覧を確認できませんでした。");
-  const etag = `"${catalogVersion}"`;
-  if (response.headers.get("Cache-Control") !== "no-store" && c.req.header("If-None-Match") === etag) {
-    return new Response(null, {
-      status: 304,
-      headers: {
-        ETag: etag,
-        "Cache-Control": "public, max-age=0, must-revalidate",
-        "Cloudflare-CDN-Cache-Control": "no-store",
-        "X-Account-Catalog-Version": catalogVersion,
-      },
-    });
-  }
-  const headers = new Headers(response.headers);
-  headers.set("ETag", etag);
-  headers.set("Cache-Control", response.headers.get("Cache-Control") === "no-store" ? "no-store" : "public, max-age=0, must-revalidate");
-  headers.set("Cloudflare-CDN-Cache-Control", "no-store");
-  headers.set("X-Account-Catalog-Version", catalogVersion);
-  return new Response(response.body, { status: response.status, headers });
+  headers.set("Content-Type", "application/json");
+  return new Response(body, { headers });
 });
 
-async function tokenForm(c: import("hono").Context<AppEnv>): Promise<URLSearchParams> {
+async function tokenForm(c: Context<AppEnv>): Promise<URLSearchParams> {
   const contentType = c.req.header("Content-Type")?.split(";", 1)[0];
   if (contentType !== "application/x-www-form-urlencoded") {
     throw new ApiError(400, "INVALID_TOKEN_REQUEST", "application/x-www-form-urlencoded形式で送信してください。");
@@ -188,12 +186,67 @@ function isAccountToolName(name: string): name is AccountToolName {
   return ACCOUNT_TOOL_NAMES.some((toolName) => toolName === name);
 }
 
-async function authenticateIntegrationBearer(c: import("hono").Context<AppEnv>) {
+async function authenticateIntegrationBearer(c: Context<AppEnv>) {
   const authorization = c.req.header("Authorization");
   const match = authorization?.match(/^Bearer ([A-Za-z0-9_-]{20,500})$/u);
   if (!match?.[1]) throw new ApiError(401, "ACCESS_TOKEN_REQUIRED", "Bearerアクセストークンが必要です。");
   return authenticateIntegrationAccessToken(c.env, match[1]);
 }
+
+async function authenticateMediaRequest(c: Context<AppEnv>) {
+  await enforceBindingRateLimit(
+    c.env.SSO_TOKEN_IP_LIMITER,
+    `integration-media:${requestNetworkKey(c.req.raw)}`,
+  );
+  return authenticateIntegrationBearer(c);
+}
+
+function serveIcon(c: Context<AppEnv>, key: string | null) {
+  if (!key) throw new ApiError(404, "ICON_NOT_FOUND", "アイコンがありません。");
+  return serveMediaObject(c, key, {
+    cacheControl: "private, max-age=300",
+    missingCode: "ICON_NOT_FOUND",
+    missingMessage: "アイコンがありません。",
+  });
+}
+
+integrationAccess.get("/account/me/avatar", async (c) => {
+  const actor = await authenticateMediaRequest(c);
+  if (actor.mode !== "user_authorized") {
+    throw new ApiError(403, "ACCOUNT_SCOPE_UNAVAILABLE", "この連携ではアカウント情報を利用できません。");
+  }
+  const userId = await authorizedIntegrationUserId(actor);
+  const user = await c.env.DB.prepare("SELECT avatar_key FROM users WHERE id = ? AND status = 'active'")
+    .bind(userId).first<{ avatar_key: string | null }>();
+  if (!user) throw new ApiError(401, "AUTHENTICATION_REQUIRED", "アカウントを利用できません。");
+  if (!user.avatar_key) throw new ApiError(404, "AVATAR_NOT_FOUND", "プロフィール画像がありません。");
+  return serveMediaObject(c, user.avatar_key, {
+    cacheControl: "private, max-age=300",
+    missingCode: "AVATAR_NOT_FOUND",
+    missingMessage: "プロフィール画像がありません。",
+  });
+});
+
+integrationAccess.get("/circles/:circleId/icon", async (c) => {
+  const actor = await authenticateMediaRequest(c);
+  const circleId = c.req.param("circleId");
+  await authorizeCircle(actor, circleId, "circle.view");
+  const circle = await c.env.DB.prepare("SELECT icon_key FROM circles WHERE id = ? AND status = 'active'")
+    .bind(circleId).first<{ icon_key: string | null }>();
+  return serveIcon(c, circle?.icon_key ?? null);
+});
+
+integrationAccess.get("/circles/:circleId/works/:workId/icon", async (c) => {
+  const actor = await authenticateMediaRequest(c);
+  const { circleId, workId } = c.req.param();
+  await authorizeCircle(actor, circleId, "work.view");
+  requireAllowedWork(actor, workId);
+  const work = await c.env.DB.prepare("SELECT icon_key FROM works WHERE id = ? AND circle_id = ? AND status = 'active'")
+    .bind(workId, circleId).first<{ icon_key: string | null }>();
+  if (!work) throw new ApiError(403, "WORK_NOT_GRANTED", "この連携には対象作品が許可されていません。");
+  return serveIcon(c, work.icon_key);
+});
+
 
 integrationAccess.get("/navigation", async (c) => {
   await enforceBindingRateLimit(
@@ -244,7 +297,7 @@ integrationAccess.post("/tools/call", async (c) => {
       input.input,
       null,
     );
-  if (actor.userId && actor.grantClientId) await recordIntegrationClientUse(c.env.DB, actor.userId, "circle_integration", actor.grantClientId);
+  if (actor.userId && actor.grantClientId) c.executionCtx.waitUntil(recordIntegrationClientUse(c.env.DB, actor.userId, "circle_integration", actor.grantClientId));
   return jsonData(c, result);
 });
 

@@ -1,7 +1,12 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { resolvePublicWork } from "../core/account";
+import { cachedPublicWork, resolvePublicCircle, resolvePublicWork } from "../core/account";
 import {
+  getWorkLanguageSettings,
+  normalizeLocale,
+  now,
+  publicBannersForWork,
+  publicMedia,
   BANNER_BROWSER_TTL_SECONDS,
   BANNER_EDGE_TTL_SECONDS,
   BANNER_STALE_WHILE_REVALIDATE_SECONDS,
@@ -12,11 +17,8 @@ import {
   publicMediaCacheTags,
   secondsUntil,
   workBannerCacheTag,
-} from "../core/banner-cache";
-import { normalizeLocale, publicBanners, publicMedia } from "../core/banners";
-import { now } from "../core/crypto";
+} from "@service-arito/banner-core/worker";
 import { ApiError } from "../core/http";
-import { getWorkLanguageSettings } from "../core/work-languages";
 import type { AppEnv } from "../types";
 
 const publicRoutes = new Hono<AppEnv>();
@@ -49,13 +51,16 @@ publicRoutes.get("/works/:workId/banners.json", async (c) => {
     throw new ApiError(400, "INVALID_LOCALE", "localeにBCP 47形式の言語コードを指定してください。");
   }
   const workId = z.uuid().safeParse(c.req.param("workId"));
-  const languageSettings = workId.success ? await getWorkLanguageSettings(c.env, workId.data) : null;
-  const work = workId.success && (languageSettings !== null || locale === "ja")
-    ? await resolvePublicWork(c.env, workId.data)
-    : null;
+  const cached = workId.success ? cachedPublicWork(workId.data) : null;
+  const [work, settings] = workId.success && cached === undefined
+    ? await Promise.all([resolvePublicWork(c.env, workId.data), getWorkLanguageSettings(c.env.DB, workId.data)])
+    : [cached, undefined];
   const current = now();
   const data = work
-    ? await publicBanners(c.env, work.id, work.circleId, locale, current, work.languageSettings, languageSettings)
+    ? await publicBannersForWork(
+        { db: c.env.DB, publicOrigin: c.env.APP_ORIGIN, publicMediaOrigin: c.env.PUBLIC_MEDIA_ORIGIN },
+        work, locale, current, settings,
+      )
     : null;
   const browserTtl = data ? secondsUntil(data.nextChangeAt, current, BANNER_BROWSER_TTL_SECONDS) : PUBLIC_NOT_FOUND_TTL_SECONDS;
   const edgeTtl = data ? secondsUntil(data.nextChangeAt, current, BANNER_EDGE_TTL_SECONDS) : PUBLIC_NOT_FOUND_TTL_SECONDS;
@@ -67,7 +72,7 @@ publicRoutes.get("/works/:workId/banners.json", async (c) => {
       ...PUBLIC_SECURITY_HEADERS,
       "Cache-Control": browserCacheControl,
       "Cloudflare-CDN-Cache-Control": `public, max-age=${edgeTtl}`,
-      ...(work
+      ...(work && data
         ? { "Cache-Tag": publicBannerCacheTags(work.circleId, work.id) }
         : workId.success ? { "Cache-Tag": workBannerCacheTag(workId.data) } : {}),
       "Content-Type": "application/json; charset=UTF-8",
@@ -85,11 +90,17 @@ mediaRoutes.get("/media/:bannerId/:locale", async (c) => {
   }
   const media = bannerId.success && locale
     ? await publicMedia(
-        c.env,
+        {
+          db: c.env.DB,
+          media: c.env.MEDIA,
+          resolvePublicWork: id => resolvePublicWork(c.env, id),
+          resolvePublicCircle: id => resolvePublicCircle(c.env, id),
+        },
         bannerId.data,
         locale,
         c.req.method === "GET" ? c.req.header("Range") ?? null : null,
         c.req.method === "GET" ? c.req.header("If-Range") ?? null : null,
+        c.req.header("If-None-Match"),
       )
     : { status: 404 as const, nextChangeAt: null };
   const current = now();
@@ -127,6 +138,7 @@ mediaRoutes.get("/media/:bannerId/:locale", async (c) => {
     circleId: media.owner.circleId,
     workId: media.owner.workId,
   }));
+  if (media.status === 304) return new Response(null, { status: 304, headers });
   if (media.status === 206) {
     const end = media.range.offset + media.range.length - 1;
     headers.set("Content-Range", `bytes ${media.range.offset}-${end}/${media.object.size}`);

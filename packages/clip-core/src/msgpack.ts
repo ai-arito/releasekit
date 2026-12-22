@@ -16,44 +16,37 @@ function ensureRemaining(state: DecodeState, needed: number): void {
   }
 }
 
+function take(state: DecodeState, size: number): number {
+  ensureRemaining(state, size);
+  const start = state.offset;
+  state.offset += size;
+  return start;
+}
+
 function readUint8(state: DecodeState): number {
-  ensureRemaining(state, 1);
-  const v = state.bytes[state.offset]!;
-  state.offset += 1;
-  return v;
+  return state.view.getUint8(take(state, 1));
 }
 
 function readUint16(state: DecodeState): number {
-  ensureRemaining(state, 2);
-  const v = state.view.getUint16(state.offset, false);
-  state.offset += 2;
-  return v;
+  return state.view.getUint16(take(state, 2));
 }
 
 function readUint32(state: DecodeState): number {
-  ensureRemaining(state, 4);
-  const v = state.view.getUint32(state.offset, false);
-  state.offset += 4;
-  return v;
+  return state.view.getUint32(take(state, 4));
 }
 
 function readStr(state: DecodeState, len: number): string {
-  ensureRemaining(state, len);
-  const slice = state.bytes.subarray(state.offset, state.offset + len);
-  state.offset += len;
-  return utf8Decoder.decode(slice);
+  const start = take(state, len);
+  return utf8Decoder.decode(state.bytes.subarray(start, start + len));
 }
 
 function readBin(state: DecodeState, len: number): Uint8Array {
-  ensureRemaining(state, len);
-  const slice = state.bytes.slice(state.offset, state.offset + len);
-  state.offset += len;
-  return slice;
+  const start = take(state, len);
+  return state.bytes.slice(start, start + len);
 }
 
 function skipExt(state: DecodeState, len: number): null {
-  ensureRemaining(state, 1 + len);
-  state.offset += 1 + len;
+  take(state, 1 + len);
   return null;
 }
 
@@ -115,54 +108,26 @@ function readValue(state: DecodeState, depth: number): unknown {
       return skipExt(state, readUint16(state));
     case 0xc9:
       return skipExt(state, readUint32(state));
-    case 0xca: {
-      ensureRemaining(state, 4);
-      const v = state.view.getFloat32(state.offset, false);
-      state.offset += 4;
-      return v;
-    }
-    case 0xcb: {
-      ensureRemaining(state, 8);
-      const v = state.view.getFloat64(state.offset, false);
-      state.offset += 8;
-      return v;
-    }
+    case 0xca:
+      return state.view.getFloat32(take(state, 4));
+    case 0xcb:
+      return state.view.getFloat64(take(state, 8));
     case 0xcc:
       return readUint8(state);
     case 0xcd:
       return readUint16(state);
     case 0xce:
       return readUint32(state);
-    case 0xcf: {
-      ensureRemaining(state, 8);
-      const v = Number(state.view.getBigUint64(state.offset, false));
-      state.offset += 8;
-      return v;
-    }
-    case 0xd0: {
-      ensureRemaining(state, 1);
-      const v = state.view.getInt8(state.offset);
-      state.offset += 1;
-      return v;
-    }
-    case 0xd1: {
-      ensureRemaining(state, 2);
-      const v = state.view.getInt16(state.offset, false);
-      state.offset += 2;
-      return v;
-    }
-    case 0xd2: {
-      ensureRemaining(state, 4);
-      const v = state.view.getInt32(state.offset, false);
-      state.offset += 4;
-      return v;
-    }
-    case 0xd3: {
-      ensureRemaining(state, 8);
-      const v = Number(state.view.getBigInt64(state.offset, false));
-      state.offset += 8;
-      return v;
-    }
+    case 0xcf:
+      return Number(state.view.getBigUint64(take(state, 8)));
+    case 0xd0:
+      return state.view.getInt8(take(state, 1));
+    case 0xd1:
+      return state.view.getInt16(take(state, 2));
+    case 0xd2:
+      return state.view.getInt32(take(state, 4));
+    case 0xd3:
+      return Number(state.view.getBigInt64(take(state, 8)));
     case 0xd4:
       return skipExt(state, 1);
     case 0xd5:
@@ -192,23 +157,22 @@ function readValue(state: DecodeState, depth: number): unknown {
   }
 }
 
-export function decodeMsgpackValue(bytes: Uint8Array): unknown {
-  const state: DecodeState = {
+function decodeState(bytes: Uint8Array): DecodeState {
+  return {
     bytes,
     view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
     offset: 0,
     nodes: 0,
   };
+}
+
+export function decodeMsgpackValue(bytes: Uint8Array): unknown {
+  const state = decodeState(bytes);
   return readValue(state, 0);
 }
 
 export function decodeMsgpackSequence(bytes: Uint8Array, maxObjects = 200): unknown[] {
-  const state: DecodeState = {
-    bytes,
-    view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-    offset: 0,
-    nodes: 0,
-  };
+  const state = decodeState(bytes);
   const out: unknown[] = [];
   while (state.offset < bytes.byteLength && out.length < maxObjects) {
     try {

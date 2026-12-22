@@ -381,24 +381,6 @@ export function SidebarFooter({ accountMenu, switchAction }: SidebarFooterProps)
     </div>
   );
 }
-export function ContextBar({
-  children,
-  onSearch,
-  end,
-}: {
-  children?: ReactNode;
-  onSearch: () => void;
-  /** Desktop-only controls after the search button (for example the account menu when there is no sidebar). */
-  end?: ReactNode;
-}) {
-  return (
-    <header className="ctxbar">
-      {children}
-      <SearchButton onClick={onSearch} />
-      {end && <div className="ctxbar__end d-only">{end}</div>}
-    </header>
-  );
-}
 function isApplePlatform(): boolean {
   const platform =
     (navigator as Navigator & { userAgentData?: { platform?: string } })
@@ -407,7 +389,7 @@ function isApplePlatform(): boolean {
 }
 const subscribeNever = () => () => {};
 /** The shortcut modifier for this OS: ⌘ on Apple platforms, Ctrl elsewhere. */
-export function useShortcutModifier(): "⌘" | "Ctrl" {
+function useShortcutModifier(): "⌘" | "Ctrl" {
   return useSyncExternalStore(
     subscribeNever,
     () => (isApplePlatform() ? "⌘" : "Ctrl"),

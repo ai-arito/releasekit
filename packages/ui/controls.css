@@ -5,8 +5,6 @@
   .btn--sm { height: var(--ctl-h-sm); padding-inline: var(--spacing-3); }
   .btn--lg { height: var(--ctl-h-lg); padding-inline: var(--spacing-5); }
   .btn--block { width: 100%; }
-  .btn--start { justify-content: flex-start; }
-  .btn__end { margin-left: auto; display: inline-flex; align-items: center; gap: var(--spacing-2); }
   .button-content { display: flex; align-items: center; justify-content: inherit; gap: var(--spacing-2); }
   .icon-btn { display: inline-grid; place-items: center; flex: none; width: var(--hit); height: var(--hit); padding: 0; }
   .spinner { width: 16px; height: 16px; flex: none; }

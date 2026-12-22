@@ -8,6 +8,7 @@ import { useAccountNavigation } from "../../context/navigation-context";
 import { PageFetchError } from "./components/ui";
 import { fetchProjectsOverview, peekProjectsOverview, type ProjectOverviewItem } from "./lib/api";
 import { formatRelativeTime } from "./lib/format";
+import { StatChip, refreshList } from "./list-controls";
 import type { DomainProject, SessionCircle } from "./lib/session";
 
 export function HomeView({
@@ -22,78 +23,41 @@ export function HomeView({
   const navigation = useAccountNavigation();
   const { bootstrap } = useAccount();
 
-  const showAll = searchParams.get("view") === "all";
-  const activeContext = navigation.context;
-  const savedContext = bootstrap.workContext?.context ?? null;
-  const contextCircleId = activeContext?.circleId ?? (!activeContext ? savedContext?.circleId ?? undefined : undefined);
-  const contextWorkId = activeContext?.workId ?? (!activeContext ? savedContext?.workId ?? undefined : undefined);
-
-  const matchedWork =
-    !showAll && contextWorkId
-      ? projects.find(
-          (project) =>
-            project.id === contextWorkId &&
-            (!contextCircleId || project.circleId === contextCircleId) &&
-            project.permissions.includes("clip.view"),
-        )
-      : undefined;
-
-  const selectedCircleId = !showAll ? contextCircleId : undefined;
+  const context = searchParams.get("view") === "all" ? null : navigation.context ?? bootstrap.workContext?.context;
+  const selectedCircleId = context?.circleId ?? undefined;
+  const visible = projects.filter(project => project.permissions.includes("clip.view")
+    && (!selectedCircleId || project.circleId === selectedCircleId));
+  const matchedWork = context?.workId && visible.find(project => project.id === context.workId);
 
   if (matchedWork) {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.delete("view");
-    const nextSearch = nextParams.toString();
-    return (
-      <Navigate
-        to={{
-          pathname: `/app/clip/projects/${matchedWork.id}/issues`,
-          search: nextSearch ? `?${nextSearch}` : "",
-        }}
-        state={location.state}
-        replace
-      />
-    );
+    const search = nextParams.size ? "?" + nextParams.toString() : "";
+    return <Navigate to={{ pathname: `/app/clip/projects/${matchedWork.id}/issues`, search }}
+      state={location.state} replace />;
   }
-
-  const visible = projects.filter(
-    (project) =>
-      project.permissions.includes("clip.view") && (!selectedCircleId || project.circleId === selectedCircleId),
-  );
 
   const page = useWorkPage(visible, selectedCircleId);
   const projectIds = page.items.map((project) => project.id).join(",");
   const selectedCircle = selectedCircleId ? circles?.find((c) => c.id === selectedCircleId) : undefined;
-  const selectedCircleForbidden = Boolean(selectedCircle && !selectedCircle.permissions.includes("clip.view"));
-  const allCirclesForbidden = Boolean(
-    !selectedCircleForbidden &&
-      circles &&
-      circles.length > 0 &&
-      !circles.some((c) => c.permissions.includes("clip.view")),
-  );
-  const onlyCircle = circles?.length === 1 ? circles[0] : undefined;
+  const denied = selectedCircle && !selectedCircle.permissions.includes("clip.view");
+  const forbidden = denied || Boolean(circles?.length && !circles.some(c => c.permissions.includes("clip.view")));
+  const noticeCircle = denied ? selectedCircle : circles?.length === 1 ? circles[0] : undefined;
 
   return (
     <>
       <div className="clip-head">
         <h1>作品を選択</h1>
       </div>
-      {selectedCircleForbidden && selectedCircle && (
+      {forbidden && (
         <PermissionNotice
           missingAction="エラー監視の閲覧"
-          circleName={selectedCircle.name}
-          manageHref={`/app/circles/${selectedCircle.id}`}
-        />
-      )}
-      {allCirclesForbidden && (
-        <PermissionNotice
-          missingAction="エラー監視の閲覧"
-          circleName={onlyCircle?.name}
-          manageHref={onlyCircle ? `/app/circles/${onlyCircle.id}` : "/app/circles"}
+          circleName={noticeCircle?.name}
+          manageHref={noticeCircle ? `/app/circles/${noticeCircle.id}` : "/app/circles"}
         />
       )}
       {visible.length === 0 ? (
-        !selectedCircleForbidden && !allCirclesForbidden ? (
+        !forbidden ? (
           <EmptyState
             title="表示できる作品がありません"
             icon={<Bug size={24} />}
@@ -118,27 +82,21 @@ export function HomeView({
 }
 
 function ProjectGrid({ projectIds, visible }: { projectIds: string; visible: DomainProject[] }) {
-  const [overview, setOverview] = useState<Map<string, ProjectOverviewItem> | null>(() => {
+  function indexProjects(items: ProjectOverviewItem[]) {
+    return new Map(items.map(item => [item.projectId, item]));
+  }
+  const [overview, setOverview] = useState(() => {
     const cached = peekProjectsOverview(projectIds);
-    return cached ? new Map(cached.projects.map((p) => [p.projectId, p])) : null;
+    return cached ? indexProjects(cached.projects) : null;
   });
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setError(null);
-    void fetchProjectsOverview(projectIds, controller.signal)
-      .then((res) => {
-        if (controller.signal.aborted) return;
-        setOverview(new Map(res.projects.map((p) => [p.projectId, p])));
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : "作品一覧を取得できませんでした。");
-      });
-    return () => controller.abort();
-  }, [attempt, projectIds]);
+  useEffect(() => refreshList(
+    signal => fetchProjectsOverview(projectIds, signal),
+    res => setOverview(indexProjects(res.projects)),
+    setError, "作品",
+  ), [attempt, projectIds]);
 
   return (
     <>
@@ -179,11 +137,7 @@ function ProjectGrid({ projectIds, visible }: { projectIds: string; visible: Dom
                     <StatusDot state={enabled ? "ok" : "paused"} size="sm" />
                     {enabled ? "受付中" : "停止中"}
                   </span>
-                  <span className="stat-chip clip-stat-time" title={`最終発生 ${formatRelativeTime(stats?.lastSeenAt)}`}>
-                    <span className="stat-chip__icon" aria-hidden="true"><Clock size={12} /></span>
-                    <span className="stat-chip__val" aria-hidden="true">{formatRelativeTime(stats?.lastSeenAt)}</span>
-                    <span className="vh">最終発生 {formatRelativeTime(stats?.lastSeenAt)}</span>
-                  </span>
+                  <StatChip icon={Clock} size={12} label="最終発生" text={formatRelativeTime(stats?.lastSeenAt)} />
                   <Link
                     className="clip-work-card__stat clip-work-card__setup-link"
                     to={`/app/clip/projects/${project.id}/setup`}

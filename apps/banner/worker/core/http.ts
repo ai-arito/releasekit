@@ -1,9 +1,6 @@
 import * as Sentry from "@sentry/cloudflare";
-import type { Context, MiddlewareHandler } from "hono";
-import { deleteCookie, getCookie, setCookie } from "hono/cookie";
-import type { ZodType } from "zod";
+import type { Context } from "hono";
 import { BannerApiError } from "@service-arito/banner-core/worker";
-import { sha256 } from "./crypto";
 import type { AppEnv } from "../types";
 
 export class ApiError extends Error {
@@ -17,28 +14,6 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
   }
-}
-
-export async function parseJson<T>(c: Context<AppEnv>, schema: ZodType<T>): Promise<T> {
-  let input: unknown;
-  try {
-    input = await c.req.json();
-  } catch {
-    throw new ApiError(400, "INVALID_JSON", "JSON形式のリクエストが必要です。");
-  }
-  const result = schema.safeParse(input);
-  if (!result.success) {
-    throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。", {
-      fields: result.error.flatten().fieldErrors,
-    });
-  }
-  return result.data;
-}
-
-export function jsonData<T>(c: Context<AppEnv>, data: T, status: 200 | 201 = 200): Response {
-  c.header("Cache-Control", "private, no-store");
-  c.header("Cloudflare-CDN-Cache-Control", "no-store");
-  return c.json({ data }, status);
 }
 
 export function errorResponse(c: Context<AppEnv>, error: unknown): Response {
@@ -80,54 +55,4 @@ export function errorResponse(c: Context<AppEnv>, error: unknown): Response {
       requestId: c.get("requestId"),
     },
   }, 500);
-}
-
-export const requireSameOrigin: MiddlewareHandler<AppEnv> = async (c, next) => {
-  if (["GET", "HEAD", "OPTIONS"].includes(c.req.method)) {
-    await next();
-    return;
-  }
-  const origin = c.req.header("Origin");
-  if (!origin || origin !== new URL(c.req.url).origin) {
-    throw new ApiError(403, "INVALID_ORIGIN", "この送信元からの操作は許可されていません。");
-  }
-  await next();
-};
-
-export const SESSION_COOKIE = "__Host-banner_session";
-const SSO_COOKIE_PREFIX = "__Host-banner_sso_";
-
-const cookieBase = {
-  path: "/",
-  secure: true,
-  httpOnly: true,
-  sameSite: "Lax" as const,
-};
-
-export function readCookie(c: Context<AppEnv>, name: string): string | undefined {
-  return getCookie(c, name);
-}
-
-export function writeSessionCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, SESSION_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
-}
-
-export function clearSessionCookie(c: Context<AppEnv>): void {
-  deleteCookie(c, SESSION_COOKIE, cookieBase);
-}
-
-async function ssoCookieName(state: string): Promise<string> {
-  return SSO_COOKIE_PREFIX + (await sha256(state)).slice(0, 16);
-}
-
-export async function writeSsoCookie(c: Context<AppEnv>, state: string): Promise<void> {
-  setCookie(c, await ssoCookieName(state), state, { ...cookieBase, maxAge: 10 * 60 });
-}
-
-export async function readSsoCookie(c: Context<AppEnv>, state: string): Promise<string | undefined> {
-  return getCookie(c, await ssoCookieName(state));
-}
-
-export async function clearSsoCookie(c: Context<AppEnv>, state: string): Promise<void> {
-  deleteCookie(c, await ssoCookieName(state), cookieBase);
 }

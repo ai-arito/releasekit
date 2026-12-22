@@ -9,6 +9,7 @@ import { Link } from "react-router-dom";
 import { Avatar, Button, ConfirmModal, EmptyState, LoadErrorNotice, Modal, Notice, PageHeader, SkeletonCards } from "../../components/ui";
 import { useAccount } from "../../context/account-context";
 import { useAccountNavigation } from "../../context/navigation-context";
+import { useDialogAction } from "./use-dialog-action";
 import { api, errorMessage, jsonBody } from "../../lib/api";
 import { ACCOUNT_MCP_SCOPE_LABELS, isAccountMcpScope } from "../../../shared/mcp-scopes";
 import { isPermission } from "../../../shared/permissions";
@@ -119,11 +120,10 @@ export function AccountIntegrationsPage() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [mcpClient, setMcpClient] = useState<McpClient>("claude-code");
   const [revokeTarget, setRevokeTarget] = useState<RevokeTarget | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, dialogError, setDialogError, runDialog } = useDialogAction();
   const [pageError, setPageError] = useState<string | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState<ReadonlySet<string>>(() => new Set());
-  const [dialogError, setDialogError] = useState<string | null>(null);
   const { showToast } = useToast();
 
   async function load() {
@@ -165,8 +165,7 @@ export function AccountIntegrationsPage() {
 
   async function revoke() {
     if (!revokeTarget) return;
-    setBusy(true); setDialogError(null);
-    try {
+    return runDialog(async () => {
       if (revokeTarget.kind === "grant") {
         await api(`/integrations/grants/${revokeTarget.grant.source}/${revokeTarget.grant.id}`, { method: "DELETE" });
       } else if (revokeTarget.group.source === "remote_mcp") {
@@ -188,11 +187,7 @@ export function AccountIntegrationsPage() {
       setRevokeTarget(null);
       await load();
       showToast(message);
-    } catch (caught) {
-      setDialogError(errorMessage(caught));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   const groups = grants ? groupByClient(grants) : null;

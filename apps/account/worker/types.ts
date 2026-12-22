@@ -1,4 +1,5 @@
-import type { CircleRole } from "../shared/account-types";
+import type { loadAuthorizationRows } from "./core/service-access";
+import type { CircleRole, DefaultHomeService } from "../shared/account-types";
 export type { CircleRole } from "../shared/account-types";
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import type {
@@ -113,6 +114,7 @@ export type UserRow = {
   avatar_key: string | null;
   theme: "system" | "light" | "dark";
   developer_mode: number;
+  default_home_service: DefaultHomeService;
   status: "active" | "deletion_requested" | "deleted";
   webauthn_user_id: string;
   created_at: number;
@@ -141,6 +143,7 @@ export type AppEnv = {
     requestId: string;
     user: UserRow;
     session: SessionRow;
+    serviceRows?: Awaited<ReturnType<typeof loadAuthorizationRows>>;
   };
 };
 

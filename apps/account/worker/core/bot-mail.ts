@@ -360,37 +360,18 @@ export async function handleBotInboundEmail(
   const createdAt = Date.now();
   const envelopeFrom = extractEmailAddress(message.from);
   const envelopeTo = extractEmailAddress(message.to);
-  const fromHeader = headerValue("from") ?? envelopeFrom;
-  const toHeader = headerValue("to") ?? envelopeTo;
-  const replyTo = headerValue("reply-to");
-  const subject = headerValue("subject") ?? "(件名なし)";
-  const messageId = headerValue("message-id");
-  const inReplyTo = headerValue("in-reply-to");
-  const referencesHeader = headerValue("references");
-
-  await env.DB.prepare(
-    `INSERT INTO bot_mail_messages (
-      id, direction, envelope_from, envelope_to, from_header, to_header,
-      reply_to, subject, message_id, in_reply_to, references_header,
-      text_body, html_body, raw_size, read_at, created_at
-    ) VALUES (?, 'inbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-  ).bind(
-    id,
-    envelopeFrom,
-    envelopeTo,
-    fromHeader,
-    toHeader,
-    replyTo,
-    subject,
-    messageId,
-    inReplyTo,
-    referencesHeader,
-    clampString(textBody, MAX_TEXT_BODY_CHARS),
-    clampString(htmlBody, MAX_HTML_BODY_CHARS),
-    message.rawSize,
-    createdAt,
-  ).run();
-
+  await insertMessage(env.DB, {
+    id, direction: "inbound", envelope_from: envelopeFrom, envelope_to: envelopeTo,
+    from_header: headerValue("from") ?? envelopeFrom,
+    to_header: headerValue("to") ?? envelopeTo,
+    reply_to: headerValue("reply-to"),
+    subject: headerValue("subject") ?? "(件名なし)",
+    message_id: headerValue("message-id"),
+    in_reply_to: headerValue("in-reply-to"),
+    references_header: headerValue("references"),
+    text_body: textBody, html_body: htmlBody, raw_size: message.rawSize,
+    read_at: null, created_at: createdAt,
+  });
   return true;
 }
 
@@ -413,10 +394,52 @@ type BotMailRow = {
   created_at: number;
 };
 
+function insertMessage(db: D1Database, row: BotMailRow) {
+  return db.prepare(
+    `INSERT INTO bot_mail_messages (
+      id, direction, envelope_from, envelope_to, from_header, to_header,
+      reply_to, subject, message_id, in_reply_to, references_header,
+      text_body, html_body, raw_size, read_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    row.id, row.direction, row.envelope_from, row.envelope_to, row.from_header, row.to_header,
+    row.reply_to, row.subject, row.message_id, row.in_reply_to, row.references_header,
+    clampString(row.text_body, MAX_TEXT_BODY_CHARS),
+    clampString(row.html_body, MAX_HTML_BODY_CHARS),
+    row.raw_size, row.read_at, row.created_at,
+  ).run();
+}
+
 function makeSnippet(textBody: string | null, htmlBody: string | null): string {
   const source = textBody ?? (htmlBody ? htmlBody.replaceAll(/<[^>]+>/gu, " ") : "");
   const collapsed = source.replaceAll(/\s+/gu, " ").trim();
   return collapsed.length <= 160 ? collapsed : `${collapsed.slice(0, 160)}...`;
+}
+
+function messageView(row: BotMailRow, detailed: boolean) {
+  return {
+    id: row.id,
+    direction: row.direction,
+    from: row.from_header,
+    envelopeFrom: row.envelope_from,
+    to: row.to_header,
+    envelopeTo: row.envelope_to,
+    ...(detailed && { replyTo: row.reply_to }),
+    subject: row.subject,
+    ...(!detailed && { snippet: makeSnippet(row.text_body, row.html_body) }),
+    messageId: row.message_id,
+    inReplyTo: row.in_reply_to,
+    ...(detailed && { references: row.references_header, textBody: row.text_body, htmlBody: row.html_body }),
+    rawSize: row.raw_size,
+    readAt: row.read_at,
+    createdAt: row.created_at,
+  };
+}
+
+function parseBotInput<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。");
+  return parsed.data;
 }
 
 export async function executeBotMailTool(
@@ -431,31 +454,23 @@ export async function executeBotMailTool(
   }
 
   if (name === "bot_mail_list_messages") {
-    const parsed = BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_list_messages.safeParse(rawInput);
-    if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。");
-    const { direction = "all", to, from, unreadOnly = false, limit = 20, beforeCreatedAt } = parsed.data;
+    const input = parseBotInput(BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_list_messages, rawInput);
+    const { direction = "all", to, from, unreadOnly = false, limit = 20, beforeCreatedAt } = input;
 
     const conditions: string[] = [];
-    const params: unknown[] = [];
-    if (direction !== "all") {
-      conditions.push("direction = ?");
-      params.push(direction);
+    const params: (string | number)[] = [];
+    function filter(condition: string, ...values: (string | number)[]) {
+      conditions.push(condition);
+      params.push(...values);
     }
-    if (to) {
-      conditions.push("envelope_to LIKE ?");
-      params.push(`%${to.toLowerCase()}%`);
-    }
+    if (direction !== "all") filter("direction = ?", direction);
+    if (to) filter("envelope_to LIKE ?", `%${to.toLowerCase()}%`);
     if (from) {
-      conditions.push("(envelope_from LIKE ? OR LOWER(from_header) LIKE ?)");
-      params.push(`%${from.toLowerCase()}%`, `%${from.toLowerCase()}%`);
+      const pattern = `%${from.toLowerCase()}%`;
+      filter("(envelope_from LIKE ? OR LOWER(from_header) LIKE ?)", pattern, pattern);
     }
-    if (unreadOnly) {
-      conditions.push("read_at IS NULL");
-    }
-    if (beforeCreatedAt !== undefined) {
-      conditions.push("created_at < ?");
-      params.push(beforeCreatedAt);
-    }
+    if (unreadOnly) filter("read_at IS NULL");
+    if (beforeCreatedAt !== undefined) filter("created_at < ?", beforeCreatedAt);
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const sql = `SELECT id, direction, envelope_from, envelope_to, from_header, to_header,
       subject, message_id, in_reply_to, text_body, html_body, raw_size, read_at, created_at
@@ -464,32 +479,13 @@ export async function executeBotMailTool(
       ORDER BY created_at DESC, id DESC
       LIMIT ?`;
     const rows = await env.DB.prepare(sql).bind(...params, limit).all<BotMailRow>();
-    const messages = (rows.results ?? []).map((row) => ({
-      id: row.id,
-      direction: row.direction,
-      from: row.from_header,
-      envelopeFrom: row.envelope_from,
-      to: row.to_header,
-      envelopeTo: row.envelope_to,
-      subject: row.subject,
-      snippet: makeSnippet(row.text_body, row.html_body),
-      messageId: row.message_id,
-      inReplyTo: row.in_reply_to,
-      rawSize: row.raw_size,
-      readAt: row.read_at,
-      createdAt: row.created_at,
-    }));
-    return {
-      domain,
-      count: messages.length,
-      messages,
-    };
+    const messages = (rows.results ?? []).map((row) => messageView(row, false));
+    return { domain, count: messages.length, messages };
   }
 
   if (name === "bot_mail_get_message") {
-    const parsed = BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_get_message.safeParse(rawInput);
-    if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。");
-    const { id, markRead = true } = parsed.data;
+    const input = parseBotInput(BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_get_message, rawInput);
+    const { id, markRead = true } = input;
     const row = await env.DB.prepare(
       `SELECT id, direction, envelope_from, envelope_to, from_header, to_header,
         reply_to, subject, message_id, in_reply_to, references_header,
@@ -505,113 +501,80 @@ export async function executeBotMailTool(
         .bind(readAt, id)
         .run();
     }
-    return {
-      id: row.id,
-      direction: row.direction,
-      from: row.from_header,
-      envelopeFrom: row.envelope_from,
-      to: row.to_header,
-      envelopeTo: row.envelope_to,
-      replyTo: row.reply_to,
-      subject: row.subject,
-      messageId: row.message_id,
-      inReplyTo: row.in_reply_to,
-      references: row.references_header,
-      textBody: row.text_body,
-      htmlBody: row.html_body,
-      rawSize: row.raw_size,
-      readAt,
-      createdAt: row.created_at,
-    };
+    return messageView({ ...row, read_at: readAt }, true);
   }
 
   if (name === "bot_mail_send_message") {
-    const parsed = BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_send_message.safeParse(rawInput);
-    if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。");
+    const input = parseBotInput(BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_send_message, rawInput);
     if (!env.BOT_EMAIL) {
       throw new ApiError(503, "BOT_EMAIL_UNAVAILABLE", "Botメール送信バインディングが設定されていません。");
     }
 
-    const fromEmail = parsed.data.from
-      ? extractEmailAddress(parsed.data.from)
+    const fromEmail = input.from
+      ? extractEmailAddress(input.from)
       : `${DEFAULT_BOT_MAIL_LOCAL_PART}@${domain}`;
     if (!isBotMailAddress(fromEmail, domain)) {
       throw new ApiError(422, "INVALID_FROM_ADDRESS", `差出人は @${domain} のアドレスを指定してください。`);
     }
 
-    const toEmail = extractEmailAddress(parsed.data.to);
+    const toEmail = extractEmailAddress(input.to);
     if (!GENERAL_EMAIL_PATTERN.test(toEmail)) {
       throw new ApiError(422, "INVALID_TO_ADDRESS", "宛先メールアドレスの形式を確認してください。");
     }
 
-    const replyTo = parsed.data.replyTo ? extractEmailAddress(parsed.data.replyTo) : undefined;
+    const replyTo = input.replyTo ? extractEmailAddress(input.replyTo) : undefined;
     if (replyTo && !GENERAL_EMAIL_PATTERN.test(replyTo)) {
       throw new ApiError(422, "INVALID_REPLY_TO", "Reply-To メールアドレスの形式を確認してください。");
     }
 
     const headers: Record<string, string> = {};
-    if (parsed.data.inReplyTo) headers["In-Reply-To"] = parsed.data.inReplyTo;
-    if (parsed.data.references) headers.References = parsed.data.references;
+    if (input.inReplyTo) headers["In-Reply-To"] = input.inReplyTo;
+    if (input.references) headers.References = input.references;
 
     const sendResult = await env.BOT_EMAIL.send({
-      from: parsed.data.fromName ? { email: fromEmail, name: parsed.data.fromName } : fromEmail,
+      from: input.fromName ? { email: fromEmail, name: input.fromName } : fromEmail,
       to: toEmail,
-      subject: parsed.data.subject,
+      subject: input.subject,
       ...(replyTo ? { replyTo } : {}),
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
-      ...(parsed.data.text !== undefined ? { text: parsed.data.text } : {}),
-      ...(parsed.data.html !== undefined ? { html: parsed.data.html } : {}),
+      ...(input.text !== undefined ? { text: input.text } : {}),
+      ...(input.html !== undefined ? { html: input.html } : {}),
     });
 
     const id = crypto.randomUUID();
     const createdAt = Date.now();
-    const fromHeader = parsed.data.fromName ? `${parsed.data.fromName} <${fromEmail}>` : fromEmail;
+    const fromHeader = input.fromName ? `${input.fromName} <${fromEmail}>` : fromEmail;
     const messageId = sendResult && typeof sendResult.messageId === "string" ? sendResult.messageId : null;
-    const textBody = parsed.data.text ?? null;
-    const htmlBody = parsed.data.html ?? null;
+    const textBody = input.text ?? null;
+    const htmlBody = input.html ?? null;
     const rawSize = (textBody?.length ?? 0) + (htmlBody?.length ?? 0);
 
-    await env.DB.prepare(
-      `INSERT INTO bot_mail_messages (
-        id, direction, envelope_from, envelope_to, from_header, to_header,
-        reply_to, subject, message_id, in_reply_to, references_header,
-        text_body, html_body, raw_size, read_at, created_at
-      ) VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      id,
-      fromEmail,
-      toEmail,
-      fromHeader,
-      toEmail,
-      replyTo ?? null,
-      parsed.data.subject,
-      messageId,
-      parsed.data.inReplyTo ?? null,
-      parsed.data.references ?? null,
-      clampString(textBody, MAX_TEXT_BODY_CHARS),
-      clampString(htmlBody, MAX_HTML_BODY_CHARS),
-      rawSize,
-      createdAt,
-      createdAt,
-    ).run();
+    await insertMessage(env.DB, {
+      id, direction: "outbound", envelope_from: fromEmail, envelope_to: toEmail,
+      from_header: fromHeader, to_header: toEmail, reply_to: replyTo ?? null,
+      subject: input.subject, message_id: messageId,
+      in_reply_to: input.inReplyTo ?? null,
+      references_header: input.references ?? null,
+      text_body: textBody, html_body: htmlBody, raw_size: rawSize,
+      read_at: createdAt, created_at: createdAt,
+    });
 
     return {
       id,
       messageId,
       from: fromHeader,
       to: toEmail,
-      subject: parsed.data.subject,
+      subject: input.subject,
       createdAt,
     };
   }
 
-  const parsed = BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_delete_message.safeParse(rawInput);
-  if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。");
+  const input = parseBotInput(BOT_MAIL_TOOL_INPUT_SCHEMAS.bot_mail_delete_message, rawInput);
   const result = await env.DB.prepare("DELETE FROM bot_mail_messages WHERE id = ?")
-    .bind(parsed.data.id)
+    .bind(input.id)
     .run();
   return {
-    id: parsed.data.id,
+    id: input.id,
     deleted: (result.meta?.changes ?? 0) > 0,
   };
 }

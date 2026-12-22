@@ -25,7 +25,7 @@ export function resolveWorkLocales(
   return { locales: ["ja"], primaryLocale: "ja" };
 }
 
-export type WorkLocalesModalProps = {
+type WorkLocalesModalProps = {
   open: boolean;
   onClose: () => void;
   circleId: string;

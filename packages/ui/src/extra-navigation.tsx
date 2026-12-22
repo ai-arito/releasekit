@@ -12,22 +12,10 @@ import {
   Wrench,
   type Icon,
 } from "@phosphor-icons/react";
-import { isSafeExtraNavHref, safeExtraNavHref } from "./extra-nav-href.js";
+import { safeExtraNavHref } from "./extra-nav-href.js";
 import { useSidebarCollapsed } from "./sidebar-context.js";
 
-export { isSafeExtraNavHref, safeExtraNavHref };
-
-export const EXTRA_NAV_ICONS = [
-  "workspace",
-  "issue",
-  "timer",
-  "library",
-  "chart",
-  "tool",
-  "grid",
-] as const;
-
-export type ExtraNavIcon = (typeof EXTRA_NAV_ICONS)[number];
+export type ExtraNavIcon = keyof typeof ICON_COMPONENTS;
 
 export type SidebarSwitchIcon = ExtraNavIcon | "account";
 
@@ -83,7 +71,7 @@ export type ExtraNavigationProps = {
   className?: string;
 };
 
-const ICON_COMPONENTS: Record<ExtraNavIcon, Icon> = {
+const ICON_COMPONENTS = {
   workspace: NotePencil,
   issue: GitBranch,
   timer: Timer,
@@ -211,37 +199,6 @@ export function ExtraNavigation({
       ))}
     </div>
   );
-}
-
-/**
- * Derives a single footer switch destination from dynamic `ExtraNavSection[]`, preferring `id === "workspace"`.
- */
-export function resolveSidebarSwitchFromSections(
-  sections: readonly ExtraNavSection[] | undefined,
-): SidebarSwitchLink | null {
-  if (!sections || sections.length === 0) return null;
-  const visibleSections = sanitizeSections(sections);
-  if (visibleSections.length === 0) return null;
-  let target: SanitizedExtraNavItem | undefined;
-  for (const section of visibleSections) {
-    const found = section.items.find((item) => item.id.toLowerCase() === "workspace");
-    if (found) {
-      target = found;
-      break;
-    }
-  }
-  if (!target) {
-    target = visibleSections[0]?.items[0];
-  }
-  if (!target) return null;
-  const trimmedLabel = target.label.trim();
-  if (!trimmedLabel) return null;
-  const label = trimmedLabel.endsWith("へ切替") ? trimmedLabel : `${trimmedLabel} へ切替`;
-  return {
-    label,
-    href: target.href,
-    icon: target.icon ?? "workspace",
-  };
 }
 
 /**

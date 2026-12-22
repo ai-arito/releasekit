@@ -1,17 +1,6 @@
-import * as Sentry from "@sentry/react";
-import { domToBlob } from "modern-screenshot";
+import type { LandingService } from "./landing-routes";
 import { useEffect } from "react";
-import {
-  GA_MEASUREMENT_ID,
-  redactSensitivePath,
-  redactSensitiveText,
-  redactSensitiveUrl,
-  sanitizeBreadcrumbData,
-  sanitizeReplaySpanData,
-  sanitizeSentryBreadcrumb,
-  sanitizeSentryEvent,
-  CLIP_TELEMETRY,
-} from "../../shared/tracking";
+import { GA_MEASUREMENT_ID, redactSensitivePath, redactSensitiveUrl } from "../../shared/tracking";
 
 const ENABLED = false;
 
@@ -22,14 +11,24 @@ declare global {
   }
 }
 
-export function analyticsPageLocation(
+type FunnelEvent =
+  | ["lp_cta_click", { surface: "root" | LandingService; placement: "hero" | "section" | "footer" }]
+  | ["registration_complete", { method: "passkey" }]
+  | ["link_created", { is_first: boolean }];
+
+export function trackFunnelEvent(...[name, params]: FunnelEvent): void {
+  if (!ENABLED || typeof window.gtag !== "function") return;
+  window.gtag("event", name, params);
+}
+
+function analyticsPageLocation(
   origin = location.origin,
   pathname = location.pathname,
 ): string {
   return `${origin}${redactSensitivePath(pathname)}`;
 }
 
-export function analyticsPageReferrer(referrer = document.referrer): string | undefined {
+function analyticsPageReferrer(referrer = document.referrer): string | undefined {
   return referrer ? redactSensitiveUrl(referrer) : undefined;
 }
 
@@ -39,71 +38,8 @@ function refreshAnalyticsPageLocation(): void {
 
 export function startTracking(): void {
   if (!ENABLED) return;
-  Sentry.init({
-    ...CLIP_TELEMETRY,
-    integrations: [
-      Sentry.replayIntegration({
-        maskAllText: true,
-        maskAllInputs: true,
-        blockAllMedia: true,
-        unmask: [],
-        unblock: [],
-        beforeAddRecordingEvent(event) {
-          // DOMの媒体を遮断しても、読み込み時間の記録にはURLが残るため、媒体のresource spanも除く。
-          if (event.data.tag === "performanceSpan") {
-            const payload = event.data.payload;
-            if (/^resource\.(?:img|image|audio|video|object|embed|input|track)$/u.test(payload.op)) return null;
-            const nextDescription = typeof payload.description === "string"
-              ? redactSensitiveUrl(payload.description)
-              : payload.description;
-            const nextData = sanitizeReplaySpanData(payload.data);
-            if (nextDescription !== payload.description || nextData !== undefined) {
-              return {
-                ...event,
-                data: {
-                  ...event.data,
-                  payload: {
-                    ...payload,
-                    description: nextDescription,
-                    ...(nextData !== undefined ? { data: nextData } : {}),
-                  },
-                },
-              };
-            }
-            return event;
-          }
-          if (event.data.tag === "breadcrumb") {
-            const payload = event.data.payload;
-            const nextMessage = typeof payload.message === "string"
-              ? redactSensitiveText(payload.message)
-              : payload.message;
-            const nextData = sanitizeBreadcrumbData(payload.data);
-            return {
-              ...event,
-              data: {
-                ...event.data,
-                payload: {
-                  ...payload,
-                  ...(nextMessage !== undefined ? { message: nextMessage } : {}),
-                  ...(nextData !== undefined ? { data: nextData } : {}),
-                },
-              },
-            };
-          }
-          return event;
-        },
-      }),
-    ],
-    beforeSend(event) {
-      return sanitizeSentryEvent(event);
-    },
-    beforeBreadcrumb(breadcrumb) {
-      return sanitizeSentryBreadcrumb(breadcrumb);
-    },
-    replaysSessionSampleRate: 0,
-    replaysOnErrorSampleRate: 1.0,
-  });
-  Sentry.addEventProcessor((event) => sanitizeSentryEvent(event));
+  window.addEventListener("error", onError);
+  window.addEventListener("unhandledrejection", onRejection);
   window.dataLayer = [];
   // gtag.js は arguments オブジェクトのまま dataLayer に積まれることを前提にしている。
   window.gtag = function gtag() {
@@ -116,28 +52,60 @@ export function startTracking(): void {
     page_location: analyticsPageLocation(),
     ...(pageReferrer ? { page_referrer: pageReferrer } : {}),
   });
-  const originalPushState = history.pushState.bind(history);
-  history.pushState = (...args) => {
-    originalPushState(...args);
-    refreshAnalyticsPageLocation();
-  };
-  const originalReplaceState = history.replaceState.bind(history);
-  history.replaceState = (...args) => {
-    originalReplaceState(...args);
-    refreshAnalyticsPageLocation();
-  };
+  for (const method of ["pushState", "replaceState"] as const) {
+    const original = history[method].bind(history);
+    history[method] = (...args: Parameters<History["pushState"]>) => {
+      original(...args);
+      refreshAnalyticsPageLocation();
+    };
+  }
   window.addEventListener("popstate", refreshAnalyticsPageLocation);
+  requestAnimationFrame(() => {
+    if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(startClients, { timeout: 1_000 });
+    else setTimeout(startClients, 0);
+  });
+}
+
+function startClients() {
+  void loadSentry().catch(() => {});
   const script = document.createElement("script");
   script.async = true;
   script.src = `https://www.googletagmanager.com/gtag/js?id=${GA_MEASUREMENT_ID}`;
   document.head.appendChild(script);
-  const warmFonts = () => { void embeddedFontCss().catch(() => {}); };
-  void document.fonts?.ready.then(() => {
-    if (typeof window.requestIdleCallback === "function") {
-      window.requestIdleCallback(warmFonts, { timeout: 3_000 });
-    } else {
-      globalThis.setTimeout(warmFonts, 1_000);
-    }
+}
+
+type Client = typeof import("./sentry");
+let pending: Promise<Client> | undefined;
+let client: Client | undefined;
+let currentUser: Parameters<Client["setUser"]>[0] = null;
+const earlyErrors: unknown[] = [];
+
+export function captureException(error: unknown) {
+  if (!ENABLED) return;
+  if (client) client.captureException(error);
+  else if (earlyErrors.length < 10) earlyErrors.push(error);
+}
+
+function onError(event: ErrorEvent) {
+  captureException(event.error ?? event.message);
+}
+
+function onRejection(event: PromiseRejectionEvent) {
+  captureException(event.reason);
+}
+
+function loadSentry() {
+  return pending ??= import("./sentry").then(sdk => {
+    sdk.initialize();
+    window.removeEventListener("error", onError);
+    window.removeEventListener("unhandledrejection", onRejection);
+    client = sdk;
+    sdk.setUser(currentUser);
+    for (const error of earlyErrors.splice(0)) sdk.captureException(error);
+    return sdk;
+  }).catch(error => {
+    pending = undefined;
+    throw error;
   });
 }
 
@@ -149,12 +117,13 @@ export function useSentryUser(account: TrackedAccount | null): void {
   const displayName = account?.displayName ?? null;
   useEffect(() => {
     if (!ENABLED) return;
-    Sentry.setUser(id === null ? null : { id, email: email ?? undefined, username: displayName ?? undefined });
+    currentUser = id === null ? null : { id, email: email ?? undefined, username: displayName ?? undefined };
+    client?.setUser(currentUser);
   }, [id, email, displayName]);
 }
 
 export function feedbackAvailable(): boolean {
-  return Sentry.getClient() !== undefined;
+  return ENABLED;
 }
 
 export type FeedbackReporter = { name: string; email: string };
@@ -164,7 +133,8 @@ export type FeedbackReporter = { name: string; email: string };
  * hint を渡すと既定の includeReplay が消えるので、直前の画面の記録を付けるよう明示する。
  */
 export async function sendFeedback(message: string, reporter: FeedbackReporter | null, screenshot: Blob | null): Promise<void> {
-  await Sentry.sendFeedback(
+  const sdk = await loadSentry();
+  await sdk.sendFeedback(
     { ...(reporter ?? {}), message, url: redactSensitiveUrl(window.location.href) },
     {
       includeReplay: true,
@@ -251,12 +221,10 @@ async function embeddedFontCss(): Promise<string> {
   let shouldEvict = false;
   const currentPromise = (async () => {
     const loadedFaces = new Set<string>();
-    const loadedFamilies = new Set<string>();
     if ("fonts" in document) {
       for (const face of document.fonts) {
         if (face.status !== "loaded") continue;
         const family = normalizeFontFamily(face.family);
-        loadedFamilies.add(family);
         loadedFaces.add(`${family}|${face.weight}|${face.style}`);
       }
     }
@@ -286,10 +254,7 @@ async function embeddedFontCss(): Promise<string> {
         const family = normalizeFontFamily(rawFamily);
         const weight = rule.style.getPropertyValue("font-weight").trim() || "400";
         const style = rule.style.getPropertyValue("font-style").trim() || "normal";
-        if (loadedFamilies.size > 0) {
-          if (!loadedFamilies.has(family)) continue;
-          if (loadedFaces.size > 0 && !loadedFaces.has(`${family}|${weight}|${style}`)) continue;
-        }
+        if (loadedFaces.size > 0 && !loadedFaces.has(`${family}|${weight}|${style}`)) continue;
         const src = rule.style.getPropertyValue("src");
         const woff2Match = /url\(["']?([^"')]+\.woff2(?:\?[^"')]+)?)["']?\)/iu.exec(src);
         if (!woff2Match?.[1]) continue;
@@ -307,7 +272,7 @@ async function embeddedFontCss(): Promise<string> {
       }
     }
 
-    if (uniqueUrls.size === 0 || loadedFamilies.size === 0) {
+    if (uniqueUrls.size === 0 || loadedFaces.size === 0) {
       shouldEvict = true;
       return "";
     }
@@ -357,8 +322,10 @@ async function embeddedFontCss(): Promise<string> {
   return currentPromise;
 }
 
+const excludedCaptureTags = new Set(["SCRIPT", "NOSCRIPT", "STYLE", "LINK", "META", "IFRAME"]);
+
 export async function captureViewport(): Promise<Blob> {
-  const fontCss = await embeddedFontCss();
+  const [fontCss, { domToBlob }] = await Promise.all([embeddedFontCss(), import("modern-screenshot")]);
   const target = document.getElementById("root") ?? document.body;
   const blob = await domToBlob(target, {
     width: window.innerWidth,
@@ -372,7 +339,7 @@ export async function captureViewport(): Promise<Blob> {
     filter: (node) => {
       if (!(node instanceof Element)) return true;
       const tag = node.tagName;
-      if (tag === "SCRIPT" || tag === "NOSCRIPT" || tag === "STYLE" || tag === "LINK" || tag === "META" || tag === "IFRAME") return false;
+      if (excludedCaptureTags.has(tag)) return false;
       if (tag === "DIALOG" && !node.hasAttribute("open")) return false;
       if (node.hasAttribute("hidden")) return false;
       if (node.hasAttribute("popover") && !node.matches(":popover-open")) return false;

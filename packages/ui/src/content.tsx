@@ -5,14 +5,13 @@ import { TabList, Tab } from '@astryxdesign/core/TabList';
 import { type ReactNode } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
-import { ArrowLeft, ArrowUpRight, WarningCircle, LockSimple } from "@phosphor-icons/react";
+import { ArrowLeft, WarningCircle, LockSimple } from "@phosphor-icons/react";
 import { getService } from "@service-arito/brand";
 import type {
   HubServiceId,
   SummaryCount,
   SummaryState,
   SummaryValueMap,
-  WorkServiceSummary,
 } from "@service-arito/brand/contracts";
 import { Button, ServiceGlyph } from "./primitives.js";
 
@@ -366,48 +365,5 @@ export function SummaryCell<S extends HubServiceId>({
     </a>
   ) : (
     <div className="summary-cell">{content}</div>
-  );
-}
-export type RelatedPanelProps = {
-  title?: string;
-  summaries: WorkServiceSummary;
-  services: readonly HubServiceId[];
-  hrefs: Partial<Record<HubServiceId, string>>;
-  onRetry?: (service: HubServiceId) => void;
-  layout?: "rows" | "cards";
-};
-export function RelatedPanel({
-  summaries,
-  services,
-  hrefs,
-  onRetry,
-  title = "関連",
-  layout = "rows",
-}: RelatedPanelProps) {
-  return (
-    <aside className={`related-panel related-panel--${layout}`} aria-label={title}>
-      <Heading level={2} className="related-panel__title">{title}</Heading>
-      <div className={layout === "rows" ? "related-panel__list panel panel--clip" : "related-panel__list"}>
-        {services.map((s) => (
-          <div key={s} className="related-panel__row">
-            {layout === "rows" && <ServiceGlyph icon={getService(s).icon} size={20} />}
-            <div className="related-panel__value">
-              {layout === "rows" && <span className="related-panel__label">{getService(s).name}</span>}
-              <SummaryCell
-                service={s}
-                summary={summaries[s]}
-                href={hrefs[s]}
-                onRetry={onRetry ? () => onRetry(s) : undefined}
-                variant={layout === "cards" ? "card" : "cell"}
-                layout={layout === "cards" ? "columns" : "stack"}
-              />
-            </div>
-            {summaries[s].status === "ready" && hrefs[s] && (
-              <ArrowUpRight size={16} aria-hidden="true" />
-            )}
-          </div>
-        ))}
-      </div>
-    </aside>
   );
 }

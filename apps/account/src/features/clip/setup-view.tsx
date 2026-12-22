@@ -1,9 +1,12 @@
+import { InlineSelect } from "../shared/ui";
+import { useCopyWithToast, useDisclosure } from "../shared/hooks";
+import { copyText as writeClipboard } from "../shared/clipboard";
+import { DetailRow } from "../shared/controls";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowSquareOut,
   ArrowsClockwise,
-  CaretDown,
   CaretRight,
   Check,
   Copy,
@@ -12,7 +15,7 @@ import {
   PaperPlaneTilt,
   UploadSimple,
 } from "@phosphor-icons/react";
-import { buttonClass, Modal, SavingIndicator, Skeleton, Tag } from "@service-arito/ui";
+import { buttonClass, SavingIndicator, Skeleton, Tag } from "@service-arito/ui";
 import {
   CLIP_TOOL_CATALOG,
   CLIP_TOOL_NAMES,
@@ -29,7 +32,7 @@ import {
 } from "@service-arito/clip-core/browser";
 import { useToast } from "../../context/toast-context";
 import { CodeBlock } from "./components/code-block";
-import { Button, Notice, PageFetchError } from "./components/ui";
+import { Button, ConfirmAction, DocsTable, Notice, PageFetchError } from "./components/ui";
 import { buildAiLauncherUrls, buildAiSetupPrompt, DEFAULT_ARITO_MCP_URL } from "./lib/ai-setup-prompt";
 import {
   createSymbolUploadToken,
@@ -53,8 +56,30 @@ const DEV_TABS: readonly { id: DevTabId; label: string }[] = [
   { id: "mcp", label: "MCP・テスト" },
 ];
 
+const toggleMessages = {
+  enabled: ["エラー受付を開始しました", "エラー受付を停止しました"],
+  usePublicSymbols: ["公開シンボルサーバーの利用を有効にしました", "公開シンボルサーバーの利用を無効にしました"],
+  retainRawMinidump: ["生 minidump の保持を有効にしました", "シンボル化後に生 minidump を即時削除する設定にしました"],
+  aiExplainEnabled: ["AI 自動要約を有効にしました", "AI 自動要約を停止しました（Workers AI へ送信しません）"],
+} as const;
+
+const symbolOptions = [
+  {
+    key: "usePublicSymbols", title: "公開シンボルサーバーを利用する（推奨）",
+    description: "Microsoft 公開シンボルサーバー等を参照し、Windows OS・GPU ドライバ DLL の関数名を自動解決します。",
+  },
+  {
+    key: "retainRawMinidump", title: "生 minidump を保持する（通常は OFF 推奨）",
+    description: "OFF の場合、シンボル解決直後に生 minidump バイナリをストレージから即時削除してプライバシーを保護します。",
+  },
+  {
+    key: "aiExplainEnabled", title: "AI 自動要約を利用する",
+    description: "OFF にすると、エラーデータを Workers AI に送信せずルールベースの要約のみ表示します。",
+  },
+] as const;
 export function SetupView({ project, developerMode }: { project: DomainProject; developerMode: boolean }) {
   const { showToast } = useToast();
+  const copyText = useCopyWithToast();
   const canManage = project.permissions.includes("clip.manage");
 
   const [setup, setSetup] = useState<ProjectSetup | null>(() => peekProjectSetup(project.id));
@@ -63,7 +88,7 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
   const [attempt, setAttempt] = useState(0);
   const [sampleEngine, setSampleEngine] = useState<EngineId>("rpgmaker");
   const [busy, setBusy] = useState<string | null>(null);
-  const [rotateDsnOpen, setRotateDsnOpen] = useState(false);
+  const rotateDsnDialog = useDisclosure();
   const [promptOpen, setPromptOpen] = useState(false);
   const [devDetailsOpen, setDevDetailsOpen] = useState(false);
   const [devTab, setDevTab] = useState<DevTabId>("connection");
@@ -175,46 +200,30 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
     tabRefs.current[nextTab]?.focus();
   }
 
-  async function toggleEnabled(enabled: boolean) {
-    const previous = setup;
-    setBusy("toggle");
-    if (setup) setSetup({ ...setup, enabled });
-    try {
-      const updated = await saveProjectSettings(project.id, { enabled });
-      setSetup(updated);
-      showToast(enabled ? "エラー受付を開始しました" : "エラー受付を停止しました");
-    } catch (err) {
-      setSetup(previous);
-      showToast(err instanceof Error ? err.message : "設定を更新できませんでした", "danger");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function toggleSymbolSetting(key: "retainRawMinidump" | "usePublicSymbols" | "aiExplainEnabled", value: boolean) {
-    if (!setup) return;
-    const previous = setup;
+  async function runAction(key: string, fallback: string, action: () => Promise<void>, onError?: (message: string) => void) {
     setBusy(key);
-    setSetup({ ...setup, [key]: value });
     try {
-      const updated = await saveProjectSettings(project.id, { [key]: value });
-      setSetup(updated);
-      showToast(
-        key === "retainRawMinidump"
-          ? value ? "生 minidump の保持を有効にしました" : "シンボル化後に生 minidump を即時削除する設定にしました"
-          : key === "aiExplainEnabled"
-            ? value ? "AI 自動要約を有効にしました" : "AI 自動要約を停止しました（Workers AI へ送信しません）"
-            : value ? "公開シンボルサーバーの利用を有効にしました" : "公開シンボルサーバーの利用を無効にしました",
-      );
-    } catch (err) {
-      setSetup(previous);
-      showToast(err instanceof Error ? err.message : "設定を更新できませんでした", "danger");
+      await action();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : fallback;
+      onError?.(message);
+      showToast(message, "danger");
     } finally {
       setBusy(null);
     }
   }
 
-  async function handleSymbolUpload(event: FormEvent) {
+  function toggleSetting(key: keyof typeof toggleMessages, value: boolean) {
+    if (!setup) return;
+    return runAction(key === "enabled" ? "toggle" : key, "設定を更新できませんでした", async () => {
+      const change = { [key]: value };
+      setSetup({ ...setup, ...change });
+      setSetup(await saveProjectSettings(project.id, change));
+      showToast(toggleMessages[key][value ? 0 : 1]);
+    }, () => setSetup(setup));
+  }
+
+  function handleSymbolUpload(event: FormEvent) {
     event.preventDefault();
     if (!selectedSymbolFile) {
       const msg = "アップロードするシンボルファイルを選択してください";
@@ -223,8 +232,7 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
       return;
     }
     setSymbolUploadError(null);
-    setBusy("symbol-upload");
-    try {
+    return runAction("symbol-upload", "シンボルのアップロードに失敗しました", async () => {
       const uploaded = await uploadDebugFile(project.id, {
         file: selectedSymbolFile,
         release: symbolRelease.trim() || undefined,
@@ -234,16 +242,10 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
       setDebugFiles((prev) => [uploaded, ...prev.filter((item) => item.id !== uploaded.id)]);
       setDebugFilesAttempt((n) => n + 1);
       showToast(`デバッグシンボル「${uploaded.objectName}」を登録しました`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "シンボルのアップロードに失敗しました";
-      setSymbolUploadError(msg);
-      showToast(msg, "danger");
-    } finally {
-      setBusy(null);
-    }
+    }, setSymbolUploadError);
   }
 
-  async function handleSaveSpikeThreshold(event: FormEvent) {
+  function handleSaveSpikeThreshold(event: FormEvent) {
     event.preventDefault();
     const trimmed = spikeThresholdInput.trim();
     const parsed = Number(trimmed);
@@ -254,83 +256,44 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
       return;
     }
     setSpikeError(null);
-    setBusy("spike-threshold");
-    try {
+    return runAction("spike-threshold", "スパイク保護閾値を保存できませんでした", async () => {
       const updated = await saveProjectSettings(project.id, { spikeThresholdPerMin: parsed });
       setSetup(updated);
       setSpikeThresholdInput(String(updated.spikeThresholdPerMin));
       showToast(`スパイク保護閾値を ${updated.spikeThresholdPerMin} 件/分に保存しました`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "スパイク保護閾値を保存できませんでした";
-      setSpikeError(msg);
-      showToast(msg, "danger");
-    } finally {
-      setBusy(null);
-    }
+    }, setSpikeError);
   }
 
-  async function handleCreateUploadToken() {
-    setBusy("upload-token");
-    try {
-      const issued = await createSymbolUploadToken(project.id);
-      setUploadTokenResult(issued);
+  function handleCreateUploadToken() {
+    return runAction("upload-token", "アップロードトークンを発行できませんでした", async () => {
+      setUploadTokenResult(await createSymbolUploadToken(project.id));
       showToast("sentry-cli 用の一時アップロードトークンを発行しました（1時間有効）");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "アップロードトークンを発行できませんでした", "danger");
-    } finally {
-      setBusy(null);
-    }
+    });
   }
 
-  async function copyFullDsn() {
-    setBusy("dsn-copy");
-    try {
-      const dsnInfo = await fetchProjectDsn(project.id);
-      await navigator.clipboard.writeText(dsnInfo.dsn);
+  function copyFullDsn() {
+    return runAction("dsn-copy", "DSN をコピーできませんでした", async () => {
+      const { dsn } = await fetchProjectDsn(project.id);
+      await navigator.clipboard.writeText(dsn);
       showToast("Sentry DSN をコピーしました");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "DSN をコピーできませんでした", "danger");
-    } finally {
-      setBusy(null);
-    }
+    });
   }
 
-  async function confirmRotateDsn() {
-    setBusy("rotate-dsn");
-    try {
+  function confirmRotateDsn() {
+    return runAction("rotate-dsn", "DSN キーを再発行できませんでした", async () => {
       const rotated = await rotateProjectDsn(project.id);
       if (rotated.setup) setSetup(rotated.setup);
-      setRotateDsnOpen(false);
+      rotateDsnDialog.onClose();
       showToast("Sentry DSN キーを再発行しました");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "DSN キーを再発行できませんでした", "danger");
-    } finally {
-      setBusy(null);
-    }
+    });
   }
 
-  async function runSample(engine: EngineId) {
-    setBusy("test");
-    try {
+  function runSample(engine: EngineId) {
+    return runAction("test", "サンプル送信に失敗しました", async () => {
       const res = await triggerTestError(project.id, engine);
       setLastTestIssueId(res.issueId);
       showToast("サンプルエラーを記録しました");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "サンプル送信に失敗しました", "danger");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function copyText(label: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      showToast(`${label}をコピーしました`);
-      return true;
-    } catch {
-      showToast("コピーできませんでした", "danger");
-      return false;
-    }
+    });
   }
 
   async function copyAiPrompt() {
@@ -345,19 +308,24 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
   }
 
   async function launchGemini() {
-    let copied = false;
-    try {
-      await navigator.clipboard.writeText(aiPrompt);
-      copied = true;
-    } catch {
-      copied = false;
-    }
+    const copied = await writeClipboard(aiPrompt);
     window.open(launcherUrls.geminiUrl, "_blank", "noopener,noreferrer");
     if (copied) {
       showToast("プロンプトをコピーしました。開いた Gemini の入力欄に貼り付けて送信してください");
     } else {
       showToast("自動コピーできませんでした。下の「送信するプロンプトを確認」からコピーして Gemini に貼り付けてください", "danger");
     }
+  }
+
+  function copyRow(name: string, value: string, label: string, aria = label + " をコピー") {
+    return (
+      <DetailRow key={name} label={name} className="clip-inline-copy">
+        <code className="clip-num">{value}</code>
+        <Button variant="ghost" size="sm" aria-label={aria} onClick={() => void copyText(label, value)}>
+          <Copy size={15} aria-hidden="true" />
+        </Button>
+      </DetailRow>
+    );
   }
 
   const developerPanel = (
@@ -385,124 +353,59 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
         })}
       </div>
 
-      {devTab === "connection" && (
-        <div
-          id="clip-dev-panel-connection"
-          role="tabpanel"
-          aria-labelledby="clip-dev-tab-connection"
-          className="clip-dev-panel"
-        >
-          {loading && !setup ? (
+      <div key={devTab} id={`clip-dev-panel-${devTab}`} role="tabpanel"
+        aria-labelledby={`clip-dev-tab-${devTab}`} className="clip-dev-panel">
+        {devTab === "connection" && (
+          loading && !setup ? (
             <Skeleton variant="block" />
           ) : setup ? (
             <div className="clip-dev-rows">
               <div className="clip-dev-row">
                 <dl className="clip-kv">
-                  <div>
-                    <dt>Sentry DSN</dt>
-                    <dd className="clip-dev-dsn-cell">
-                      <code className="clip-num">{setup.dsnHint}</code>
-                      <div className="clip-actions">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          busy={busy === "dsn-copy"}
-                          onClick={() => void copyFullDsn()}
-                        >
-                          <Copy size={15} aria-hidden="true" />
-                          DSN をコピー
-                        </Button>
-                        {canManage && (
-                          <Button variant="danger" size="sm" onClick={() => setRotateDsnOpen(true)}>
-                            <ArrowsClockwise size={15} aria-hidden="true" />
-                            DSN キーを再発行
-                          </Button>
-                        )}
-                      </div>
-                      <span className="clip-muted">発行 {formatDateTime(setup.dsnRotatedAt)}</span>
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Envelope URL</dt>
-                    <dd className="clip-inline-copy">
-                      <code className="clip-num">{setup.envelopeEndpoint}</code>
+                  <DetailRow label="Sentry DSN" className="clip-dev-dsn-cell">
+                    <code className="clip-num">{setup.dsnHint}</code>
+                    <div className="clip-actions">
                       <Button
-                        variant="ghost"
+                        variant="secondary"
                         size="sm"
-                        aria-label="Envelope URL をコピー"
-                        onClick={() => void copyText("Envelope URL", setup.envelopeEndpoint)}
+                        busy={busy === "dsn-copy"}
+                        onClick={() => void copyFullDsn()}
                       >
                         <Copy size={15} aria-hidden="true" />
+                        DSN をコピー
                       </Button>
-                    </dd>
-                  </div>
+                      {canManage && (
+                        <Button variant="danger" size="sm" onClick={rotateDsnDialog.show}>
+                          <ArrowsClockwise size={15} aria-hidden="true" />
+                          DSN キーを再発行
+                        </Button>
+                      )}
+                    </div>
+                    <span className="clip-muted">発行 {formatDateTime(setup.dsnRotatedAt)}</span>
+                  </DetailRow>
+                  {copyRow("Envelope URL", setup.envelopeEndpoint, "Envelope URL")}
                 </dl>
               </div>
             </div>
-          ) : null}
-        </div>
-      )}
+          ) : null
+        )}
 
-      {devTab === "symbols" && (
-        <div
-          id="clip-dev-panel-symbols"
-          role="tabpanel"
-          aria-labelledby="clip-dev-tab-symbols"
-          className="clip-dev-panel"
-        >
+        {devTab === "symbols" && (
           <div className="clip-dev-rows">
             {setup && (
               <>
-                <div className="clip-dev-row">
-                  <label className="clip-dev-toggle">
-                    <input
-                      type="checkbox"
-                      checked={setup.usePublicSymbols}
-                      disabled={!canManage || busy === "usePublicSymbols"}
-                      onChange={(e) => void toggleSymbolSetting("usePublicSymbols", e.target.checked)}
-                    />
-                    <span className="clip-dev-toggle__text">
-                      <strong>公開シンボルサーバーを利用する（推奨）</strong>
-                      <small className="clip-muted">
-                        Microsoft 公開シンボルサーバー等を参照し、Windows OS・GPU ドライバ DLL の関数名を自動解決します。
-                      </small>
-                    </span>
-                  </label>
-                </div>
-
-                <div className="clip-dev-row">
-                  <label className="clip-dev-toggle">
-                    <input
-                      type="checkbox"
-                      checked={setup.retainRawMinidump}
-                      disabled={!canManage || busy === "retainRawMinidump"}
-                      onChange={(e) => void toggleSymbolSetting("retainRawMinidump", e.target.checked)}
-                    />
-                    <span className="clip-dev-toggle__text">
-                      <strong>生 minidump を保持する（通常は OFF 推奨）</strong>
-                      <small className="clip-muted">
-                        OFF の場合、シンボル解決直後に生 minidump バイナリをストレージから即時削除してプライバシーを保護します。
-                      </small>
-                    </span>
-                  </label>
-                </div>
-
-                <div className="clip-dev-row">
-                  <label className="clip-dev-toggle">
-                    <input
-                      type="checkbox"
-                      checked={setup.aiExplainEnabled}
-                      disabled={!canManage || busy === "aiExplainEnabled"}
-                      onChange={(e) => void toggleSymbolSetting("aiExplainEnabled", e.target.checked)}
-                    />
-                    <span className="clip-dev-toggle__text">
-                      <strong>AI 自動要約を利用する</strong>
-                      <small className="clip-muted">
-                        OFF にすると、エラーデータを Workers AI に送信せずルールベースの要約のみ表示します。
-                      </small>
-                    </span>
-                  </label>
-                </div>
+                {symbolOptions.map(({ key, title, description }) => (
+                  <div className="clip-dev-row" key={key}>
+                    <label className="clip-dev-toggle">
+                      <input type="checkbox" checked={setup[key]} disabled={!canManage || busy === key}
+                        onChange={event => void toggleSetting(key, event.target.checked)} />
+                      <span className="clip-dev-toggle__text">
+                        <strong>{title}</strong>
+                        <small className="clip-muted">{description}</small>
+                      </span>
+                    </label>
+                  </div>
+                ))}
 
                 <div className="clip-dev-row">
                   {canManage ? (
@@ -591,20 +494,7 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
                       有効期限: <strong className="clip-num">{formatDateTime(uploadTokenResult.expiresAt)}</strong>（1時間有効・再表示不可）
                     </span>
                     <dl className="clip-kv">
-                      <div>
-                        <dt>一時トークン</dt>
-                        <dd className="clip-inline-copy">
-                          <code className="clip-num">{uploadTokenResult.token}</code>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            aria-label="一時アップロードトークンをコピー"
-                            onClick={() => void copyText("一時アップロードトークン", uploadTokenResult.token)}
-                          >
-                            <Copy size={15} aria-hidden="true" />
-                          </Button>
-                        </dd>
-                      </div>
+                      {copyRow("一時トークン", uploadTokenResult.token, "一時アップロードトークン", "一時アップロードトークンをコピー")}
                     </dl>
                     <CodeBlock label="sentry-cli コマンド例" text={uploadTokenResult.commandExample} />
                   </div>
@@ -673,86 +563,39 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
                   {debugFilesLoading ? "読み込み中…" : "登録済みのデバッグシンボルはまだありません。"}
                 </p>
               ) : (
-                <div className="clip-docs-table-wrap" tabIndex={0} role="region" aria-label="登録済みデバッグシンボル一覧">
-                  <table className="clip-docs-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">ファイル名</th>
-                        <th scope="col">種別</th>
-                        <th scope="col">Debug ID</th>
-                        <th scope="col">リリース</th>
-                        <th scope="col">サイズ</th>
-                        <th scope="col">登録日時</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {debugFiles.map((file) => (
-                        <tr key={file.id}>
-                          <td><code>{file.objectName}</code></td>
-                          <td><Tag tone="outline">{DEBUG_FILE_TYPE_LABELS[file.fileType] ?? file.fileType}</Tag></td>
-                          <td><code className="clip-num">{file.debugId}</code></td>
-                          <td className="clip-num">{file.release || "—"}</td>
-                          <td className="clip-num">
-                            {file.sizeBytes >= 1024 * 1024
-                              ? `${(file.sizeBytes / (1024 * 1024)).toFixed(1)} MiB`
-                              : file.sizeBytes >= 1024
-                                ? `${(file.sizeBytes / 1024).toFixed(1)} KiB`
-                                : `${file.sizeBytes} B`}
-                          </td>
-                          <td className="clip-num">{formatDateTime(file.uploadedAt)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <DocsTable label="登録済みデバッグシンボル一覧"
+                  columns={["ファイル名", "種別", "Debug ID", "リリース", "サイズ", "登録日時"]}>
+                  {debugFiles.map((file) => (
+                    <tr key={file.id}>
+                      <td><code>{file.objectName}</code></td>
+                      <td><Tag tone="outline">{DEBUG_FILE_TYPE_LABELS[file.fileType] ?? file.fileType}</Tag></td>
+                      <td><code className="clip-num">{file.debugId}</code></td>
+                      <td className="clip-num">{file.release || "—"}</td>
+                      <td className="clip-num">
+                        {file.sizeBytes >= 1024 * 1024
+                          ? `${(file.sizeBytes / (1024 * 1024)).toFixed(1)} MiB`
+                          : file.sizeBytes >= 1024
+                            ? `${(file.sizeBytes / 1024).toFixed(1)} KiB`
+                            : `${file.sizeBytes} B`}
+                      </td>
+                      <td className="clip-num">{formatDateTime(file.uploadedAt)}</td>
+                    </tr>
+                  ))}
+                </DocsTable>
               )}
             </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {devTab === "mcp" && (
-        <div
-          id="clip-dev-panel-mcp"
-          role="tabpanel"
-          aria-labelledby="clip-dev-tab-mcp"
-          className="clip-dev-panel"
-        >
+        {devTab === "mcp" && (
           <div className="clip-dev-rows">
             <div className="clip-dev-row">
               <dl className="clip-kv">
-                <div>
-                  <dt>Remote MCP</dt>
-                  <dd className="clip-inline-copy">
-                    <code className="clip-num">{setup?.mcpEndpoint ?? DEFAULT_ARITO_MCP_URL}</code>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      aria-label="MCP URL をコピー"
-                      onClick={() => void copyText("MCP URL", setup?.mcpEndpoint ?? DEFAULT_ARITO_MCP_URL)}
-                    >
-                      <Copy size={15} aria-hidden="true" />
-                    </Button>
-                  </dd>
-                </div>
-                <div>
-                  <dt>サークル ID</dt>
-                  <dd className="clip-inline-copy">
-                    <code className="clip-num">{project.circleId}</code>
-                    <Button variant="ghost" size="sm" aria-label="サークル ID をコピー" onClick={() => void copyText("サークル ID", project.circleId)}>
-                      <Copy size={15} aria-hidden="true" />
-                    </Button>
-                  </dd>
-                </div>
-                <div>
-                  <dt>作品 ID</dt>
-                  <dd className="clip-inline-copy">
-                    <code className="clip-num">{project.id}</code>
-                    <Button variant="ghost" size="sm" aria-label="作品 ID をコピー" onClick={() => void copyText("作品 ID", project.id)}>
-                      <Copy size={15} aria-hidden="true" />
-                    </Button>
-                  </dd>
-                </div>
+                {([
+                  ["Remote MCP", setup?.mcpEndpoint ?? DEFAULT_ARITO_MCP_URL, "MCP URL"],
+                  ["サークル ID", project.circleId, "サークル ID"],
+                  ["作品 ID", project.id, "作品 ID"],
+                ] as const).map(([name, value, label]) => copyRow(name, value, label))}
               </dl>
             </div>
 
@@ -760,24 +603,15 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
               <details className="clip-dev-subdetails">
                 <summary>利用可能な MCP ツール（{CLIP_TOOL_NAMES.length}）</summary>
                 <div className="clip-dev-subdetails__body">
-                  <div className="clip-docs-table-wrap" tabIndex={0} role="region" aria-label="利用可能な MCP ツール一覧">
-                    <table className="clip-docs-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">ツール名</th>
-                          <th scope="col">概要</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {CLIP_TOOL_NAMES.map((name) => (
-                          <tr key={name}>
-                            <td><code>clip_{name}</code></td>
-                            <td>{CLIP_TOOL_CATALOG[name].title}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <DocsTable label="利用可能な MCP ツール一覧"
+                    columns={["ツール名", "概要"]}>
+                    {CLIP_TOOL_NAMES.map((name) => (
+                      <tr key={name}>
+                        <td><code>clip_{name}</code></td>
+                        <td>{CLIP_TOOL_CATALOG[name].title}</td>
+                      </tr>
+                    ))}
+                  </DocsTable>
                 </div>
               </details>
             </div>
@@ -787,19 +621,11 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
                 <div className="clip-dev-test-row">
                   <span className="clip-dev-test-row__label">テスト送信</span>
                   <div className="clip-actions">
-                    <div className="inline-select clip-toolbar__select">
-                      <Cpu size={16} className="inline-select__icon" aria-hidden="true" />
-                      <select
-                        aria-label="サンプルエラーのエンジン"
-                        value={sampleEngine}
-                        onChange={(e) => setSampleEngine(e.target.value as EngineId)}
-                      >
-                        {ENGINES.map((engineId) => (
-                          <option key={engineId} value={engineId}>{ENGINE_LABELS[engineId]}</option>
-                        ))}
-                      </select>
-                      <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-                    </div>
+                    <InlineSelect className="inline-select clip-toolbar__select" icon={Cpu} iconSize={16}
+                      label="サンプルエラーのエンジン" value={sampleEngine}
+                      onChange={event => setSampleEngine(event.target.value as EngineId)}>
+                      {ENGINES.map(id => <option key={id} value={id}>{ENGINE_LABELS[id]}</option>)}
+                    </InlineSelect>
                     <Button
                       variant="secondary"
                       size="sm"
@@ -821,8 +647,8 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
               </div>
             )}
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </section>
   );
 
@@ -843,7 +669,7 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
                   variant={setup.enabled ? "secondary" : "primary"}
                   size="sm"
                   disabled={busy === "toggle"}
-                  onClick={() => void toggleEnabled(!setup.enabled)}
+                  onClick={() => void toggleSetting("enabled", !setup.enabled)}
                 >
                   {setup.enabled ? "受付を停止" : "受付を再開"}
                 </Button>
@@ -861,48 +687,25 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
         <h2 id="clip-setup-ai-heading" className="clip-setup-card__title">AI に導入をまかせる</h2>
 
         <ol className="clip-setup-steps" aria-label="導入の流れ">
-          <li>
-            <span className="clip-setup-steps__num num" aria-hidden="true">01</span>
-            <span>AI を開く</span>
-          </li>
-          <li>
-            <span className="clip-setup-steps__num num" aria-hidden="true">02</span>
-            <span>ReleaseKit MCP を承認</span>
-          </li>
-          <li>
-            <span className="clip-setup-steps__num num" aria-hidden="true">03</span>
-            <span>自動導入・疎通確認・定期監視</span>
-          </li>
+          {["AI を開く", "ReleaseKit MCP を承認", "自動導入・疎通確認・定期監視"].map((label, index) => (
+            <li key={label}>
+              <span className="clip-setup-steps__num num" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+              <span>{label}</span>
+            </li>
+          ))}
         </ol>
 
         <div className="clip-ai-tiles" role="group" aria-label="AI セットアップを起動">
-          <a
-            className="clip-ai-tile"
-            href={launcherUrls.chatgptUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <span className="clip-ai-tile__head">
-              <span className="clip-ai-tile__name">ChatGPT</span>
-              <ArrowSquareOut size={15} className="clip-ai-tile__icon" aria-hidden="true" />
-            </span>
-            <span className="clip-ai-tile__sub">入力済みで開く</span>
-            <span className="vh">（新しいタブで開く）</span>
-          </a>
-
-          <a
-            className="clip-ai-tile"
-            href={launcherUrls.claudeUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <span className="clip-ai-tile__head">
-              <span className="clip-ai-tile__name">Claude</span>
-              <ArrowSquareOut size={15} className="clip-ai-tile__icon" aria-hidden="true" />
-            </span>
-            <span className="clip-ai-tile__sub">入力済みで開く</span>
-            <span className="vh">（新しいタブで開く）</span>
-          </a>
+          {([["ChatGPT", launcherUrls.chatgptUrl], ["Claude", launcherUrls.claudeUrl]] as const).map(([name, href]) => (
+            <a key={name} className="clip-ai-tile" href={href} target="_blank" rel="noopener noreferrer">
+              <span className="clip-ai-tile__head">
+                <span className="clip-ai-tile__name">{name}</span>
+                <ArrowSquareOut size={15} className="clip-ai-tile__icon" aria-hidden="true" />
+              </span>
+              <span className="clip-ai-tile__sub">入力済みで開く</span>
+              <span className="vh">（新しいタブで開く）</span>
+            </a>
+          ))}
 
           <button
             type="button"
@@ -968,19 +771,10 @@ export function SetupView({ project, developerMode }: { project: DomainProject; 
         </details>
       )}
 
-      <Modal open={rotateDsnOpen} title="Sentry DSN キーを再発行" onClose={() => setRotateDsnOpen(false)}>
-        <div className="clip-modal-stack form-stack">
-          <Notice tone="warning">
-            旧 DSN が設定された SDK やプラグインからの送信は直ちに停止します。再発行後に新しい DSN を設定してください。
-          </Notice>
-          <div className="clip-modal-actions form-actions">
-            <Button variant="secondary" onClick={() => setRotateDsnOpen(false)}>キャンセル</Button>
-            <Button variant="danger-solid" busy={busy === "rotate-dsn"} onClick={() => void confirmRotateDsn()}>
-              再発行する
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      <ConfirmAction {...rotateDsnDialog.props} title="Sentry DSN キーを再発行"
+        busy={busy === "rotate-dsn"} action="再発行する" tone="warning" onConfirm={confirmRotateDsn}>
+        旧 DSN が設定された SDK やプラグインからの送信は直ちに停止します。再発行後に新しい DSN を設定してください。
+      </ConfirmAction>
     </div>
   );
 }

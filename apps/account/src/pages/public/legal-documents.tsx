@@ -11,8 +11,8 @@ export const BRAND = "ReleaseKit";
 export const LEGAL_CONTACT = import.meta.env.VITE_LEGAL_CONTACT?.trim() || "support@releasekit.app";
 export const STATUS_PAGE_URL = import.meta.env.VITE_STATUS_PAGE_URL?.trim() || "https://status.releasekit.app";
 
-export type LegalSection = { heading: string; body: ReactNode };
-export type LegalDocument = { lead: ReactNode; sections: LegalSection[] };
+type LegalSection = { heading: string; body: ReactNode };
+type LegalDocument = { lead: ReactNode; sections: LegalSection[] };
 
 type ServiceProfile = {
   name: string;
@@ -54,6 +54,12 @@ const ACCOUNT_SENTRY: ExternalSend = {
   recipient: "Functional Software, Inc.（Sentry、米国）",
   data: "発生したエラーの内容、閲覧していたページ、端末・ブラウザの情報、IPアドレス、利用者ID・表示名・メールアドレス。エラーが起きたときと「不具合の報告・ご意見」を送信したときは、その直前の画面の表示と操作の記録（表示テキストと入力欄の内容は伏せ、画像・動画などの媒体は記録しません）。「不具合の報告・ご意見」から送信したときは、その本文と、利用者が追加したときは画面のスクリーンショット。これらの情報は米国のSentryサーバーへ送信します",
 };
+
+const COMMON_PURPOSES = [
+  "不正利用の防止、障害の検知と対応",
+  "問い合わせ、不具合の報告・ご意見への対応",
+  "利用状況の分析、本サービスの改善",
+];
 
 const SERVICES: Record<LegalService, ServiceProfile> = {
   account: {
@@ -143,9 +149,7 @@ const SERVICES: Record<LegalService, ServiceProfile> = {
     ],
     purposes: [
       "本サービスの提供（ログイン、バナーの管理、公開JSONと画像・動画の配信）",
-      "不正利用の防止、障害の検知と対応",
-      "問い合わせ、不具合の報告・ご意見への対応",
-      "利用状況の分析、本サービスの改善",
+      ...COMMON_PURPOSES,
     ],
     processors: [
       "Cloudflare, Inc.（米国）：本サービスの配信、データ・画像・動画の保存",
@@ -188,9 +192,7 @@ const SERVICES: Record<LegalService, ServiceProfile> = {
     ],
     purposes: [
       "本サービスの提供（ログイン、リンクの管理、固定URLの転送、リンクを探す補助）",
-      "不正利用の防止、障害の検知と対応",
-      "問い合わせ、不具合の報告・ご意見への対応",
-      "利用状況の分析、本サービスの改善",
+      ...COMMON_PURPOSES,
     ],
     processors: [
       "Cloudflare, Inc.（米国）：本サービスの配信、データの保存",
@@ -228,9 +230,7 @@ const SERVICES: Record<LegalService, ServiceProfile> = {
     ],
     purposes: [
       "本サービスの提供（ログイン、更新履歴の管理、公開JSONの配信、リンク機能による固定リンクの発行）",
-      "不正利用の防止、障害の検知と対応",
-      "問い合わせ、不具合の報告・ご意見への対応",
-      "利用状況の分析、本サービスの改善",
+      ...COMMON_PURPOSES,
     ],
     processors: [
       "Cloudflare, Inc.（米国）：本サービスの配信、データの保存",
@@ -282,9 +282,7 @@ const SERVICES: Record<LegalService, ServiceProfile> = {
     ],
     purposes: [
       "本サービスの提供（ログイン、エラー情報の自動収集・集約、対応状況の管理、構造化データの出力）",
-      "不正利用の防止、障害の検知と対応",
-      "問い合わせ、不具合の報告・ご意見への対応",
-      "利用状況の分析、本サービスの改善",
+      ...COMMON_PURPOSES,
     ],
     processors: [
       "Cloudflare, Inc.（米国）：本サービスの配信、エラー情報および設定データの保存",

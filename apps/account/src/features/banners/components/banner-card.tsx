@@ -1,49 +1,28 @@
 import { useState } from "react";
-import {
-  ArrowSquareOut,
-  ArrowUpRight,
-  CalendarBlank,
-  CheckCircle,
-  Clock,
-  CopySimple,
-  FilmStrip,
-  PauseCircle,
-  Pause,
-  PencilSimple,
-  Play,
-  StopCircle,
-  Trash,
-  Users,
-} from "@phosphor-icons/react";
+import { ArrowSquareOut, ArrowUpRight, CalendarBlank, Clock, FilmStrip, PauseCircle, StopCircle, Users } from "@phosphor-icons/react";
 import { IconButton, SavingIndicator } from "@service-arito/ui";
 import { MediaPreview } from "./media-preview";
-import type { BannerDisplayState } from "../lib/banner-context";
-import {
-  displayUrl,
-  formatFullPeriod,
-  formatPeriod,
-  localeLabel,
-} from "../lib/format";
-import type { ManagedBanner } from "../lib/types";
+import { BannerActions, type BannerView, stateLabels } from "./banner-actions";
+import { displayUrl, formatFullPeriod, formatPeriod, localeLabel } from "../lib/format";
 
-const stateLabels: Record<BannerDisplayState, string> = {
-  active: "公開中",
-  scheduled: "予約",
-  paused: "停止中",
-  ended: "終了",
+const inactiveStates = {
+  scheduled: { icon: Clock, dot: "vdot--scheduled" },
+  paused: { icon: PauseCircle, dot: "vdot--paused" },
+  ended: { icon: StopCircle, dot: "vdot--empty" },
 };
-const stateIcons: Record<BannerDisplayState, typeof CheckCircle> = {
-  active: CheckCircle,
-  scheduled: Clock,
-  paused: PauseCircle,
-  ended: StopCircle,
-};
-const stateDotClass: Record<BannerDisplayState, string> = {
-  active: "vdot--active",
-  scheduled: "vdot--scheduled",
-  paused: "vdot--paused",
-  ended: "vdot--empty",
-};
+
+function LocaleChip({ locale, extra = false }: { locale: string; extra?: boolean }) {
+  const status = extra ? "対象外" : "未設定";
+  const title = `${localeLabel(locale)}（${locale}）：${status}（配信されません）`;
+  return (
+    <li title={title} data-locale-status={extra ? "extra" : "missing"}
+      className={extra ? "locale-chip locale-chip--extra" : "locale-chip locale-chip--missing locale-status-chip is-empty"}>
+      {extra && <span className="locale-chip__mark locale-chip__mark--missing" aria-hidden="true" />}
+      <span aria-hidden="true">{locale} {status}</span>
+      <span className="vh">{title}</span>
+    </li>
+  );
+}
 
 export type CardDelivery = {
   locale: string;
@@ -51,68 +30,32 @@ export type CardDelivery = {
   upcoming: boolean;
 };
 
-export function BannerCard({
-  banner,
-  state,
-  languages,
-  singleLanguage,
-  isCircleScope,
-  previewLocale,
-  delivery,
-  sharedFromCircle,
-  selected = false,
-  totalCount = 1,
-  canUpdate,
-  canDelete,
-  canDuplicate,
-  pausing,
-  onSelect,
-  onEdit,
-  onDelete,
-  onDuplicate,
-  onTogglePause,
-  onOpenCircle,
-}: {
-  banner: ManagedBanner;
-  state: BannerDisplayState;
-  languages: readonly { locale: string; isDefault: boolean }[];
-  singleLanguage: boolean;
+export function BannerCard(props: BannerView & {
   isCircleScope: boolean;
   previewLocale: string | null;
   delivery: CardDelivery | null;
-  sharedFromCircle: boolean;
   selected?: boolean;
   totalCount?: number;
-  canUpdate: boolean;
-  canDelete: boolean;
-  canDuplicate: boolean;
-  pausing: boolean;
   onSelect?: () => void;
-  onEdit: () => void;
-  onDelete: () => void;
-  onDuplicate: () => void;
-  onTogglePause: () => void;
   onOpenCircle: (() => void) | null;
 }) {
+  const { banner, state, languages, singleLanguage, isCircleScope, previewLocale, delivery,
+    sharedFromCircle, selected, totalCount = 1, pausing, onSelect, onOpenCircle } = props;
   const [duration, setDuration] = useState<{
     src: string;
     text: string | null;
   } | null>(null);
-  const primary =
-    previewLocale !== null
-      ? banner.variants.find((item) => item.locale === previewLocale)
-      : (languages
-          .map((language) =>
-            banner.variants.find((item) => item.locale === language.locale),
-          )
-          .find((item) => item !== undefined) ?? banner.variants[0]);
-  const StateIcon = stateIcons[state];
+  const byLocale = (locale: string) => banner.variants.find(item => item.locale === locale);
+  const primary = previewLocale !== null ? byLocale(previewLocale)
+    : languages.map(language => byLocale(language.locale)).find(Boolean) ?? banner.variants[0];
+  const missingLabel = singleLanguage || previewLocale === null ? "未設定" : `${previewLocale} 未設定`;
+  const badge = state !== "active" ? inactiveStates[state] : null;
+  const StateIcon = badge?.icon;
   const extras = isCircleScope && languages.length > 1
-    ? banner.variants.filter(
-        (variant) =>
-          !languages.some((language) => language.locale === variant.locale),
-      )
+    ? banner.variants.filter(variant => !languages.some(language => language.locale === variant.locale))
     : [];
+  const position = delivery && delivery.position !== null && totalCount > 1
+    ? `${delivery.locale} ${delivery.upcoming ? "開始後" : "配信"} ${delivery.position}番目` : null;
   const missingLanguages = languages.length > 1
     ? languages.filter(language => banner.missingLocales.includes(language.locale))
     : [];
@@ -144,16 +87,16 @@ export function BannerCard({
           />
         ) : (
           <p className="banner-card__missing">
-            {singleLanguage ? "未設定" : `${previewLocale} 未設定`}
+            {missingLabel}
           </p>
         )}
-        {state !== "active" && (
+        {badge && StateIcon && (
           <span
             className={`banner-card__pill banner-card__state banner-card__state--${state}`}
             data-banner-state={state}
             title={stateLabels[state]}
           >
-            <span className={`vdot vdot--sm ${stateDotClass[state]}`} aria-hidden="true" />
+            <span className={`vdot vdot--sm ${badge.dot}`} aria-hidden="true" />
             <StateIcon size={13} aria-hidden="true" />
             <span>{stateLabels[state]}</span>
           </span>
@@ -179,21 +122,10 @@ export function BannerCard({
             <span className="vh">動画</span>
           </span>
         )}
-        {delivery && delivery.position !== null && totalCount > 1 && (
-          <span
-            className="banner-card__pill banner-card__pos num"
-            title={
-              delivery.upcoming
-                ? `${delivery.locale} 開始後 ${delivery.position}番目`
-                : `${delivery.locale} 配信 ${delivery.position}番目`
-            }
-          >
-            <span aria-hidden="true">#{delivery.position}</span>
-            <span className="vh">
-              {delivery.upcoming
-                ? `${delivery.locale} 開始後 ${delivery.position}番目`
-                : `${delivery.locale} 配信 ${delivery.position}番目`}
-            </span>
+        {position && (
+          <span className="banner-card__pill banner-card__pos num" title={position}>
+            <span aria-hidden="true">#{delivery?.position}</span>
+            <span className="vh">{position}</span>
           </span>
         )}
       </div>
@@ -221,44 +153,15 @@ export function BannerCard({
           </div>
         ) : (
           <p className="banner-card__delivery is-off">
-            {singleLanguage ? "未設定" : `${previewLocale} 未設定`}
+            {missingLabel}
           </p>
         )}
         {hasMeta && (
           <div className="banner-card__meta">
             {showLocaleChips && (
               <ul className="locale-chips" aria-label="未設定の言語">
-                {missingLanguages.map((language) => {
-                  const label = localeLabel(language.locale);
-                  const statusLabel = `${label}（${language.locale}）：未設定（配信されません）`;
-                  return (
-                    <li
-                      key={language.locale}
-                      className="locale-chip locale-chip--missing locale-status-chip is-empty"
-                      data-locale-status="missing"
-                      title={statusLabel}
-                    >
-                      <span aria-hidden="true">{`${language.locale} 未設定`}</span>
-                      <span className="vh">{statusLabel}</span>
-                    </li>
-                  );
-                })}
-                {extras.map((variant) => {
-                  const label = localeLabel(variant.locale);
-                  const statusLabel = `${label}（${variant.locale}）：対象外（配信されません）`;
-                  return (
-                    <li
-                      key={variant.locale}
-                      className="locale-chip locale-chip--extra"
-                      data-locale-status="extra"
-                      title={statusLabel}
-                    >
-                      <span className="locale-chip__mark locale-chip__mark--missing" aria-hidden="true" />
-                      <span aria-hidden="true">{`${variant.locale} 対象外`}</span>
-                      <span className="vh">{statusLabel}</span>
-                    </li>
-                  );
-                })}
+                {missingLanguages.map(({ locale }) => <LocaleChip key={locale} locale={locale} />)}
+                {extras.map(({ locale }) => <LocaleChip key={locale} locale={locale} extra />)}
               </ul>
             )}
             {banner.scope === "circle" && banner.excludedWorkIds.length > 0 && (
@@ -305,45 +208,7 @@ export function BannerCard({
                   <ArrowSquareOut size={16} aria-hidden="true" />
                 </IconButton>
               )
-            ) : (
-              <>
-                {canUpdate &&
-                  (banner.paused ? (
-                    <IconButton
-                      label="再開"
-                      disabled={pausing}
-                      onClick={onTogglePause}
-                      title="表示期間を変えず、公開を再開します。"
-                    >
-                      <Play size={16} aria-hidden="true" />
-                    </IconButton>
-                  ) : (
-                    <IconButton
-                      label="一時停止"
-                      disabled={pausing}
-                      onClick={onTogglePause}
-                      title="表示期間を変えず、公開から外します。"
-                    >
-                      <Pause size={16} aria-hidden="true" />
-                    </IconButton>
-                  ))}
-                {canDuplicate && (
-                  <IconButton label="複製" title="複製" onClick={onDuplicate}>
-                    <CopySimple size={16} aria-hidden="true" />
-                  </IconButton>
-                )}
-                {canUpdate && (
-                  <IconButton label="編集" title="編集" onClick={onEdit}>
-                    <PencilSimple size={16} aria-hidden="true" />
-                  </IconButton>
-                )}
-                {canDelete && (
-                  <IconButton label="削除" title="削除" onClick={onDelete}>
-                    <Trash size={16} aria-hidden="true" />
-                  </IconButton>
-                )}
-              </>
-            )}
+            ) : <BannerActions compact view={props} />}
           </div>
         </div>
       </div>

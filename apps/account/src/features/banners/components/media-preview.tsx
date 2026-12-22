@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode, type SyntheticEvent } from "react";
+import { useEffect, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { Image, Warning, WarningCircle } from "@phosphor-icons/react";
 import { IMAGE_CONTENT_TYPES, MAX_MEDIA_BYTES, VIDEO_CONTENT_TYPES } from "@service-arito/banner-core/browser";
 import type { ManagedBannerVariant, MediaGuidance } from "../lib/types";
@@ -76,6 +76,25 @@ export function MediaPreview({ src, mediaType, controls = true, onDetails, onDur
   onDuration?: (duration: string | null) => void;
 }) {
   const [failed, setFailed] = useState<string | null>(null);
+  const video = useRef<HTMLVideoElement>(null);
+  const [loadedSrc, setLoadedSrc] = useState<string>();
+  useEffect(() => {
+    const element = video.current;
+    if (!element || !src || loadedSrc === src) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setLoadedSrc(src);
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) {
+        setLoadedSrc(src);
+        observer.disconnect();
+      }
+    }, { rootMargin: "200px" });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [src, mediaType, loadedSrc]);
+
   if (!src || !mediaType) {
     return <Image className="media-placeholder" size={26} aria-hidden="true" />;
   }
@@ -83,11 +102,12 @@ export function MediaPreview({ src, mediaType, controls = true, onDetails, onDur
     return <span className="media-failed" role="img" aria-label="読み込めませんでした"><WarningCircle size={22} aria-hidden="true" />読み込めませんでした</span>;
   }
   if (mediaType === "image") {
-    return <img src={src} alt="" loading="lazy" onError={() => setFailed(src)} onLoad={(event) => { onDetails?.(mediaDetails(event)); onDimensions?.(event.currentTarget.naturalWidth, event.currentTarget.naturalHeight); }} />;
+    return <img src={src} alt="" loading="lazy" decoding="async" onError={() => setFailed(src)} onLoad={(event) => { onDetails?.(mediaDetails(event)); onDimensions?.(event.currentTarget.naturalWidth, event.currentTarget.naturalHeight); }} />;
   }
   // 操作部の無い一覧のプレビューでは、再生しないと何も描かないブラウザ（Safari など）があるため、
   // 0.1秒の位置を指定して先頭のフレームを出させる
-  return <video src={controls ? src : `${src}#t=0.1`} controls={controls} muted={!controls} playsInline preload="metadata" aria-label="バナー動画"
+  const visible = loadedSrc === src;
+  return <video ref={video} src={visible ? (controls ? src : `${src}#t=0.1`) : undefined} controls={controls} muted={!controls} playsInline preload={visible ? "metadata" : "none"} aria-label="バナー動画"
     onError={() => setFailed(src)}
     onLoadedMetadata={(event) => {
       onDetails?.(mediaDetails(event));

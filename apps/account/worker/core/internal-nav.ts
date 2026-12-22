@@ -99,11 +99,21 @@ function sanitizeNavItem(item: z.infer<typeof rawExtraNavItemSchema>): ExtraNavI
   };
 }
 
+let lastConfig: { id: InternalNavEnv["INTERNAL_STAFF_CIRCLE_ID"]; json: InternalNavEnv["INTERNAL_NAV_ITEMS_JSON"]; value: ParsedInternalNavConfig | null } | undefined;
+
+export function parseInternalNavConfig(env: InternalNavEnv): ParsedInternalNavConfig | null {
+  const { INTERNAL_STAFF_CIRCLE_ID: id, INTERNAL_NAV_ITEMS_JSON: json } = env;
+  if (lastConfig && lastConfig.id === id && lastConfig.json === json) return lastConfig.value;
+  const value = parseConfig(env);
+  lastConfig = { id, json, value };
+  return value;
+}
+
 /**
  * Parses and validates dynamic internal navigation config from runtime env bindings.
  * Fails closed (`null`) on missing, oversized, malformed, or schema-invalid values.
  */
-export function parseInternalNavConfig(env: InternalNavEnv): ParsedInternalNavConfig | null {
+function parseConfig(env: InternalNavEnv): ParsedInternalNavConfig | null {
   if (typeof env.INTERNAL_STAFF_CIRCLE_ID !== "string") return null;
   const parsedId = staffCircleIdSchema.safeParse(env.INTERNAL_STAFF_CIRCLE_ID.trim());
   if (!parsedId.success) return null;

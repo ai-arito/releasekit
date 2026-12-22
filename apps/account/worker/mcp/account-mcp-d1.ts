@@ -1,6 +1,6 @@
 import {
   CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY, SERVER_INFO_META_KEY, LOG_LEVEL_META_KEY,
-  Server, ProtocolError, isInitializeRequest, isJSONRPCRequest, isJSONRPCResponse,
+  Server, createMcpHandler, ProtocolError, isInitializeRequest, isJSONRPCRequest, isJSONRPCResponse,
   isCallToolResult, isJsonContentType,
   parseJSONRPCMessage, type JSONRPCMessage, type JSONRPCRequest,
   type McpHandlerRequestOptions, type Transport,
@@ -11,7 +11,7 @@ import type { Bindings } from "../types";
 import type { AccountMcpGrantProps } from "./account-mcp";
 import { ACCOUNT_TOOL_CATALOG } from "../../shared/account-tools";
 import {
-  McpSessionStore, mcpHash, mcpRequestKey, type McpSession, type McpOperation, type McpEvent,
+  McpSessionStore, terminalMessages, mcpHash, mcpRequestKey, type McpSession, type McpOperation, type McpEvent,
 } from "./account-mcp-store";
 
 type ServerFactory = (projector?: Server) => Server;
@@ -24,6 +24,10 @@ const generatedCredentialTools = new Set([
 ]);
 type InitialRunner = (deliver: (memberId: string, message: JSONRPCMessage) => Promise<void>) => Promise<void>;
 type LiveExecutor = (op: McpOperation, reader: string) => Promise<JSONRPCMessage | undefined>;
+function sessionJson(sessionId: string, payload: unknown): Response {
+  return Response.json(payload, { headers: { "Cache-Control": "no-store", "Mcp-Session-Id": sessionId } });
+}
+
 function failure(code: string, status = 400): Response {
   return Response.json({ error: code }, { status, headers: { "Cache-Control": "no-store" } });
 }
@@ -87,7 +91,6 @@ async function invokeModern(request: Request, session: McpSession, initializatio
     response: JSONRPCMessage; projector: Awaited<ReturnType<typeof legacyProjector>>;
   }> {
   const projector = await legacyProjector(session.protocol_version, initialization);
-  const { createMcpHandler } = await import("@modelcontextprotocol/server");
   const modern = createMcpHandler(() => factory(projector.server), { legacy: "reject", responseMode: "auto" });
   const init = object(initialization) ? initialization : {};
   const meta = object(params._meta) ? { ...params._meta } : {};
@@ -186,10 +189,7 @@ async function stream(store: McpSessionStore, op: McpOperation, after = 0,
       if (member.approved_reader_nonce && member.state === "executing" && member.claim_nonce) await store.unknown(member, member.claim_nonce);
       else if (member.generated_result && member.state === "awaiting") {
         const nonce = await store.claim(member, false);
-        if (nonce) await store.append(member, nonce, { jsonrpc: "2.0", id: JSON.parse(member.request_id), error: {
-          code: -32603, message: "確認用の接続が失われました。自動で再実行せず、対象の状態を確認してください。",
-          data: { code: "MCP_CONFIRMATION_STREAM_LOST", automaticRetry: false, executionStarted: false },
-        } }, "complete");
+        if (nonce) await store.append(member, nonce, terminalMessages(JSON.parse(member.request_id)).streamLost(), "complete");
       }
     }
   }
@@ -295,7 +295,6 @@ export function d1LegacyMcpHandler(env: Bindings, props: AccountMcpGrantProps, f
   return async (request, options) => {
     const store = new McpSessionStore(env.DB);
     try {
-      await requireActiveUser(env.DB, props.userId);
       const origin = request.headers.get("Origin");
       if (origin && origin !== env.APP_ORIGIN) return failure("MCP_ORIGIN_REJECTED", 403);
       const sessionId = request.headers.get("Mcp-Session-Id");
@@ -330,7 +329,7 @@ export function d1LegacyMcpHandler(env: Bindings, props: AccountMcpGrantProps, f
         await projection.server.close();
         if (!isJSONRPCResponse(response) || "error" in response || typeof response.result.protocolVersion !== "string") return Response.json(response, { status: 400 });
         const session = await store.initialize(await owner(props), response.result.protocolVersion, { ...initialMessage, params: initialization });
-        return Response.json({ ...response, id: initialMessage.id }, { status: 200, headers: { "Mcp-Session-Id": session.id, "Cache-Control": "no-store" } });
+        return sessionJson(session.id, { ...response, id: initialMessage.id });
       }
       const session = await store.session(sessionId);
       if (!session || !session.active || session.expires_at <= Date.now() || session.absolute_expires_at <= Date.now()) return failure("MCP_SESSION_NOT_FOUND", 404);
@@ -381,9 +380,7 @@ export function d1LegacyMcpHandler(env: Bindings, props: AccountMcpGrantProps, f
         }
         const publicServer = await legacyProjector(session.protocol_version, initialization, factory());
         try {
-          return Response.json(await publicServer.dispatch({ ...read, params }), {
-            headers: { "Cache-Control": "no-store", "Mcp-Session-Id": sessionId },
-          });
+          return sessionJson(sessionId, await publicServer.dispatch({ ...read, params }));
         } finally { await publicServer.server.close(); }
       }
       let operations: McpOperation[] = [];
@@ -410,7 +407,7 @@ export function d1LegacyMcpHandler(env: Bindings, props: AccountMcpGrantProps, f
             const direct = await execute(store, request, session, op, message, message.params ?? {}, initialization, factory, options, undefined, batch);
             if (direct) {
               if (batch) { if (deliver) await deliver(op.id, direct); else liveResults.set(op.id, direct); streaming = op; }
-              else responses.push(Response.json(direct, { headers: { "Cache-Control": "no-store", "Mcp-Session-Id": sessionId } }));
+              else responses.push(sessionJson(sessionId, direct));
               return;
             }
             const current = await store.operation(op.id);
@@ -433,7 +430,7 @@ export function d1LegacyMcpHandler(env: Bindings, props: AccountMcpGrantProps, f
               streaming = op;
             } else {
               const completed = await store.prepare("UPDATE mcp_operations SET state='complete',reserved_bytes=0 WHERE id=? AND claim_nonce=? AND state='executing' RETURNING id", op.id, nonce).all();
-              if (completed.results.length) responses.push(Response.json(decoded, { headers: { "Cache-Control": "no-store", "Mcp-Session-Id": sessionId } }));
+              if (completed.results.length) responses.push(sessionJson(sessionId, decoded));
             }
           }
         } else if (isJSONRPCResponse(message)) {
@@ -451,10 +448,7 @@ export function d1LegacyMcpHandler(env: Bindings, props: AccountMcpGrantProps, f
           if (op.generated_result && object(answer) && answer.action === "accept" && validConfirmation(answer.content)) {
             if (!await store.approveLive(op)) {
               const nonce = await store.claim(op, false);
-              if (nonce) await store.append(op, nonce, { jsonrpc: "2.0", id: original.id, error: {
-                code: -32603, message: "確認用の接続が失われました。自動で再実行せず、対象の状態を確認してください。",
-                data: { code: "MCP_CONFIRMATION_STREAM_LOST", automaticRetry: false, executionStarted: false },
-              } }, "complete");
+              if (nonce) await store.append(op, nonce, terminalMessages(original.id).streamLost(), "complete");
             }
           } else await execute(store, request, session, op, original, params, initialization, factory, options, { [op.input_key]: answer });
         } else if (message.method === "notifications/initialized") await store.initialized(sessionId);

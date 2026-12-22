@@ -1,4 +1,5 @@
-import { verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
+import { isoBase64URL } from "@simplewebauthn/server/helpers";
+import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 import type {
   AuthenticationResponseJSON,
   COSEAlgorithmIdentifier,
@@ -12,13 +13,16 @@ import { ApiError, appAuthConfig } from "./http";
 
 const base64Url = z.string().min(1).max(8192).regex(/^[A-Za-z0-9_-]+$/u);
 const transport = z.enum(["ble", "cable", "hybrid", "internal", "nfc", "smart-card", "usb"]);
-export const passkeyRegistrationSupportedAlgorithmIDs: COSEAlgorithmIdentifier[] = [-8, -7, -257];
+const passkeyRegistrationSupportedAlgorithmIDs: COSEAlgorithmIdentifier[] = [-8, -7, -257];
 
-const registrationSchema = z.object({
+const credential = z.object({
   id: base64Url,
   rawId: base64Url,
   type: z.literal("public-key"),
   authenticatorAttachment: z.enum(["cross-platform", "platform"]).optional(),
+});
+
+const registrationSchema = credential.extend({
   response: z.object({
     clientDataJSON: base64Url,
     attestationObject: base64Url,
@@ -29,11 +33,7 @@ const registrationSchema = z.object({
   }),
 });
 
-const authenticationSchema = z.object({
-  id: base64Url,
-  rawId: base64Url,
-  type: z.literal("public-key"),
-  authenticatorAttachment: z.enum(["cross-platform", "platform"]).optional(),
+const authenticationSchema = credential.extend({
   response: z.object({
     clientDataJSON: base64Url,
     authenticatorData: base64Url,
@@ -42,50 +42,50 @@ const authenticationSchema = z.object({
   }),
 });
 
-export function parseRegistrationResponse(input: unknown): RegistrationResponseJSON {
-  const result = registrationSchema.safeParse(input);
+function parseCredential<T>(schema: z.ZodType<z.infer<typeof credential> & { response: T }>, input: unknown) {
+  const result = schema.safeParse(input);
   if (!result.success) throw new ApiError(422, "INVALID_PASSKEY_RESPONSE", "パスキーの応答を確認できませんでした。");
-  return {
-    id: result.data.id,
-    rawId: result.data.rawId,
-    type: "public-key",
-    clientExtensionResults: {},
-    ...(result.data.authenticatorAttachment ? { authenticatorAttachment: result.data.authenticatorAttachment } : {}),
-    response: {
-      clientDataJSON: result.data.response.clientDataJSON,
-      attestationObject: result.data.response.attestationObject,
-      ...(result.data.response.authenticatorData ? { authenticatorData: result.data.response.authenticatorData } : {}),
-      ...(result.data.response.transports
-        ? { transports: result.data.response.transports }
-        : {}),
-      ...(result.data.response.publicKeyAlgorithm !== undefined
-        ? { publicKeyAlgorithm: result.data.response.publicKeyAlgorithm }
-        : {}),
-      ...(result.data.response.publicKey ? { publicKey: result.data.response.publicKey } : {}),
-    },
-  };
+  const { id, rawId, type, authenticatorAttachment, response } = result.data;
+  return { id, rawId, type, clientExtensionResults: {}, ...(authenticatorAttachment && { authenticatorAttachment }), response };
+}
+
+export function parseRegistrationResponse(input: unknown): RegistrationResponseJSON {
+  return parseCredential(registrationSchema, input);
 }
 
 export function parseAuthenticationResponse(input: unknown): AuthenticationResponseJSON {
-  const result = authenticationSchema.safeParse(input);
-  if (!result.success) throw new ApiError(422, "INVALID_PASSKEY_RESPONSE", "パスキーの応答を確認できませんでした。");
-  return {
-    id: result.data.id,
-    rawId: result.data.rawId,
-    type: "public-key",
-    clientExtensionResults: {},
-    ...(result.data.authenticatorAttachment ? { authenticatorAttachment: result.data.authenticatorAttachment } : {}),
-    response: {
-      clientDataJSON: result.data.response.clientDataJSON,
-      authenticatorData: result.data.response.authenticatorData,
-      signature: result.data.response.signature,
-      ...(result.data.response.userHandle ? { userHandle: result.data.response.userHandle } : {}),
-    },
-  };
+  return parseCredential(authenticationSchema, input);
 }
 
-export function storedTransports(json: string) {
-  return z.array(transport).max(10).parse(JSON.parse(json));
+const transports = z.array(transport).max(10);
+
+export function authenticationOptions(c: Context<AppEnv>, passkeys: Pick<StoredPasskey, "credential_id" | "transports_json">[] = []) {
+  return generateAuthenticationOptions({
+    rpID: appAuthConfig(c).rpId,
+    userVerification: "required",
+    allowCredentials: passkeys.map(passkey => ({
+      id: passkey.credential_id,
+      transports: transports.parse(JSON.parse(passkey.transports_json)),
+    })),
+  });
+}
+
+export function registrationOptions(
+  c: Context<AppEnv>, user: { webauthn_user_id: string; email: string }, displayName: string,
+  existing: Pick<StoredPasskey, "credential_id">[] = [],
+) {
+  const config = appAuthConfig(c);
+  return generateRegistrationOptions({
+    rpName: config.rpName,
+    rpID: config.rpId,
+    userID: isoBase64URL.toBuffer(user.webauthn_user_id),
+    userName: user.email,
+    userDisplayName: displayName,
+    supportedAlgorithmIDs: passkeyRegistrationSupportedAlgorithmIDs,
+    attestationType: "none",
+    authenticatorSelection: { residentKey: "required", userVerification: "required" },
+    excludeCredentials: existing.map(passkey => ({ id: passkey.credential_id })),
+  });
 }
 
 type StoredPasskey = {
@@ -111,14 +111,18 @@ export function verifyPasskeyAssertion(c: Context<AppEnv>, input: {
       id: input.passkey.credential_id,
       publicKey: new Uint8Array(input.passkey.public_key),
       counter: input.passkey.counter,
-      transports: storedTransports(input.passkey.transports_json),
+      transports: transports.parse(JSON.parse(input.passkey.transports_json)),
     },
   });
 }
 
+export function passkeyUseStatement(db: D1Database, credentialId: string, counter: number) {
+  return db.prepare("UPDATE passkeys SET counter = ?, last_used_at = ? WHERE credential_id = ?")
+    .bind(counter, now(), credentialId);
+}
+
 export async function recordPasskeyUse(db: D1Database, credentialId: string, counter: number): Promise<void> {
-  await db.prepare("UPDATE passkeys SET counter = ?, last_used_at = ? WHERE credential_id = ?")
-    .bind(counter, now(), credentialId).run();
+  await passkeyUseStatement(db, credentialId, counter).run();
 }
 
 export function verifyPasskeyRegistration(c: Context<AppEnv>, response: RegistrationResponseJSON, challenge: string) {

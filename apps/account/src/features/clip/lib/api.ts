@@ -1,3 +1,6 @@
+import { featureRequest, featureUrl } from "../../shared/api";
+import { jsonBody } from "../../../lib/api";
+import { onCacheClear } from "../../../lib/api-cache";
 import {
   formatFeedbackForAi,
   type AttachmentPreviewResult,
@@ -6,7 +9,6 @@ import {
   type DebugFileType,
   type DsnSetupInfo,
   type EngineId,
-  type ErrorEventRecord,
   type FeedbackListResponse,
   type FeedbackReportDetail,
   type FeedbackReportSummary,
@@ -21,7 +23,6 @@ import {
   type SymbolUploadTokenResult,
   type SymbolicationStatus,
 } from "@service-arito/clip-core/browser";
-import { apiFetch } from "./api-activity";
 
 export class ClipApiError extends Error {
   constructor(
@@ -43,14 +44,6 @@ export function onSessionExpired(listener: () => void): () => void {
 }
 export function notifySessionExpired(): void {
   for (const listener of sessionListeners) listener();
-}
-
-const cacheClearListeners = new Set<() => void>();
-export function onClipApiCachesCleared(listener: () => void): () => void {
-  cacheClearListeners.add(listener);
-  return () => {
-    cacheClearListeners.delete(listener);
-  };
 }
 
 const SWR_TTL_MS = 30_000;
@@ -79,31 +72,22 @@ export function clearClipApiCaches(): void {
   cacheEpoch += 1;
   projectsOverviewCache = null;
   setupCache.clear();
-  issuesCache.clear();
-  issueDetailCache.clear();
-  feedbackListCache.clear();
-  feedbackDetailCache.clear();
-  releasesCache.clear();
-  for (const listener of cacheClearListeners) listener();
+  for (const cache of projectCaches) cache.clear();
 }
 
-export function invalidateProjectCaches(projectId: string): void {
+onCacheClear(clearClipApiCaches);
+
+const projectCaches = [releasesCache, issuesCache, issueDetailCache, feedbackListCache, feedbackDetailCache];
+
+function invalidateEntries(cache: Map<string, unknown>, projectId: string) {
+  for (const key of cache.keys()) {
+    if (key.startsWith(`${projectId}|`)) cache.delete(key);
+  }
+}
+
+function invalidateProjectCaches(projectId: string): void {
   projectsOverviewCache = null;
-  for (const key of releasesCache.keys()) {
-    if (key.startsWith(`${projectId}|`)) releasesCache.delete(key);
-  }
-  for (const key of issuesCache.keys()) {
-    if (key.startsWith(`${projectId}|`)) issuesCache.delete(key);
-  }
-  for (const key of issueDetailCache.keys()) {
-    if (key.startsWith(`${projectId}|`)) issueDetailCache.delete(key);
-  }
-  for (const key of feedbackListCache.keys()) {
-    if (key.startsWith(`${projectId}|`)) feedbackListCache.delete(key);
-  }
-  for (const key of feedbackDetailCache.keys()) {
-    if (key.startsWith(`${projectId}|`)) feedbackDetailCache.delete(key);
-  }
+  for (const cache of projectCaches) invalidateEntries(cache, projectId);
 }
 
 export type IssuesFilterParams = {
@@ -122,7 +106,7 @@ export type IssuesFilterParams = {
 };
 
 function issuesCacheKey(projectId: string, filters: IssuesFilterParams): string {
-  return `${projectId}|${issueSearchParams(filters)}`;
+  return `${projectId}|${listSearchParams(filters)}`;
 }
 
 export function peekProjectsOverview(projectIds: string): { projects: ProjectOverviewItem[] } | null {
@@ -137,13 +121,7 @@ export function peekReleaseHealth(projectId: string, environment = ""): ReleaseH
   return fresh(releasesCache.get(`${projectId}|${environment.trim()}`));
 }
 
-export type FeedbackFilterParams = {
-  status?: IssueStatus | "all";
-  environment?: string;
-  query?: string;
-  limit?: number;
-  offset?: number;
-};
+export type FeedbackFilterParams = Pick<IssuesFilterParams, "status" | "environment" | "query" | "limit" | "offset">;
 
 function feedbackCacheKey(projectId: string, filters: FeedbackFilterParams): string {
   return `${projectId}|${filters.status ?? ""}|${filters.environment ?? ""}|${filters.query?.trim() ?? ""}|${filters.limit ?? ""}|${filters.offset ?? ""}`;
@@ -156,18 +134,6 @@ export function peekFeedbackList(
   return fresh(feedbackListCache.get(feedbackCacheKey(projectId, filters)));
 }
 
-export function peekFeedbackDetail(projectId: string, feedbackId: string): FeedbackReportDetail | null {
-  return fresh(feedbackDetailCache.get(`${projectId}|${feedbackId}`));
-}
-
-export function writeFeedbackDetailCache(
-  projectId: string,
-  feedbackId: string,
-  detail: FeedbackReportDetail,
-): void {
-  feedbackDetailCache.set(`${projectId}|${feedbackId}`, { data: detail, at: Date.now() });
-}
-
 export function peekIssues(
   projectId: string,
   filters: IssuesFilterParams,
@@ -175,33 +141,44 @@ export function peekIssues(
   return fresh(issuesCache.get(issuesCacheKey(projectId, filters)));
 }
 
-export function peekIssueDetail(projectId: string, issueId: string): IssueDetail | null {
-  return fresh(issueDetailCache.get(`${projectId}|${issueId}`));
+function projectUrl(projectId: string) {
+  return `/projects/${encodeURIComponent(projectId)}`;
 }
 
-export function writeIssueDetailCache(projectId: string, issueId: string, detail: IssueDetail): void {
-  issueDetailCache.set(`${projectId}|${issueId}`, { data: detail, at: Date.now() });
+async function fetchAndCache<T>(cache: Map<string, CacheEntry<T>>, key: string, path: string, signal?: AbortSignal) {
+  const epoch = cacheEpoch;
+  const data = await requestJson<T>(path, { signal });
+  if (epoch === cacheEpoch) cache.set(key, { data, at: Date.now() });
+  return data;
+}
+
+async function mutateProject<T>(projectId: string, path: string, init: { method: string; body?: unknown }) {
+  const data = await requestJson<T>(path, init);
+  invalidateProjectCaches(projectId);
+  return data;
 }
 
 async function requestJson<T>(
   path: string,
   init: { method?: string; body?: unknown; signal?: AbortSignal } = {},
 ): Promise<T> {
-  const response = await apiFetch(path, {
+  const response = await featureRequest("clip", path, {
     method: init.method ?? "GET",
-    credentials: "same-origin",
     signal: init.signal,
-    ...(init.body !== undefined
-      ? {
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(init.body),
-        }
-      : {}),
+    ...(init.body !== undefined && jsonBody(init.body)),
   });
+  return readResponse<T>(response, "処理を完了できませんでした。");
+}
+
+export function checkClipSession(response: Response) {
   if (response.status === 401) {
     notifySessionExpired();
     throw new ClipApiError(401, "AUTHENTICATION_REQUIRED", "ログインの有効期限が切れました。");
   }
+}
+
+async function readResponse<T>(response: Response, fallback: string): Promise<T> {
+  checkClipSession(response);
   let payload: unknown;
   try {
     payload = await response.json();
@@ -213,7 +190,7 @@ async function requestJson<T>(
     throw new ClipApiError(
       response.status,
       err?.code ?? "REQUEST_FAILED",
-      err?.message ?? "処理を完了できませんでした。",
+      err?.message ?? fallback,
     );
   }
   return (payload as { data: T }).data;
@@ -232,7 +209,7 @@ export type ProjectOverviewItem = {
 
 export async function fetchProjectsOverview(projectIds: string, signal?: AbortSignal) {
   const epoch = cacheEpoch;
-  const data = await requestJson<{ projects: ProjectOverviewItem[] }>(`/api/v1/clip/projects?projectIds=${encodeURIComponent(projectIds)}`, { signal });
+  const data = await requestJson<{ projects: ProjectOverviewItem[] }>(`/projects?projectIds=${encodeURIComponent(projectIds)}`, { signal });
   if (epoch === cacheEpoch) {
     projectsOverviewCache = { projectIds, data, at: Date.now() };
   }
@@ -240,12 +217,8 @@ export async function fetchProjectsOverview(projectIds: string, signal?: AbortSi
 }
 
 export async function fetchProjectSetup(projectId: string, signal?: AbortSignal) {
-  const epoch = cacheEpoch;
-  const data = await requestJson<ProjectSetup>(`/api/v1/clip/projects/${encodeURIComponent(projectId)}/setup`, { signal });
-  if (epoch === cacheEpoch) {
-    setupCache.set(projectId, { data, at: Date.now() });
-  }
-  return data;
+  return fetchAndCache(setupCache, projectId,
+    `${projectUrl(projectId)}/setup`, signal);
 }
 
 export type ProjectSettingsPatch = {
@@ -262,7 +235,7 @@ export async function saveProjectSettings(
 ) {
   const epoch = cacheEpoch;
   const body: ProjectSettingsPatch = typeof patch === "boolean" ? { enabled: patch } : patch;
-  const data = await requestJson<ProjectSetup>(`/api/v1/clip/projects/${encodeURIComponent(projectId)}/setup`, {
+  const data = await requestJson<ProjectSetup>(`${projectUrl(projectId)}/setup`, {
     method: "PATCH",
     body,
   });
@@ -275,7 +248,7 @@ export async function saveProjectSettings(
 
 export async function fetchDebugFiles(projectId: string, signal?: AbortSignal) {
   return requestJson<{ files: DebugFileSummary[] }>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/symbols`,
+    `${projectUrl(projectId)}/symbols`,
     { signal },
   );
 }
@@ -300,59 +273,32 @@ export async function uploadDebugFile(
   if (input.debugId?.trim()) form.append("debugId", input.debugId.trim());
   if (input.fileType) form.append("fileType", input.fileType);
 
-  const response = await apiFetch(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/symbols/dif`,
-    {
-      method: "POST",
-      credentials: "same-origin",
-      body: form,
-    },
-  );
-  if (response.status === 401) {
-    notifySessionExpired();
-    throw new ClipApiError(401, "AUTHENTICATION_REQUIRED", "ログインの有効期限が切れました。");
-  }
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new ClipApiError(response.status, "INVALID_RESPONSE", "サーバーの応答を確認できませんでした。");
-  }
-  if (!response.ok) {
-    const err = (payload as { error?: { code?: string; message?: string } })?.error;
-    throw new ClipApiError(
-      response.status,
-      err?.code ?? "REQUEST_FAILED",
-      err?.message ?? "シンボルのアップロードに失敗しました。",
-    );
-  }
-  return (payload as { data: DebugFileSummary }).data;
+  const response = await featureRequest("clip", `${projectUrl(projectId)}/symbols/dif`, { method: "POST", body: form });
+  return readResponse<DebugFileSummary>(response, "シンボルのアップロードに失敗しました。");
 }
 
 export async function resymbolicateIssueApi(projectId: string, issueId: string) {
-  const data = await requestJson<{
+  return mutateProject<{
     issueId: string;
     eventId: string;
     symbolicationStatus: SymbolicationStatus;
     missingDebugIds: string[];
     frames: StackFrame[];
     crashCategory: CrashCategory;
-  }>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(issueId)}/resymbolicate`,
+  }>(projectId,
+    `${projectUrl(projectId)}/issues/${encodeURIComponent(issueId)}/resymbolicate`,
     { method: "POST" },
   );
-  invalidateProjectCaches(projectId);
-  return data;
 }
 
 export async function fetchProjectDsn(projectId: string, signal?: AbortSignal) {
-  return requestJson<DsnSetupInfo>(`/api/v1/clip/projects/${encodeURIComponent(projectId)}/dsn`, { signal });
+  return requestJson<DsnSetupInfo>(`${projectUrl(projectId)}/dsn`, { signal });
 }
 
 export async function rotateProjectDsn(projectId: string) {
   const epoch = cacheEpoch;
   const data = await requestJson<DsnSetupInfo & { setup: ProjectSetup }>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/dsn/rotate`,
+    `${projectUrl(projectId)}/dsn/rotate`,
     { method: "POST" },
   );
   if (epoch === cacheEpoch && data.setup) {
@@ -366,17 +312,10 @@ export async function fetchReleaseHealth(
   environment?: string,
   signal?: AbortSignal,
 ) {
-  const epoch = cacheEpoch;
   const trimmedEnv = environment?.trim() ?? "";
   const qs = trimmedEnv ? `?environment=${encodeURIComponent(trimmedEnv)}` : "";
-  const data = await requestJson<ReleaseHealthResponse>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/releases${qs}`,
-    { signal },
-  );
-  if (epoch === cacheEpoch) {
-    releasesCache.set(`${projectId}|${trimmedEnv}`, { data, at: Date.now() });
-  }
-  return data;
+  return fetchAndCache(releasesCache, `${projectId}|${trimmedEnv}`,
+    `${projectUrl(projectId)}/releases${qs}`, signal);
 }
 
 export async function fetchAttachmentPreview(
@@ -386,60 +325,27 @@ export async function fetchAttachmentPreview(
   signal?: AbortSignal,
 ) {
   return requestJson<AttachmentPreviewResult>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/events/${encodeURIComponent(eventId)}/attachments/${encodeURIComponent(filename)}/preview`,
+    `${projectUrl(projectId)}/events/${encodeURIComponent(eventId)}/attachments/${encodeURIComponent(filename)}/preview`,
     { signal },
   );
 }
 
 export async function createSymbolUploadToken(projectId: string) {
   return requestJson<SymbolUploadTokenResult>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/symbols/upload-token`,
+    `${projectUrl(projectId)}/symbols/upload-token`,
     { method: "POST" },
   );
 }
 
-export async function linkReleaseChangelogApi(
-  projectId: string,
-  version: string,
-  payload: {
-    environment?: string;
-    logsetEntryId?: string;
-    logsetUrl: string;
-    logsetTitle?: string;
-  },
-) {
-  const data = await requestJson<ReleaseHealthSummary>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/releases/${encodeURIComponent(version)}/logset`,
-    { method: "PUT", body: payload },
-  );
-  for (const key of releasesCache.keys()) {
-    if (key.startsWith(`${projectId}|`)) releasesCache.delete(key);
-  }
-  return data;
-}
-
 export function eventAttachmentDownloadUrl(projectId: string, eventId: string, filename: string): string {
-  return `/api/v1/clip/projects/${encodeURIComponent(projectId)}/events/${encodeURIComponent(eventId)}/attachments/${encodeURIComponent(filename)}`;
+  return featureUrl("clip", `${projectUrl(projectId)}/events/${encodeURIComponent(eventId)}/attachments/${encodeURIComponent(filename)}`);
 }
 
 export async function triggerTestError(projectId: string, engine: EngineId) {
-  const data = await requestJson<{ issueId: string; eventId: string; acceptance: string }>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/test-error`,
+  return mutateProject<{ issueId: string; eventId: string; acceptance: string }>(projectId,
+    `${projectUrl(projectId)}/test-error`,
     { method: "POST", body: { engine } },
   );
-  invalidateProjectCaches(projectId);
-  return data;
-}
-
-export function pluginDownloadUrl(
-  projectId: string,
-  target: "rpgmaker" | "tyrano-zip" | "tyrano-tbp",
-  gameVersion: string,
-): string {
-  const params = new URLSearchParams();
-  if (gameVersion.trim()) params.set("version", gameVersion.trim());
-  const qs = params.toString();
-  return `/api/v1/clip/projects/${encodeURIComponent(projectId)}/plugins/${target}${qs ? `?${qs}` : ""}`;
 }
 
 export type IssueListResponse = {
@@ -455,17 +361,16 @@ export type IssueListResponse = {
   hasMore: boolean;
 };
 
-function issueSearchParams(filters: IssuesFilterParams) {
+function listSearchParams(filters: IssuesFilterParams) {
   const params = new URLSearchParams();
-  if (filters.status) params.set("status", filters.status);
-  if (filters.engine) params.set("engine", filters.engine);
-  if (filters.environment) params.set("environment", filters.environment);
-  if (filters.crashCategory) params.set("crashCategory", filters.crashCategory);
-  if (filters.version?.trim()) params.set("version", filters.version.trim());
-  if (filters.os?.trim()) params.set("os", filters.os.trim());
-  if (filters.gpu?.trim()) params.set("gpu", filters.gpu.trim());
-  if (filters.tag?.trim()) params.set("tag", filters.tag.trim());
-  if (filters.query?.trim()) params.set("query", filters.query.trim());
+  for (const key of ["status", "engine", "environment", "crashCategory"] as const) {
+    const value = filters[key];
+    if (value) params.set(key, value);
+  }
+  for (const key of ["version", "os", "gpu", "tag", "query"] as const) {
+    const value = filters[key]?.trim();
+    if (value) params.set(key, value);
+  }
   if (filters.sort) params.set("sort", filters.sort);
   if (filters.limit !== undefined) params.set("limit", String(filters.limit));
   if (filters.offset !== undefined) params.set("offset", String(filters.offset));
@@ -473,88 +378,106 @@ function issueSearchParams(filters: IssuesFilterParams) {
 }
 
 export async function fetchIssues(projectId: string, filters: IssuesFilterParams, signal?: AbortSignal) {
-  const epoch = cacheEpoch;
-  const qs = issueSearchParams(filters).toString();
-  const data = await requestJson<IssueListResponse>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/issues${qs ? `?${qs}` : ""}`,
-    { signal },
-  );
-  if (epoch === cacheEpoch) {
-    issuesCache.set(issuesCacheKey(projectId, filters), { data, at: Date.now() });
-  }
-  return data;
+  const qs = listSearchParams(filters).toString();
+  return fetchAndCache(issuesCache, issuesCacheKey(projectId, filters),
+    `${projectUrl(projectId)}/issues${qs ? `?${qs}` : ""}`, signal);
 }
 
-export async function fetchIssueDetail(projectId: string, issueId: string, signal?: AbortSignal) {
-  const epoch = cacheEpoch;
-  const data = await requestJson<IssueDetail>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(issueId)}`,
-    { signal },
-  );
-  if (epoch === cacheEpoch) {
-    issueDetailCache.set(`${projectId}|${issueId}`, { data, at: Date.now() });
-  }
-  return data;
-}
+export type Report = { status: IssueStatus; note: string };
 
-export async function patchIssue(
-  projectId: string,
-  issueId: string,
-  patch: { status?: IssueStatus; note?: string },
+function detailSource<Detail, Row extends Report>(
+  resource: "issues" | "feedback", name: string, entries: Map<string, CacheEntry<Detail>>,
+  row: (detail: Detail) => Row, update: (detail: Detail, row: Row) => Detail,
 ) {
-  const epoch = cacheEpoch;
-  const data = await requestJson<IssueSummary>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(issueId)}`,
-    { method: "PATCH", body: patch },
-  );
-  if (epoch === cacheEpoch) {
-    projectsOverviewCache = null;
-    for (const key of issuesCache.keys()) {
-      if (key.startsWith(`${projectId}|`)) issuesCache.delete(key);
-    }
-    const existing = issueDetailCache.get(`${projectId}|${issueId}`);
-    if (existing) {
-      issueDetailCache.set(`${projectId}|${issueId}`, {
-        data: { ...existing.data, issue: data },
-        at: Date.now(),
-      });
-    }
+  const isIssue = resource === "issues";
+  const key = (project: string, id: string) => `${project}|${id}`;
+  const url = (project: string, id: string) => `${projectUrl(project)}/${resource}/${encodeURIComponent(id)}`;
+  function cache(project: string, id: string, data: Detail) {
+    entries.set(key(project, id), { data, at: Date.now() });
   }
-  return data;
+  return {
+    name, isIssue, row, update, cache,
+    peek: (project: string, id: string) => fresh(entries.get(key(project, id))),
+    load: (project: string, id: string, signal?: AbortSignal) =>
+      fetchAndCache(entries, key(project, id), url(project, id), signal),
+    async patch(project: string, id: string, body: Partial<Report>) {
+      const epoch = cacheEpoch;
+      const result = await requestJson<Row>(url(project, id), { method: "PATCH", body });
+      if (epoch === cacheEpoch) {
+        if (isIssue) projectsOverviewCache = null;
+        invalidateEntries(isIssue ? issuesCache : feedbackListCache, project);
+        const previous = entries.get(key(project, id));
+        if (previous) cache(project, id, update(previous.data, result));
+      }
+      return result;
+    },
+  };
 }
+
+export type DetailSource<Detail, Row extends Report> = ReturnType<typeof detailSource<Detail, Row>>;
+
+export const issues = detailSource<IssueDetail, IssueSummary>(
+  "issues", "エラー", issueDetailCache, detail => detail.issue, (detail, issue) => ({ ...detail, issue }),
+);
+
+export const feedbackReports = detailSource<FeedbackReportDetail, FeedbackReportSummary>(
+  "feedback", "フィードバック", feedbackDetailCache, detail => detail.feedback,
+  (detail, feedback) => ({ ...detail, feedback, markdown: formatFeedbackForAi(feedback, detail.linkedIssue) }),
+);
 
 export async function removeIssue(projectId: string, issueId: string) {
-  const data = await requestJson<{ deleted: true; issueId: string }>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/issues/${encodeURIComponent(issueId)}`,
+  return mutateProject<{ deleted: true; issueId: string }>(projectId,
+    `${projectUrl(projectId)}/issues/${encodeURIComponent(issueId)}`,
     { method: "DELETE" },
   );
-  invalidateProjectCaches(projectId);
-  return data;
 }
 
-export const fetchEventDetail = (projectId: string, eventId: string, signal?: AbortSignal) =>
-  requestJson<ErrorEventRecord>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/events/${encodeURIComponent(eventId)}`,
-    { signal },
+const issueUuid = /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
+
+export function parseMergeTargetInput(input: string, projectId: string, sourceId: string): string {
+  const value = input.trim();
+  const invalid = "エラー ID または詳細画面の URL を入力してください。";
+  let id = value;
+  if (!issueUuid.test(value)) {
+    if (!/^(?:https?:\/\/|\/app\/|\?issue=)/i.test(value)) throw new Error(invalid);
+    let url: URL;
+    try {
+      url = new URL(value, "https://releasekit.app");
+    } catch {
+      throw new Error(invalid);
+    }
+    const route = /^\/app\/(?:clip\/)?projects\/([^/]+)\/issues(?:\/([^/]+))?\/?$/.exec(url.pathname);
+    if (!route && !value.startsWith("?issue=")) throw new Error(invalid);
+    if (route && route[1] !== projectId) throw new Error("同じ作品のエラーを指定してください。");
+    id = route?.[2] ?? url.searchParams.get("issue") ?? "";
+    if (!issueUuid.test(id)) throw new Error(invalid);
+  }
+  if (id.toLowerCase() === sourceId.toLowerCase()) throw new Error("現在のエラーは統合先に指定できません。");
+  return id.toLowerCase();
+}
+
+export async function mergeIssuesApi(projectId: string, targetIssueId: string, sourceIssueIds: readonly string[]) {
+  return mutateProject<{ targetIssue: IssueSummary; mergedIds: string[] }>(projectId,
+    `${projectUrl(projectId)}/issues/merge`,
+    { method: "POST", body: { targetIssueId, sourceIssueIds } },
   );
+}
 
 export async function bulkUpdateIssuesApi(projectId: string, issueIds: readonly string[], status: IssueStatus) {
-  const data = await requestJson<{ updatedIds: string[]; status: IssueStatus }>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/issues/bulk`,
+  return mutateProject<{ updatedIds: string[]; status: IssueStatus }>(projectId,
+    `${projectUrl(projectId)}/issues/bulk`,
     { method: "POST", body: { issueIds, status } },
   );
-  invalidateProjectCaches(projectId);
-  return data;
 }
 
 export function fetchAiExport(projectId: string, filters: IssuesFilterParams, signal: AbortSignal, issueIds?: readonly string[]) {
-  const params = issueSearchParams(filters);
+  const params = listSearchParams(filters);
   params.delete("offset");
   if (issueIds) params.set("issueIds", issueIds.join(","));
   params.set("format", "markdown");
   params.set("includeIssueIds", "true");
   return requestJson<{ count: number; markdown: string; issueIds: string[] }>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/issues/export?${params}`,
+    `${projectUrl(projectId)}/issues/export?${params}`,
     { signal },
   );
 }
@@ -564,73 +487,30 @@ export async function fetchFeedbackList(
   filters: FeedbackFilterParams,
   signal?: AbortSignal,
 ) {
-  const params = new URLSearchParams();
-  if (filters.status) params.set("status", filters.status);
-  if (filters.environment) params.set("environment", filters.environment);
-  if (filters.query?.trim()) params.set("query", filters.query.trim());
-  if (filters.limit !== undefined) params.set("limit", String(filters.limit));
-  if (filters.offset !== undefined) params.set("offset", String(filters.offset));
-  const epoch = cacheEpoch;
-  const qs = params.toString();
-  const data = await requestJson<FeedbackListResponse>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/feedback${qs ? `?${qs}` : ""}`,
-    { signal },
-  );
-  if (epoch === cacheEpoch) {
-    feedbackListCache.set(feedbackCacheKey(projectId, filters), { data, at: Date.now() });
-  }
-  return data;
+  const { status, environment, query, limit, offset } = filters;
+  const qs = listSearchParams({ status, environment, query, limit, offset }).toString();
+  return fetchAndCache(feedbackListCache, feedbackCacheKey(projectId, filters),
+    `${projectUrl(projectId)}/feedback${qs ? `?${qs}` : ""}`, signal);
 }
 
-export async function fetchFeedbackDetail(projectId: string, feedbackId: string, signal?: AbortSignal) {
-  const epoch = cacheEpoch;
-  const data = await requestJson<FeedbackReportDetail>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/feedback/${encodeURIComponent(feedbackId)}`,
-    { signal },
+export async function bulkUpdateFeedbackApi(projectId: string, feedbackIds: readonly string[], status: IssueStatus) {
+  return mutateProject<{ updatedIds: string[]; status: IssueStatus }>(projectId,
+    `${projectUrl(projectId)}/feedback/bulk`, { method: "POST", body: { action: "status", feedbackIds, status } },
   );
-  if (epoch === cacheEpoch) {
-    feedbackDetailCache.set(`${projectId}|${feedbackId}`, { data, at: Date.now() });
-  }
-  return data;
 }
 
-export async function patchFeedbackReport(
-  projectId: string,
-  feedbackId: string,
-  patch: { status?: IssueStatus; note?: string },
-) {
-  const epoch = cacheEpoch;
-  const data = await requestJson<FeedbackReportSummary>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/feedback/${encodeURIComponent(feedbackId)}`,
-    { method: "PATCH", body: patch },
+export async function bulkDeleteFeedbackApi(projectId: string, feedbackIds: readonly string[]) {
+  return mutateProject<{ deletedIds: string[] }>(projectId,
+    `${projectUrl(projectId)}/feedback/bulk`, { method: "POST", body: { action: "delete", feedbackIds } },
   );
-  if (epoch === cacheEpoch) {
-    for (const key of feedbackListCache.keys()) {
-      if (key.startsWith(`${projectId}|`)) feedbackListCache.delete(key);
-    }
-    const existing = feedbackDetailCache.get(`${projectId}|${feedbackId}`);
-    if (existing) {
-      feedbackDetailCache.set(`${projectId}|${feedbackId}`, {
-        data: {
-          ...existing.data,
-          feedback: data,
-          markdown: formatFeedbackForAi(data, existing.data.linkedIssue),
-        },
-        at: Date.now(),
-      });
-    }
-  }
-  return data;
 }
 
 export async function removeFeedbackReport(projectId: string, feedbackId: string) {
   const data = await requestJson<{ deleted: true; feedbackId: string }>(
-    `/api/v1/clip/projects/${encodeURIComponent(projectId)}/feedback/${encodeURIComponent(feedbackId)}`,
+    `${projectUrl(projectId)}/feedback/${encodeURIComponent(feedbackId)}`,
     { method: "DELETE" },
   );
-  for (const key of feedbackListCache.keys()) {
-    if (key.startsWith(`${projectId}|`)) feedbackListCache.delete(key);
-  }
+  invalidateEntries(feedbackListCache, projectId);
   feedbackDetailCache.delete(`${projectId}|${feedbackId}`);
   return data;
 }

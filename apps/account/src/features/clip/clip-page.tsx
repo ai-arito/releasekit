@@ -1,3 +1,4 @@
+import "../shared/styles.css";
 import "./styles.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
@@ -17,7 +18,6 @@ import {
   peekClipSession,
   SessionError,
   sessionProjects,
-  writeClipSessionCache,
   type DomainProject,
   type Session,
 } from "./lib/session";
@@ -25,9 +25,14 @@ import {
 export { clearClipApiCaches } from "./lib/api";
 export type { DomainProject, Session as ClipSession } from "./lib/session";
 
-let lastActiveUserId: string | null = null;
-
-type ProjectViewKind = "issues" | "issue-detail" | "feedback" | "feedback-detail" | "setup";
+const projectRoutes = {
+  issues: "issues",
+  "issue-detail": "issues/:issueId",
+  feedback: "feedback",
+  "feedback-detail": "feedback/:feedbackId",
+  setup: "setup",
+} as const;
+type ProjectViewKind = keyof typeof projectRoutes;
 
 function ProjectIndexRedirect() {
   const location = useLocation();
@@ -84,13 +89,8 @@ export function ClipFeatureRoutes() {
   const userId = snapshot.user.id;
   const developerMode = snapshot.user.developerMode;
 
-  if (lastActiveUserId !== null && lastActiveUserId !== userId) {
-    clearClipApiCaches();
-  }
-  lastActiveUserId = userId;
-
   const [sessionState, setSessionState] = useState<{ userId: string; data: Session } | null>(() => {
-    const cached = peekClipSession(userId);
+    const cached = peekClipSession();
     return cached ? { userId, data: cached } : null;
   });
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -116,7 +116,7 @@ export function ClipFeatureRoutes() {
 
   useEffect(() => {
     const controller = new AbortController();
-    const cached = attempt === 0 ? peekClipSession(userId) : null;
+    const cached = attempt === 0 ? peekClipSession() : null;
     if (cached) {
       setSessionState({ userId, data: cached });
       setLoadError(null);
@@ -128,7 +128,6 @@ export function ClipFeatureRoutes() {
     void loadSession(controller.signal)
       .then((nextSession) => {
         if (controller.signal.aborted) return;
-        writeClipSessionCache(userId, nextSession);
         setSessionState({ userId, data: nextSession });
         setLoadError(null);
         setStaleError(null);
@@ -144,6 +143,10 @@ export function ClipFeatureRoutes() {
         const message =
           caught instanceof Error ? caught.message : "現在のアクセス権を確認できません。再試行してください。";
         setSessionState((current) => {
+          if (caught instanceof SessionError && caught.status === 403) {
+            setLoadError(message);
+            return null;
+          }
           if (current?.userId === userId) {
             setStaleError(message);
             return current;
@@ -196,31 +199,15 @@ export function ClipFeatureRoutes() {
           }
         />
         <Route path="projects/:projectId" element={<ProjectIndexRedirect />} />
-        <Route
-          path="projects/:projectId/issues"
-          element={<ProjectRoute projects={projects} developerMode={developerMode} view="issues" />}
-        />
-        <Route
-          path="projects/:projectId/issues/:issueId"
-          element={<ProjectRoute projects={projects} developerMode={developerMode} view="issue-detail" />}
-        />
-        <Route
-          path="projects/:projectId/feedback"
-          element={<ProjectRoute projects={projects} developerMode={developerMode} view="feedback" />}
-        />
-        <Route
-          path="projects/:projectId/feedback/:feedbackId"
-          element={<ProjectRoute projects={projects} developerMode={developerMode} view="feedback-detail" />}
-        />
-        <Route
-          path="projects/:projectId/setup"
-          element={<ProjectRoute projects={projects} developerMode={developerMode} view="setup" />}
-        />
+        {(Object.keys(projectRoutes) as ProjectViewKind[]).map(view => (
+          <Route key={view} path={`projects/:projectId/${projectRoutes[view]}`}
+            element={<ProjectRoute projects={projects} developerMode={developerMode} view={view} />}
+          />
+        ))}
         <Route path="*" element={<Navigate to="/app/clip" replace />} />
       </Routes>
     </>
   );
 }
 
-export const ClipSection = ClipFeatureRoutes;
 export default ClipFeatureRoutes;

@@ -11,6 +11,7 @@ import { useAccount } from "../../context/account-context";
 import { useAccountNavigation } from "../../context/navigation-context";
 import { useToast } from "../../context/toast-context";
 import type { CircleOutletContext } from "../../layouts/circle-layout";
+import { useDialogAction } from "./use-dialog-action";
 import { api, errorMessage, jsonBody } from "../../lib/api";
 import { roleLabel } from "../../lib/format";
 import type { Member } from "../../lib/types";
@@ -29,10 +30,9 @@ export function CircleSettingsPage() {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState("");
   const [leaveOpen, setLeaveOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const { busy, setBusy, dialogError, setDialogError, runDialog } = useDialogAction();
   const [iconError, setIconError] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [dialogError, setDialogError] = useState<string | null>(null);
   const stagedIcon = useStagedImage();
   const [adminCount, setAdminCount] = useState<number | null>(null);
   const [adminCountError, setAdminCountError] = useState<string | null>(null);
@@ -60,28 +60,43 @@ export function CircleSettingsPage() {
   }
   async function save(event: FormEvent) {
     event.preventDefault(); setBusy(true); setSettingsError(null); setIconError(null);
+    let imageSaved = false;
     try {
       if (stagedIcon.image) {
         const icon = stagedIcon.image;
         await api(`/circles/${circle.id}/icon`, { method: "PUT", headers: { "Content-Type": icon.type }, body: icon });
-        stagedIcon.clear();
+        imageSaved = true;
       }
       await api(`/circles/${circle.id}`, { method: "PATCH", ...jsonBody({ name, allowedEmailDomains: nextDomains }) });
       setDomains(nextDomains.join("\n")); setSavedSettings({ name, domains: nextDomains });
       showToast("保存しました。");
     }
     catch (caught) { setSettingsError(errorMessage(caught)); }
-    finally { await refresh(); setBusy(false); }
+    finally {
+      if (imageSaved) {
+        await refresh();
+        stagedIcon.clear();
+      } else {
+        void refresh();
+      }
+      setBusy(false);
+    }
   }
   async function leave() {
-    setBusy(true); setDialogError(null);
-    try { await api(`/circles/${circle.id}/leave`, { method: "POST" }); await refresh(); showToast(`${circle.name}から退出しました。`); leaveCirclePage(); }
-    catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+    return runDialog(async () => {
+      await api(`/circles/${circle.id}/leave`, { method: "POST" });
+      await refresh();
+      showToast(`${circle.name}から退出しました。`);
+      leaveCirclePage();
+    });
   }
   async function remove() {
-    setBusy(true); setDialogError(null);
-    try { await api(`/circles/${circle.id}`, { method: "DELETE", ...jsonBody({ confirmName: deleteConfirm }) }); await refresh(); showToast("サークルの削除を申請しました。30日以内ならサークル一覧から元に戻せます。"); leaveCirclePage(); }
-    catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+    return runDialog(async () => {
+      await api(`/circles/${circle.id}`, { method: "DELETE", ...jsonBody({ confirmName: deleteConfirm }) });
+      await refresh();
+      showToast("サークルの削除を申請しました。30日以内ならサークル一覧から元に戻せます。");
+      leaveCirclePage();
+    });
   }
   const canLeave = !isAdminRole || (adminCount !== null && adminCount > 1);
   return (

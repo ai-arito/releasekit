@@ -18,28 +18,26 @@ export type NoteWriteInput = {
 };
 
 type NoteRow = { body: string; updated_at: number };
-type NoteTarget = { circleId: string; workId: string | null };
+type NoteKey = readonly [circleId: string, scope: "work" | "circle", targetId: string];
 
 function noteTarget(
   authorization: BannerAuthorizationContext,
   location: NoteLocation,
   permission: "banner.view" | "banner.update",
-): NoteTarget {
+): NoteKey {
   if (location.scope === "work") {
     const { circle, work } = circleAndWork(authorization, location.workId, permission);
     if (location.circleId !== undefined && location.circleId !== circle.id) {
       throw new BannerApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
     }
-    return { circleId: circle.id, workId: work.id };
+    return [circle.id, "work", work.id];
   }
   const circle = circleScopeForPermission(authorization, location.circleId, permission);
-  return { circleId: circle.id, workId: null };
+  return [circle.id, "circle", circle.id];
 }
 
-function storageKey(target: NoteTarget): { scope: "circle" | "work"; targetId: string } {
-  return target.workId === null
-    ? { scope: "circle", targetId: target.circleId }
-    : { scope: "work", targetId: target.workId };
+function noteConflict() {
+  return new BannerApiError(409, "NOTE_CONFLICT", "メモが別の操作で変更されています。最新のメモを読み込んでください。");
 }
 
 export function normalizeNoteBody(value: string): string {
@@ -55,11 +53,10 @@ export async function getNote(
   authorization: BannerAuthorizationContext,
   location: NoteLocation,
 ): Promise<Note | null> {
-  const target = noteTarget(authorization, location, "banner.view");
-  const key = storageKey(target);
+  const key = noteTarget(authorization, location, "banner.view");
   const row = await runtime.db.prepare(
     "SELECT body, updated_at FROM notes WHERE circle_id = ? AND scope = ? AND target_id = ?",
-  ).bind(target.circleId, key.scope, key.targetId).first<NoteRow>();
+  ).bind(...key).first<NoteRow>();
   return row ? { body: row.body, updatedAt: row.updated_at } : null;
 }
 
@@ -69,9 +66,8 @@ export async function saveNote(
   location: NoteLocation,
   input: NoteWriteInput,
 ): Promise<Note | null> {
-  const target = noteTarget(authorization, location, "banner.update");
-  await runtime.limitOperation(`circle:${target.circleId}`);
-  const key = storageKey(target);
+  const key = noteTarget(authorization, location, "banner.update");
+  await runtime.limitOperation(`circle:${key[0]}`);
   const body = normalizeNoteBody(input.body);
   const updatedAt = Math.max(now(), (input.expectedUpdatedAt ?? 0) + 1);
   let result: D1Result;
@@ -79,24 +75,22 @@ export async function saveNote(
     if (input.expectedUpdatedAt === null) {
       const existing = await runtime.db.prepare(
         "SELECT 1 FROM notes WHERE circle_id = ? AND scope = ? AND target_id = ?",
-      ).bind(target.circleId, key.scope, key.targetId).first<number>();
+      ).bind(...key).first<number>();
       if (existing !== null) {
-        throw new BannerApiError(409, "NOTE_CONFLICT", "メモが別の操作で変更されています。最新のメモを読み込んでください。");
+        throw noteConflict();
       }
       return null;
     }
     result = await runtime.db.prepare(
       "DELETE FROM notes WHERE circle_id = ? AND scope = ? AND target_id = ? AND updated_at = ?",
-    ).bind(target.circleId, key.scope, key.targetId, input.expectedUpdatedAt).run();
+    ).bind(...key, input.expectedUpdatedAt).run();
   } else if (input.expectedUpdatedAt === null) {
     result = await runtime.db.prepare(
       `INSERT OR IGNORE INTO notes
         (circle_id, scope, target_id, body, created_by_user_id, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
-      target.circleId,
-      key.scope,
-      key.targetId,
+      ...key,
       body,
       authorization.account.id,
       updatedAt,
@@ -105,10 +99,10 @@ export async function saveNote(
   } else {
     result = await runtime.db.prepare(
       "UPDATE notes SET body = ?, updated_at = ? WHERE circle_id = ? AND scope = ? AND target_id = ? AND updated_at = ?",
-    ).bind(body, updatedAt, target.circleId, key.scope, key.targetId, input.expectedUpdatedAt).run();
+    ).bind(body, updatedAt, ...key, input.expectedUpdatedAt).run();
   }
   if (result.meta.changes !== 1) {
-    throw new BannerApiError(409, "NOTE_CONFLICT", "メモが別の操作で変更されています。最新のメモを読み込んでください。");
+    throw noteConflict();
   }
   return body === "" ? null : { body, updatedAt };
 }

@@ -10,7 +10,7 @@ import {
   type IntegrationPermission,
 } from "../../shared/permissions";
 
-export type PermissionOption = readonly [key: Permission, label: string];
+type PermissionOption = readonly [key: Permission, label: string];
 export type PermissionSection = { id: PermissionSectionId; title: string; items: readonly PermissionOption[] };
 
 const sectionTitles = {
@@ -72,18 +72,18 @@ const integrationLabels = {
 
 const uiPermissionOrder = Object.keys(permissionLabels).filter(isPermission);
 
-export const permissionSections: readonly PermissionSection[] = Object.entries(PERMISSION_GROUPS).flatMap(([id, permissions]) => {
-  const items = uiPermissionOrder
-    .filter((permission) => permissions.some((key) => key === permission) && isVisiblePermission(permission))
-    .map((permission) => [permission, permissionLabels[permission]] as const);
-  return items.length ? [{ id: id as PermissionSectionId, title: sectionTitles[id as PermissionSectionId], items }] : [];
-});
-export const integrationPermissionSections: readonly PermissionSection[] = Object.entries(PERMISSION_GROUPS).flatMap(([id, permissions]) => {
-  const items = uiPermissionOrder
-    .filter((permission) => permissions.some((key) => key === permission) && isIntegrationPermission(permission) && isVisiblePermission(permission))
-    .map((permission) => [permission, integrationLabels[permission]] as const);
-  return items.length ? [{ id: id as PermissionSectionId, title: sectionTitles[id as PermissionSectionId], items }] : [];
-});
+function buildSections(labels: Record<Permission, string>, visible: (permission: Permission) => boolean): readonly PermissionSection[] {
+  return Object.entries(PERMISSION_GROUPS).flatMap(([key, permissions]) => {
+    const id = key as PermissionSectionId;
+    const items = uiPermissionOrder
+      .filter(permission => permissions.some(item => item === permission) && visible(permission))
+      .map(permission => [permission, labels[permission]] as const);
+    return items.length ? [{ id, title: sectionTitles[id], items }] : [];
+  });
+}
+
+export const permissionSections = buildSections(permissionLabels, isVisiblePermission);
+export const integrationPermissionSections = buildSections(integrationLabels, permission => isIntegrationPermission(permission) && isVisiblePermission(permission));
 export const permissionKeys = permissionSections.flatMap((section) => section.items.map(([key]) => key));
 
 const permissionDescriptions = {

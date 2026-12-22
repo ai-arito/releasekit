@@ -1,7 +1,7 @@
-import type { CircleRole, CircleIntegrationMode } from "../../shared/account-types";
+import type { CircleRole, CircleIntegrationMode, DefaultHomeService } from "../../shared/account-types";
 import type { WorkContextSnapshot } from "@service-arito/brand/contracts";
 import type { SidebarSwitchLink } from "@service-arito/ui";
-export type { CircleRole, CircleIntegrationMode } from "../../shared/account-types";
+export type { CircleRole, CircleIntegrationMode, DefaultHomeService } from "../../shared/account-types";
 export type { ApiMcpUsageActorKind, CircleApiMcpUsage } from "../../shared/api-mcp-usage";
 import type { Theme } from "../../shared/theme";
 
@@ -14,6 +14,7 @@ export type AccountSnapshot = {
     displayName: string;
     theme: Theme;
     developerMode: boolean;
+    defaultHomeService: DefaultHomeService;
     avatarUrl: string | null;
     createdAt: number;
     loginNotice: boolean;
@@ -53,8 +54,9 @@ export type AccountSnapshot = {
   deletionRequestedCircles: DeletionRequestedCircle[];
 };
 
-export type AccountBootstrapCircle = CircleDetail & {
+type AccountBootstrapCircle = CircleDetail & {
   works: Work[] | null;
+  selectedWork?: Work | null;
 };
 
 export type AccountBootstrap = AccountSnapshot & {

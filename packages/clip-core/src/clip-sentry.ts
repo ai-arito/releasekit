@@ -262,10 +262,13 @@ export type ReleaseHealthSummary = Readonly<{
   hourlyTrend?: readonly HourlyTrendPoint[];
 }>;
 
-export type DsnSetupInfo = Readonly<{
+type ProjectIdentity = Readonly<{
   projectId: string;
   circleId: string;
   enabled: boolean;
+}>;
+
+export type DsnSetupInfo = ProjectIdentity & Readonly<{
   dsn: string;
   publicKeyHint: string;
   envelopeEndpoint: string;
@@ -397,19 +400,13 @@ export type IssueDetail = Readonly<{
   aiContext: AiIssueContext;
 }>;
 
-export type ProjectStats = Readonly<{
-  projectId: string;
-  circleId: string;
-  enabled: boolean;
+export type ProjectStats = ProjectIdentity & Readonly<{
   openIssues: number;
   totalOccurrences: number;
   lastSeenAt: number | null;
 }>;
 
-export type ProjectSetup = Readonly<{
-  projectId: string;
-  circleId: string;
-  enabled: boolean;
+export type ProjectSetup = ProjectIdentity & Readonly<{
   retainRawMinidump: boolean;
   usePublicSymbols: boolean;
   aiExplainEnabled: boolean;
@@ -449,12 +446,7 @@ export type FeedbackReportSummary = Readonly<{
 
 export type FeedbackReportRecord = FeedbackReportSummary;
 
-export type FeedbackLinkedIssue = Readonly<{
-  id: string;
-  title: string;
-  plainTitle: string;
-  status: IssueStatus;
-}>;
+export type FeedbackLinkedIssue = Pick<IssueSummary, "id" | "title" | "plainTitle" | "status">;
 
 export type FeedbackReportDetail = Readonly<{
   feedback: FeedbackReportRecord;
@@ -648,6 +640,8 @@ export function sanitizeBreadcrumbs(breadcrumbs: readonly Breadcrumb[] | undefin
   }));
 }
 
+const GAME_RELATIVE_PATH = /(?:js\/plugins\/.*|js\/rmmz_.*|js\/rpg_.*|data\/.*|tyrano\/.*|Assets\/.*|Packages\/.*|Source\/.*|Plugins\/.*|Content\/.*|src\/.*)/iu;
+
 export function normalizeFrameFilePath(rawFile: string): string {
   const masked = scrubPiiText(rawFile.trim());
   const slashNormalized = masked.replaceAll("\\", "/");
@@ -656,17 +650,13 @@ export function normalizeFrameFilePath(rawFile: string): string {
     if (/^https?:\/\//iu.test(masked) || /^file:\/\//iu.test(masked)) {
       const parsed = new URL(masked);
       const path = parsed.pathname.replace(/^\/+/u, "");
-      const gameRelative = /(?:js\/plugins\/.*|js\/rmmz_.*|js\/rpg_.*|data\/.*|tyrano\/.*|Assets\/.*|Packages\/.*|Source\/.*|Plugins\/.*|Content\/.*|src\/.*)/iu.exec(path);
+      const gameRelative = GAME_RELATIVE_PATH.exec(path);
       return gameRelative ? gameRelative[0] : path || masked;
     }
   } catch {
   }
-  const relative = /(?:js\/plugins\/.*|js\/rmmz_.*|js\/rpg_.*|data\/.*|tyrano\/.*|Assets\/.*|Packages\/.*|Source\/.*|Plugins\/.*|Content\/.*|src\/.*)/iu.exec(slashNormalized);
+  const relative = GAME_RELATIVE_PATH.exec(slashNormalized);
   return relative ? relative[0] : slashNormalized;
-}
-
-function normalizeFrameFile(rawFile: string): string {
-  return normalizeFrameFilePath(rawFile);
 }
 
 function isInAppFrame(file: string): boolean {
@@ -763,135 +753,53 @@ export function classifyCrashCategory(input: {
   return "managed_error";
 }
 
+function parseStackLine(raw: string): StackFrame | null {
+  function frame(fn: string, path: string, line?: string, col?: string): StackFrame {
+    const file = normalizeFrameFilePath(path);
+    return {
+      fn,
+      file,
+      line: line === undefined ? null : Number(line),
+      col: col === undefined ? null : Number(col),
+      raw,
+      inApp: isInAppFrame(file),
+    };
+  }
+
+  const v8 = /^at\s+(.+?)\s+\((.+?):(\d+):(\d+)\)$/u.exec(raw);
+  if (v8) return frame(v8[1]!, v8[2]!, v8[3], v8[4]);
+  const bare = /^at\s+(.+?):(\d+):(\d+)$/u.exec(raw);
+  if (bare) return frame("<anonymous>", bare[1]!, bare[2], bare[3]);
+  const gecko = /^(.*?)@(.+?):(\d+):(\d+)$/u.exec(raw);
+  if (gecko) return frame(gecko[1] || "<anonymous>", gecko[2]!, gecko[3], gecko[4]);
+
+  const named = /^at\s+(.+?)(?:\s+\[0x[0-9a-f]+\])?\s+in\s+(.+?):(\d+)$/iu.exec(raw)
+    ?? /^(.+?)\s+\(at\s+(.+?):(\d+)\)$/iu.exec(raw)
+    ?? /^(?:at:\s*)?(.+?)\s+\(((?:res|user):\/\/.+?):(\d+)\)$/iu.exec(raw);
+  if (named) return frame(named[1]!.trim(), named[2]!, named[3]);
+  const godot = /^((?:res|user):\/\/.+?):(\d+)(?:\s*-\s*(?:at\s+function:\s*)?(.+))?$/iu.exec(raw);
+  if (godot) return frame(godot[3]?.trim() ?? "", godot[1]!, godot[2]);
+  const unreal = /^(.+?)\s+\[([^\]]+?):(\d+)\]$/u.exec(raw);
+  if (unreal) return frame(unreal[1]!.trim(), unreal[2]!, unreal[3]);
+  const location = /\[File:([^\]]+)\]\s*\[Line:\s*(\d+)\]/iu.exec(raw);
+  if (location) return frame("", location[1]!, location[2]);
+
+  if (/^at\s+/u.test(raw) || /\.(?:js|ts|tsx|mjs|ks|cs|gd|cpp|h|py):/iu.test(raw) || raw.includes(".ks") || /^(?:res|user):\/\//iu.test(raw)) {
+    return frame("", raw.replace(/^at\s+/u, ""));
+  }
+  return null;
+}
+
 export function parseStackFrames(stack: string, errorName: string, message: string): StackFrame[] {
   const lines = scrubPiiText(stack).split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
   const header = `${errorName}: ${message}`.trim();
   const frames: StackFrame[] = [];
   for (const rawLine of lines) {
     if (frames.length >= MAX_STACK_FRAMES) break;
-    const raw = rawLine.length > 1000 ? rawLine.slice(0, 1000) : rawLine;
+    const raw = rawLine.slice(0, 1000);
     if (raw === header || raw === message || raw === errorName) continue;
-    const v8WithFn = /^at\s+(.+?)\s+\((.+?):(\d+):(\d+)\)$/u.exec(raw);
-    if (v8WithFn) {
-      const file = normalizeFrameFile(v8WithFn[2]!);
-      frames.push({
-        fn: v8WithFn[1]!,
-        file,
-        line: Number(v8WithFn[3]),
-        col: Number(v8WithFn[4]),
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    const v8Bare = /^at\s+(.+?):(\d+):(\d+)$/u.exec(raw);
-    if (v8Bare) {
-      const file = normalizeFrameFile(v8Bare[1]!);
-      frames.push({
-        fn: "<anonymous>",
-        file,
-        line: Number(v8Bare[2]),
-        col: Number(v8Bare[3]),
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    const gecko = /^(.*?)@(.+?):(\d+):(\d+)$/u.exec(raw);
-    if (gecko) {
-      const file = normalizeFrameFile(gecko[2]!);
-      frames.push({
-        fn: gecko[1] || "<anonymous>",
-        file,
-        line: Number(gecko[3]),
-        col: Number(gecko[4]),
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    const unityIn = /^at\s+(.+?)(?:\s+\[0x[0-9a-f]+\])?\s+in\s+(.+?):(\d+)$/iu.exec(raw);
-    if (unityIn) {
-      const file = normalizeFrameFile(unityIn[2]!);
-      frames.push({
-        fn: unityIn[1]!.trim(),
-        file,
-        line: Number(unityIn[3]),
-        col: null,
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    const unityAt = /^(.+?)\s+\(at\s+(.+?):(\d+)\)$/iu.exec(raw);
-    if (unityAt) {
-      const file = normalizeFrameFile(unityAt[2]!);
-      frames.push({
-        fn: unityAt[1]!.trim(),
-        file,
-        line: Number(unityAt[3]),
-        col: null,
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    const godotAt = /^(?:at:\s*)?(.+?)\s+\(((?:res|user):\/\/.+?):(\d+)\)$/iu.exec(raw);
-    if (godotAt) {
-      const file = normalizeFrameFile(godotAt[2]!);
-      frames.push({
-        fn: godotAt[1]!.trim(),
-        file,
-        line: Number(godotAt[3]),
-        col: null,
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    const godotLine = /^((?:res|user):\/\/.+?):(\d+)(?:\s*-\s*(?:at\s+function:\s*)?(.+))?$/iu.exec(raw);
-    if (godotLine) {
-      const file = normalizeFrameFile(godotLine[1]!);
-      frames.push({
-        fn: godotLine[3]?.trim() ?? "",
-        file,
-        line: Number(godotLine[2]),
-        col: null,
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    const unrealBracket = /^(.+?)\s+\[([^\]]+?):(\d+)\]$/u.exec(raw);
-    if (unrealBracket) {
-      const file = normalizeFrameFile(unrealBracket[2]!);
-      frames.push({
-        fn: unrealBracket[1]!.trim(),
-        file,
-        line: Number(unrealBracket[3]),
-        col: null,
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    const unrealFileLine = /\[File:([^\]]+)\]\s*\[Line:\s*(\d+)\]/iu.exec(raw);
-    if (unrealFileLine) {
-      const file = normalizeFrameFile(unrealFileLine[1]!);
-      frames.push({
-        fn: "",
-        file,
-        line: Number(unrealFileLine[2]),
-        col: null,
-        raw,
-        inApp: isInAppFrame(file),
-      });
-      continue;
-    }
-    if (/^at\s+/u.test(raw) || /\.(?:js|ts|tsx|mjs|ks|cs|gd|cpp|h|py):/iu.test(raw) || raw.includes(".ks") || /^(?:res|user):\/\//iu.test(raw)) {
-      const file = normalizeFrameFile(raw.replace(/^at\s+/u, ""));
-      frames.push({ fn: "", file, line: null, col: null, raw, inApp: isInAppFrame(file) });
-    }
+    const frame = parseStackLine(raw);
+    if (frame) frames.push(frame);
   }
   return frames;
 }
@@ -986,31 +894,6 @@ export function buildFingerprintInputV3(input: {
     return JSON.stringify(["v3", "custom", input.engine, ...expanded]);
   }
   return JSON.stringify(defaultTuple);
-}
-
-export function buildFingerprintInput(
-  engine: EngineId,
-  errorName: string,
-  message: string,
-  frames: readonly StackFrame[],
-  context: EngineContext,
-): string {
-  const primaryFrame = frames.find((frame) => frame.inApp) ?? frames[0];
-  const frameKey = primaryFrame
-    ? `${primaryFrame.file}:${primaryFrame.line ?? ""}:${primaryFrame.fn}`
-    : "";
-  const locationKey = engine === "tyrano"
-    ? `${context.scenario ?? ""}|${context.label ?? ""}|${context.tagName ?? ""}`
-    : engine === "rpgmaker"
-      ? `${context.scene ?? ""}|${context.mapId ?? ""}|${context.eventId ?? ""}`
-      : `${context.scene ?? context.level ?? context.route ?? context.url ?? ""}|${context.script ?? context.node ?? context.object ?? ""}`;
-  return JSON.stringify([
-    engine,
-    errorName.trim(),
-    normalizeMessageForFingerprint(message),
-    frameKey,
-    frameKey ? "" : locationKey,
-  ]);
 }
 
 export function buildCulprit(engine: EngineId, frames: readonly StackFrame[], context: EngineContext): string {
@@ -1141,6 +1024,8 @@ export function buildPlainIssuePresentation(input: {
   const errorName = input.errorName.trim();
   const rawMessage = input.message.replace(/[\r\n]+/gu, " ").trim();
   const cleanedMessage = rawMessage.replace(/\s*\(Clip テスト送信\)\s*$/u, "").trim();
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const positive = (value: unknown) => typeof value === "number" && value > 0 ? value : null;
   const ctx = input.context;
 
   let placeShort = "";
@@ -1150,10 +1035,10 @@ export function buildPlainIssuePresentation(input: {
   let pluginName: string | null = null;
 
   if (input.engine === "tyrano") {
-    const scenario = typeof ctx.scenario === "string" && ctx.scenario.trim() ? ctx.scenario.trim() : "";
-    const label = typeof ctx.label === "string" && ctx.label.trim() ? ctx.label.trim().replace(/^\*+/u, "") : "";
-    const line = typeof ctx.line === "number" && ctx.line > 0 ? ctx.line : null;
-    const tagName = typeof ctx.tagName === "string" && ctx.tagName.trim() ? ctx.tagName.trim() : "";
+    const scenario = text(ctx.scenario);
+    const label = text(ctx.label).replace(/^\*+/u, "");
+    const line = positive(ctx.line);
+    const tagName = text(ctx.tagName);
 
     if (scenario && label) {
       placeShort = `シナリオ「${scenario}」（*${label}）`;
@@ -1178,11 +1063,11 @@ export function buildPlainIssuePresentation(input: {
       }
     }
   } else if (input.engine === "rpgmaker") {
-    const mapName = typeof ctx.mapName === "string" && ctx.mapName.trim() ? ctx.mapName.trim() : "";
-    const mapId = typeof ctx.mapId === "number" && ctx.mapId > 0 ? ctx.mapId : null;
-    const eventId = typeof ctx.eventId === "number" && ctx.eventId > 0 ? ctx.eventId : null;
-    const commonEventId = typeof ctx.commonEventId === "number" && ctx.commonEventId > 0 ? ctx.commonEventId : null;
-    const scene = typeof ctx.scene === "string" && ctx.scene.trim() ? ctx.scene.trim() : "";
+    const mapName = text(ctx.mapName);
+    const mapId = positive(ctx.mapId);
+    const eventId = positive(ctx.eventId);
+    const commonEventId = positive(ctx.commonEventId);
+    const scene = text(ctx.scene);
     const sceneLabel = RPG_SCENE_LABELS[scene] ?? (scene ? scene.replace(/^Scene_/u, "") + "画面" : "");
     pluginName = detectPluginFile(input.frames);
     const detected = detectRpgMakerAction(input.frames);
@@ -1194,38 +1079,17 @@ export function buildPlainIssuePresentation(input: {
     const mapTitle = mapName || (mapId ? `マップ ${mapId}` : "");
     const eventTitle = eventId ? `イベント ${eventId}` : commonEventId ? `コモンイベント ${commonEventId}` : "";
 
-    if (mapTitle && eventTitle) {
-      placeShort = `${mapTitle}（${eventTitle}）`;
-      placeSentence = mapName
-        ? `マップ「${mapName}」の${eventTitle}`
-        : `${mapTitle}の${eventTitle}`;
-    } else if (eventTitle) {
-      placeShort = eventTitle;
-      placeSentence = eventTitle;
-    } else if (mapTitle) {
-      placeShort = mapTitle;
-      placeSentence = mapName ? `マップ「${mapName}」` : mapTitle;
-    } else if (pluginName) {
-      placeShort = `プラグイン「${pluginName}」`;
-      placeSentence = `プラグイン「${pluginName}」`;
-    } else if (sceneLabel) {
-      placeShort = sceneLabel;
-      placeSentence = sceneLabel;
-    } else {
-      placeShort = "ゲーム進行中";
-      placeSentence = "ゲームの進行中";
-    }
+    const fallback = pluginName ? `プラグイン「${pluginName}」` : sceneLabel;
+    placeShort = mapTitle && eventTitle
+      ? `${mapTitle}（${eventTitle}）`
+      : mapTitle || eventTitle || fallback || "ゲーム進行中";
+    const map = mapName ? `マップ「${mapName}」` : mapTitle;
+    placeSentence = [map, eventTitle].filter(Boolean).join("の") || fallback || "ゲームの進行中";
   } else {
-    const scene = typeof ctx.scene === "string" && ctx.scene.trim() ? ctx.scene.trim() : "";
-    const level = typeof ctx.level === "string" && ctx.level.trim() ? ctx.level.trim() : "";
-    const route = typeof ctx.route === "string" && ctx.route.trim() ? ctx.route.trim() : "";
-    const script = typeof ctx.script === "string" && ctx.script.trim() ? ctx.script.trim() : "";
-    const node = typeof ctx.node === "string" && ctx.node.trim() ? ctx.node.trim() : "";
-    const obj = typeof ctx.object === "string" && ctx.object.trim() ? ctx.object.trim() : "";
     const topFrame = input.frames.find((frame) => frame.inApp) ?? input.frames[0];
     const frameFile = topFrame?.file ? topFrame.file.split("/").pop() || topFrame.file : "";
-    const area = scene || level || route;
-    const unit = script || node || obj || frameFile;
+    const area = text(ctx.scene) || text(ctx.level) || text(ctx.route);
+    const unit = text(ctx.script) || text(ctx.node) || text(ctx.object) || frameFile;
 
     if (area && unit && area !== unit) {
       placeShort = `${area}（${unit}）`;
@@ -1343,6 +1207,13 @@ export function markdownInlineCode(content: string): string {
   return needsPad ? `${delim} ${safe} ${delim}` : `${delim}${safe}${delim}`;
 }
 
+function appendJsonSection(md: string[], title: string, value: object) {
+  if (!Object.keys(value).length) return;
+  const json = JSON.stringify(value, null, 2);
+  const fence = markdownCodeFence(json);
+  md.push("", `## ${title}`, `${fence}json`, json, fence);
+}
+
 export function formatFeedbackForAi(
   feedback: FeedbackReportRecord,
   linkedIssue: FeedbackLinkedIssue | null,
@@ -1375,18 +1246,8 @@ export function formatFeedbackForAi(
     md.push("", "## Note", noteFence, feedback.note, noteFence);
   }
 
-  if (Object.keys(feedback.tags).length > 0) {
-    const tagsJson = JSON.stringify(feedback.tags, null, 2);
-    const tagsFence = markdownCodeFence(tagsJson);
-    md.push("", "## Tags", `${tagsFence}json`, tagsJson, tagsFence);
-  }
-
-  if (Object.keys(feedback.contexts).length > 0) {
-    const ctxJson = JSON.stringify(feedback.contexts, null, 2);
-    const ctxFence = markdownCodeFence(ctxJson);
-    md.push("", "## Contexts", `${ctxFence}json`, ctxJson, ctxFence);
-  }
-
+  appendJsonSection(md, "Tags", feedback.tags);
+  appendJsonSection(md, "Contexts", feedback.contexts);
   return md.join("\n");
 }
 
@@ -1431,23 +1292,9 @@ export function formatIssueForAi(
     md.push("", "## Note", issue.note);
   }
 
-  if (Object.keys(location).length > 0) {
-    const locationJson = JSON.stringify(location, null, 2);
-    const locationFence = markdownCodeFence(locationJson);
-    md.push("", "## Engine Context", `${locationFence}json`, locationJson, locationFence);
-  }
-
-  if (Object.keys(tags).length > 0) {
-    const tagsJson = JSON.stringify(tags, null, 2);
-    const tagsFence = markdownCodeFence(tagsJson);
-    md.push("", "## Tags", `${tagsFence}json`, tagsJson, tagsFence);
-  }
-
-  if (Object.keys(customContexts).length > 0) {
-    const ctxJson = JSON.stringify(customContexts, null, 2);
-    const ctxFence = markdownCodeFence(ctxJson);
-    md.push("", "## Custom Contexts", `${ctxFence}json`, ctxJson, ctxFence);
-  }
+  appendJsonSection(md, "Engine Context", location);
+  appendJsonSection(md, "Tags", tags);
+  appendJsonSection(md, "Custom Contexts", customContexts);
 
   if (latestEvent?.stack) {
     const stackFence = markdownCodeFence(latestEvent.stack);

@@ -3,11 +3,6 @@ import * as Sentry from "@sentry/cloudflare";
 import type { Context, MiddlewareHandler } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { ZodType } from "zod";
-import { BannerApiError } from "@service-arito/banner-core/worker";
-import { ClipApiError } from "@service-arito/clip-core/worker";
-import { Li1ApiError } from "@service-arito/li1-core/worker";
-import { LogsetApiError } from "@service-arito/logset-core/worker";
-import { toAccountClipStatus } from "./clip-runtime";
 import { isTheme, type Theme } from "../../shared/theme";
 import type { AppEnv, AuthenticationMethod } from "../types";
 
@@ -57,27 +52,12 @@ export function jsonData<T>(c: Context<AppEnv>, data: T, status: 200 | 201 | 202
   return c.json({ data }, status);
 }
 
-export function errorResponse(c: Context<AppEnv>, error: unknown): Response {
+export async function errorResponse(c: Context<AppEnv>, error: unknown): Promise<Response> {
   c.header("Cache-Control", "private, no-store");
   c.header("Cloudflare-CDN-Cache-Control", "no-store");
-  if (error instanceof ApiError) {
-    const response = error.toResponse(c.get("requestId"));
-    return c.newResponse(response.body, response);
-  }
-  if (error instanceof LogsetApiError || error instanceof BannerApiError) {
-    const response = new ApiError(error.status, error.code, error.message, error.details).toResponse(c.get("requestId"));
-    return c.newResponse(response.body, response);
-  }
-  if (error instanceof Li1ApiError) {
-    const headers = error.retryAfter ? { "Retry-After": error.retryAfter } : undefined;
-    const response = new ApiError(error.status, error.code, error.message, error.details, headers).toResponse(c.get("requestId"));
-    return c.newResponse(response.body, response);
-  }
-  if (error instanceof ClipApiError) {
-    const details = error.details && typeof error.details === "object" && !Array.isArray(error.details)
-      ? (error.details as Record<string, unknown>)
-      : undefined;
-    const response = new ApiError(toAccountClipStatus(error.status), error.code, error.message, details).toResponse(c.get("requestId"));
+  const apiError = error instanceof ApiError ? error : (await import("./service-errors")).serviceError(error);
+  if (apiError) {
+    const response = apiError.toResponse(c.get("requestId"));
     return c.newResponse(response.body, response);
   }
 
@@ -138,13 +118,13 @@ export function readCookie(c: Context<AppEnv>, name: string): string | undefined
   return getCookie(c, name);
 }
 
-export function writeSessionCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, SESSION_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
+function cookieWriter(name: string) {
+  return (c: Context<AppEnv>, value: string, maxAge: number) =>
+    setCookie(c, name, value, { ...cookieBase, maxAge });
 }
 
-export function writeBrowserRecognitionCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, BROWSER_RECOGNITION_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
-}
+export const writeSessionCookie = cookieWriter(SESSION_COOKIE);
+export const writeBrowserRecognitionCookie = cookieWriter(BROWSER_RECOGNITION_COOKIE);
 
 export function clearSessionCookie(c: Context<AppEnv>): void {
   deleteCookie(c, SESSION_COOKIE, cookieBase);
@@ -164,53 +144,19 @@ export function readThemeCookie(c: Context<AppEnv>): Theme | null {
   return isTheme(value) ? value : null;
 }
 
-export function writeSignupCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, SIGNUP_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
+function transientCookie(name: string) {
+  return {
+    write: cookieWriter(name),
+    clear(c: Context<AppEnv>) { deleteCookie(c, name, cookieBase); },
+  };
 }
 
-export function clearSignupCookie(c: Context<AppEnv>): void {
-  deleteCookie(c, SIGNUP_COOKIE, cookieBase);
-}
-
-export function writeChallengeCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, CHALLENGE_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
-}
-
-export function clearChallengeCookie(c: Context<AppEnv>): void {
-  deleteCookie(c, CHALLENGE_COOKIE, cookieBase);
-}
-
-export function writeEmailVerificationCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, EMAIL_VERIFICATION_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
-}
-
-export function clearEmailVerificationCookie(c: Context<AppEnv>): void {
-  deleteCookie(c, EMAIL_VERIFICATION_COOKIE, cookieBase);
-}
-
-export function writeReauthenticationCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, REAUTHENTICATION_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
-}
-
-export function clearReauthenticationCookie(c: Context<AppEnv>): void {
-  deleteCookie(c, REAUTHENTICATION_COOKIE, cookieBase);
-}
-
-export function writeOAuthCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, OAUTH_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
-}
-
-export function clearOAuthCookie(c: Context<AppEnv>): void {
-  deleteCookie(c, OAUTH_COOKIE, cookieBase);
-}
-
-export function writeAccountRestorationCookie(c: Context<AppEnv>, value: string, maxAgeSeconds: number): void {
-  setCookie(c, ACCOUNT_RESTORATION_COOKIE, value, { ...cookieBase, maxAge: maxAgeSeconds });
-}
-
-export function clearAccountRestorationCookie(c: Context<AppEnv>): void {
-  deleteCookie(c, ACCOUNT_RESTORATION_COOKIE, cookieBase);
-}
+export const { write: writeSignupCookie, clear: clearSignupCookie } = transientCookie(SIGNUP_COOKIE);
+export const { write: writeChallengeCookie, clear: clearChallengeCookie } = transientCookie(CHALLENGE_COOKIE);
+export const { write: writeEmailVerificationCookie, clear: clearEmailVerificationCookie } = transientCookie(EMAIL_VERIFICATION_COOKIE);
+export const { write: writeReauthenticationCookie, clear: clearReauthenticationCookie } = transientCookie(REAUTHENTICATION_COOKIE);
+export const { write: writeOAuthCookie, clear: clearOAuthCookie } = transientCookie(OAUTH_COOKIE);
+export const { write: writeAccountRestorationCookie, clear: clearAccountRestorationCookie } = transientCookie(ACCOUNT_RESTORATION_COOKIE);
 
 export function redirectToErrorPage(c: Context<AppEnv>, error: unknown): Response {
   const code = error instanceof ApiError ? error.code : "INTERNAL_ERROR";
@@ -251,4 +197,11 @@ export function appAuthConfig(c: Context<AppEnv>): { origin: string; rpId: strin
     rpId: local ? url.hostname : c.env.RP_ID,
     rpName: c.env.RP_NAME,
   };
+}
+
+export function matchesETag(value: string | undefined, etag: string): boolean {
+  return value?.split(",").some(part => {
+    const tag = part.trim();
+    return tag === "*" || tag === etag || tag === "W/" + etag;
+  }) ?? false;
 }

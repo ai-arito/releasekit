@@ -1,79 +1,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { readdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { rm } from "node:fs/promises";
+import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
-import { build as esbuild } from "esbuild";
-import { CIRCLE_ID, USER_ID, clipRuntime, seedAccount } from "./account-fixture.mjs";
+import { CIRCLE_ID, USER_ID } from "./account-fixture.mjs";
+import {
+  PROJECT_ID,
+  PROJECT_B_ID,
+  seedProjects,
+  postEnvelope,
+  repo,
+  clipWorker,
+  createImporter,
+  rawPlugins,
+  buildBinaryEnvelope,
+  startClip,
+  standardLimits,
+  loadMigrations,
+} from "./v3-harness.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, "..");
 const tmpDir = resolve(repo, "test-results/wave1-unit-bundles");
+const importTs = createImporter(tmpDir, rawPlugins);
 
-function collectEsModules(rootDir, entryPath) {
-  const entry = resolve(entryPath);
-  const files = [];
-  const walk = (dir) => {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const full = resolve(dir, d.name);
-      if (d.isDirectory()) walk(full);
-      else if (d.isFile() && full.endsWith(".js") && full !== entry) files.push(full);
-    }
-  };
-  walk(rootDir);
-  files.sort();
-  return [entry, ...files].map((path) => ({ type: "ESModule", path }));
-}
-
-const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
-const PROJECT_B_ID = "33333333-3333-4333-8333-333333333333";
 const SESSION_TOKEN = "wave1-session-token-value-1234567890";
 const TOKEN_ENCRYPTION_KEY = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
-
-async function importTs(relPath) {
-  await mkdir(tmpDir, { recursive: true });
-  const outFile = resolve(tmpDir, `${relPath.replace(/[^a-zA-Z0-9]/g, "_")}.mjs`);
-  await esbuild({
-    entryPoints: [resolve(repo, relPath)],
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node20",
-    outfile: outFile,
-    plugins: [
-      {
-        name: "raw-text",
-        setup(build) {
-          build.onResolve({ filter: /\?raw$/ }, (args) => ({
-            path: resolve(args.resolveDir, args.path.replace(/\?raw$/, "")),
-            namespace: "raw-text",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "raw-text" }, async (args) => ({
-            contents: await readFile(args.path, "utf8"),
-            loader: "text",
-          }));
-        },
-      },
-      {
-        name: "stub-sentry-cf",
-        setup(build) {
-          build.onResolve({ filter: /^@sentry\/cloudflare$/ }, () => ({
-            path: "@sentry/cloudflare",
-            namespace: "stub",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-            contents: "export function captureException() {}",
-            loader: "js",
-          }));
-        },
-      },
-    ],
-  });
-  return import(`${pathToFileURL(outFile).href}?t=${Date.now()}`);
-}
 
 function encodeMsgpack(value) {
   const chunks = [];
@@ -139,38 +90,11 @@ function encodeMsgpack(value) {
   return Buffer.concat(chunks);
 }
 
-function buildBinaryEnvelope(headerObj, items) {
-  const parts = [Buffer.from(`${JSON.stringify(headerObj)}\n`, "utf8")];
-  for (const item of items) {
-    const payloadBuf = Buffer.isBuffer(item.payload)
-      ? item.payload
-      : Buffer.from(typeof item.payload === "string" ? item.payload : JSON.stringify(item.payload), "utf8");
-    const itemHeader = { ...item.header, length: payloadBuf.byteLength };
-    parts.push(Buffer.from(`${JSON.stringify(itemHeader)}\n`, "utf8"));
-    parts.push(payloadBuf);
-    parts.push(Buffer.from("\n", "utf8"));
-  }
-  return Buffer.concat(parts);
-}
-
 async function buildMultipartRequestInit(form) {
   const req = new Request("https://multipart.local/minidump", { method: "POST", body: form });
   const contentType = req.headers.get("content-type");
   const body = Buffer.from(await req.arrayBuffer());
   return { contentType, body };
-}
-
-async function runMigrationSql(db, sqlText) {
-  const statements = sqlText
-    .split(/\r?\n/u)
-    .filter((line) => !line.trim().startsWith("--"))
-    .join("\n")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  for (const sql of statements) {
-    await db.prepare(sql).run();
-  }
 }
 
 async function startWave1MockSymbolicator() {
@@ -239,7 +163,7 @@ async function startWave1MockSymbolicator() {
 
 test("Wave 1 Unit: P1-6 maskSensitiveText + scrubPiiText, P1-8 Godot grouping, App Hang, debug_meta 250 limit", async () => {
   const shared = await importTs("shared/clip-sentry.ts");
-  const envMod = await importTs("worker/core/sentry-envelope.ts");
+  const envMod = await importTs(clipWorker);
 
   // P1-6: Timestamps and non-IP colons must NOT become [IP]
   assert.equal(shared.maskSensitiveText("14:30:05 startup"), "14:30:05 startup");
@@ -444,8 +368,8 @@ test("Wave 1 Unit: P1-6 maskSensitiveText + scrubPiiText, P1-8 Godot grouping, A
 });
 
 test("Wave 1 Unit: P1-9 QUEUE_MAX_RETRIES=1 & P0-4 AI toggle + no neuron refund on safety filter / bad JSON", async () => {
-  const { handleIngestQueueBatch, storeErrorEvent, updateProjectSettings } = await importTs("worker/core/sentry-store.ts");
-  const { enrichIssueWithWorkersAi } = await importTs("worker/core/ai-explain.ts");
+  const { handleIngestQueueBatch, storeErrorEvent, updateProjectSettings } = await importTs(clipWorker);
+  const { enrichIssueWithWorkersAi } = await importTs(clipWorker);
 
   const deletedKeys = [];
   const rawObjects = new Map([
@@ -554,85 +478,47 @@ test("Wave 1 Unit: P1-9 QUEUE_MAX_RETRIES=1 & P0-4 AI toggle + no neuron refund 
   assert.equal(typeof updateProjectSettings, "function");
 });
 
-test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4 AI toggle, P1-7 rate limits & queue sub-cap, P1-9 Cron cleanup", { timeout: 180000 }, async () => {
-  const migrationsDir = resolve(repo, "database/migrations");
-  const migrationFiles = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
-  const migrationMap = new Map(
-    await Promise.all(migrationFiles.map(async (f) => [f, await readFile(resolve(migrationsDir, f), "utf8")])),
-  );
+test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4 AI toggle, P1-7 rate limits & queue sub-cap, P1-9 Cron cleanup", { timeout: 180000 }, async (t) => {
+  const migrate = await loadMigrations();
 
   const mockSym = await startWave1MockSymbolicator();
   let mf = null;
   try {
-    mf = clipRuntime({
-      host: "127.0.0.1",
-      port: 0,
-      workers: [
-        {
-          name: "releasekit-clip",
-          modulesRoot: resolve(repo, "dist/clip_arito"),
-          modules: collectEsModules(resolve(repo, "dist/clip_arito"), resolve(repo, "dist/clip_arito/index.js")),
-          compatibilityDate: "2026-08-08",
-          compatibilityFlags: ["nodejs_compat"],
-          assets: {
-            directory: resolve(repo, "dist/client"),
-            binding: "ASSETS",
-            routerConfig: { has_user_worker: true },
-            assetConfig: { not_found_handling: "single-page-application" },
-          },
-          d1Databases: { DB: "clip-wave1-db" },
-          r2Buckets: {
-            CLIP_INGEST_RAW: "clip-wave1-raw",
-            CLIP_EVENTS: "clip-wave1-events",
-            CLIP_SYMBOLS: "clip-wave1-symbols",
-          },
-          ratelimits: {
-            SSO_IP_LIMITER: { namespace_id: "4001", simple: { limit: 1000, period: 60 } },
-            SSO_TOTAL_LIMITER: { namespace_id: "4002", simple: { limit: 1000, period: 60 } },
-            INGEST_IP_LIMITER: { namespace_id: "4003", simple: { limit: 1000, period: 60 } },
-            INGEST_CONNECTOR_LIMITER: { namespace_id: "4004", simple: { limit: 1000, period: 60 } },
-            INGEST_GLOBAL_LIMITER: { namespace_id: "4005", simple: { limit: 1000, period: 60 } },
-            INGEST_SESSION_LIMITER: { namespace_id: "4006", simple: { limit: 2, period: 60 } },
-          },
-          bindings: {
-            APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://releasekit.app",
-            SSO_CLIENT_ID: "clip",
-            SESSION_TTL_DAYS: "30",
-            TOKEN_ENCRYPTION_KEY,
-            SERVICE_EMERGENCY_STOP: "false",
-            SYMBOLICATOR_URL: mockSym.url,
-          },
-        },
-      ],
+    mf = startClip({
+      name: "clip-wave1",
+      token: TOKEN_ENCRYPTION_KEY,
+      namespace: 4001,
+      limits: {
+        ...standardLimits,
+        INGEST_GLOBAL_LIMITER: 1000,
+        INGEST_SESSION_LIMITER: 2,
+      },
+      bindings: {
+        SYMBOLICATOR_URL: mockSym.url,
+      },
     });
 
     const mfUrl = await mf.ready;
-    const accountOrigin = await seedAccount(mf, SESSION_TOKEN, [PROJECT_ID, PROJECT_B_ID]);
+    const { accountOrigin, authHeaders } = await seedProjects(mf, SESSION_TOKEN);
     const base = `http://localhost:${mfUrl.port}`;
     const db = await mf.getD1Database("DB");
     const r2Raw = await mf.getR2Bucket("CLIP_INGEST_RAW");
     const r2Events = await mf.getR2Bucket("CLIP_EVENTS");
     const r2Symbols = await mf.getR2Bucket("CLIP_SYMBOLS");
 
-    for (const file of migrationFiles.filter((f) => f < "0008_")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file < "0008_");
     const nowMs = Date.now();
     await db.prepare(
       "INSERT INTO project_settings (project_id, circle_id, enabled, ingest_token_enc, ingest_token_digest, ingest_token_hint, token_rotated_at, created_at, updated_at) VALUES (?, ?, 1, 'e', 'd', '0000', ?, ?, ?)",
     ).bind(PROJECT_B_ID, CIRCLE_ID, nowMs, nowMs, nowMs).run();
 
-    await runMigrationSql(db, migrationMap.get("0008_project_ai_explain_toggle.sql"));
+    await migrate(db, "0008_project_ai_explain_toggle.sql");
     const migratedAiSetting = await db.prepare(
       "SELECT ai_explain_enabled FROM project_settings WHERE project_id = ?",
     ).bind(PROJECT_B_ID).first();
     assert.equal(migratedAiSetting.ai_explain_enabled, 1);
-    for (const file of migrationFiles.filter((f) => f > "0008_project_ai_explain_toggle.sql")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file > "0008_project_ai_explain_toggle.sql");
 
-    const authHeaders = { Cookie: `__Host-account_session=${SESSION_TOKEN}`, Origin: accountOrigin };
     const dsnRes = await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_ID}/dsn`, { headers: authHeaders });
     const publicKey = new URL((await dsnRes.json()).data.dsn).username;
     const dsnBRes = await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_B_ID}/dsn`, { headers: authHeaders });
@@ -879,7 +765,7 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
     assert.equal(mcpToggleRes.status, 200);
     assert.equal((await mcpToggleRes.json()).data.aiExplainEnabled, false);
 
-    const storeMod = await importTs("worker/core/sentry-store.ts");
+    const storeMod = await importTs(clipWorker);
     let aiCallCount = 0;
     const aiMockEnv = {
       DB: db,
@@ -913,33 +799,24 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
     ]);
     for (let i = 0; i < 2; i += 1) {
       assert.equal(
-        (await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-sentry-envelope" },
-          body: sessEnvBytes,
-        })).status,
+        (await postEnvelope(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, sessEnvBytes)).status,
         200,
       );
     }
-    const sess429 = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: sessEnvBytes,
-    });
+    const sess429 = await postEnvelope(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, sessEnvBytes);
     assert.equal(sess429.status, 429);
     assert.equal(sess429.headers.get("X-Sentry-Rate-Limits"), "3600:session");
 
-    const errAfterSessionFlood = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: "e0e0e0e0e0e040008000000000000001" }, [
+    const errAfterSessionFlood = await postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: "e0e0e0e0e0e040008000000000000001" }, [
         { header: { type: "event" }, payload: { event_id: "e0e0e0e0e0e040008000000000000001", message: "error passes after session flood" } },
       ]),
-    });
+    );
     assert.equal(errAfterSessionFlood.status, 200, "Error envelopes must remain unblocked when session limiter trips");
 
     // P1-7: Per-project queue_msgs sub-cap protects PROJECT_B from PROJECT_A heavy flood
-    const budgetMod = await importTs("worker/core/budget-governor.ts");
+    const budgetMod = await importTs(clipWorker);
     budgetMod.resetBudgetGovernorCachesForTests();
     const queuePutEnv = {
       DB: db,
@@ -1136,7 +1013,7 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
     assert.equal(phBucket1.occurrence_count, 1);
 
     mockSym.state.transient503 = false;
-    const symbolicatorMod = await importTs("worker/core/symbolicator.ts");
+    const symbolicatorMod = await importTs(clipWorker);
     const symEnv = {
       DB: db,
       TOKEN_ENCRYPTION_KEY,
@@ -1146,6 +1023,45 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
       CLIP_SYMBOLS: r2Symbols,
       SYMBOLICATOR_URL: mockSym.url,
     };
+
+    const scope = { circleId: CIRCLE_ID, projectId: PROJECT_B_ID };
+    const duplicate = { engine: "godot", error: { name: "GDScriptError", message: "missing map texture" } };
+    const source = await storeMod.storeErrorEvent(symEnv, scope, duplicate);
+    const fingerprintOf = id => db.prepare("SELECT fingerprint FROM error_issues WHERE id = ?").bind(id).first("fingerprint");
+    const sourceFp = await fingerprintOf(source.issueId);
+    const pendingFp = await fingerprintOf(phIssueId0);
+    const aliasOwner = fp => db.prepare(
+      "SELECT target_issue_id FROM issue_fingerprint_aliases WHERE project_id = ? AND fingerprint = ?",
+    ).bind(PROJECT_B_ID, fp).first("target_issue_id");
+
+    await storeMod.mergeIssues(db, scope, { targetIssueId: phIssueId0, sourceIssueIds: [source.issueId] });
+    assert.equal(await aliasOwner(sourceFp), phIssueId0);
+    // Only the pending dump remains after sample retention.
+    await db.prepare("DELETE FROM error_events WHERE id = ?").bind(source.eventId).run();
+
+    for (const changedId of [phIssueId0, ownerIssueId]) {
+      await t.test("stale merge rolls back alias transfer and returns 409 for " + (changedId === ownerIssueId ? "target" : "source"), async () => {
+        const snapshot = async () => (await db.prepare(
+          "SELECT * FROM error_issues WHERE id IN (?, ?) ORDER BY id",
+        ).bind(phIssueId0, ownerIssueId).all()).results;
+        let concurrentState;
+        const racingDb = {
+          prepare: sql => db.prepare(sql),
+          async batch(statements) {
+            await db.prepare("UPDATE error_issues SET updated_at = updated_at + 1 WHERE id = ?").bind(changedId).run();
+            concurrentState = await snapshot();
+            return db.batch(statements);
+          },
+        };
+        await assert.rejects(
+          storeMod.mergeIssues(racingDb, scope, { targetIssueId: ownerIssueId, sourceIssueIds: [phIssueId0] }),
+          error => error instanceof storeMod.ApiError && error.status === 409 && error.code === "CONFLICT",
+        );
+        assert.deepEqual(await snapshot(), concurrentState);
+        assert.equal(await aliasOwner(sourceFp), phIssueId0);
+        assert.equal(await aliasOwner(pendingFp), null);
+      });
+    }
 
     const mergeRes0 = await symbolicatorMod.symbolicateEventWithContainer(
       symEnv,
@@ -1165,6 +1081,15 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
     );
     assert.equal(mergeRes0.mergedIntoExisting, true);
     assert.equal(mergeRes0.resolvedIssueId, ownerIssueId);
+    await t.test("manual C to B then symbolicated B to A routes recurrence to A", async () => {
+      assert.equal(await aliasOwner(sourceFp), ownerIssueId);
+      assert.equal(await aliasOwner(pendingFp), ownerIssueId);
+      assert.equal(await aliasOwner(await fingerprintOf(ownerIssueId)), null);
+      const count = () => db.prepare("SELECT occurrence_count FROM error_issues WHERE id = ?").bind(ownerIssueId).first("occurrence_count");
+      const before = await count();
+      assert.equal((await storeMod.storeErrorEvent(symEnv, scope, duplicate)).issueId, ownerIssueId);
+      assert.equal(await count(), before + 1);
+    });
     const ownerBucketMid = await db.prepare(
       "SELECT occurrence_count FROM issue_hourly_buckets WHERE issue_id = ? AND bucket_hour = ?",
     ).bind(ownerIssueId, fixedHour).first();
@@ -1255,7 +1180,7 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
     const raceDbProxy = {
       prepare(sql) {
         const realStmt = db.prepare(sql);
-        if (!sql.includes("WHERE project_id = ? AND fingerprint = ? AND id <> ?")) {
+        if (!sql.includes("issue_fingerprint_aliases") || !sql.includes("i.id <> ?3")) {
           return realStmt;
         }
         return {

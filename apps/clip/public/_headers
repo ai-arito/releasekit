@@ -15,12 +15,6 @@
 /app-assets/*
   Cache-Control: public, max-age=31536000, immutable
 
-/early-theme.css
-  Cache-Control: public, max-age=3600
-
-/theme-bootstrap.js
-  Cache-Control: public, max-age=3600
-
 /llms.txt
   Content-Type: text/plain; charset=utf-8
   Cache-Control: public, max-age=3600

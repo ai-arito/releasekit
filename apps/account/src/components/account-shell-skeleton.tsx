@@ -3,7 +3,7 @@ import { AccountMenuSkeleton, AppShellSkeleton, IconButtonSkeleton } from "@serv
 import { WorkTabs } from "./service-navigation";
 
 export function AccountShellSkeleton({ label }: { label: string }) {
-  return <AppShellSkeleton service="account" title={null} label={label} contentWidth="narrow"
+  return <AppShellSkeleton service="account" label={label} contentWidth="narrow"
     tabs={<WorkTabs variant="sidebar" />} mobileTabs={<WorkTabs variant="mobile" />}
     mobileEnd={<><IconButtonSkeleton icon={<MagnifyingGlass size={20} />} /><AccountMenuSkeleton variant="header" /></>} />;
 }

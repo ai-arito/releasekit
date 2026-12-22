@@ -1,5 +1,7 @@
 import { writeFileSync } from 'node:fs';
-import { test, expect, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { test, expect } from './support/fixtures';
+import { attachVirtualAuthenticator } from './support/passkey';
 
 const SERVICE_LP_EXPECTATIONS = [
   {
@@ -7,32 +9,24 @@ const SERVICE_LP_EXPECTATIONS = [
     name: 'リンク',
     appPath: '/app/links',
     guidePath: '/docs/links/embed-guide',
-    devDocPath: '/docs/integrations/li1-mcp',
-    hasCodeTabs: false,
   },
   {
     route: '/banner',
     name: 'バナー',
     appPath: '/app/banners',
     guidePath: null,
-    devDocPath: '/docs/integrations/banner-public-json',
-    hasCodeTabs: true,
   },
   {
     route: '/logset',
     name: '更新履歴',
     appPath: '/app/changelogs',
     guidePath: '/docs/changelogs/guide',
-    devDocPath: '/docs/changelogs/guide#developer',
-    hasCodeTabs: true,
   },
   {
     route: '/clip',
     name: 'エラー監視',
     appPath: '/app/clip',
     guidePath: null,
-    devDocPath: '/docs/integrations/codex-mcp',
-    hasCodeTabs: false,
   },
 ] as const;
 
@@ -45,6 +39,15 @@ const DEVELOPER_ONLY_TERMS = [
   'CORS',
   'HTTP 302',
   'UnityWebRequest',
+  'await fetch(',
+  'TypeError',
+  'rmmz_sprites.js',
+  'scene3.ks',
+  '開発者向け',
+  'エッジ配信',
+  'MIT ライセンス',
+  '再ビルド',
+  '特定商取引法に基づく表記',
 ] as const;
 
 const BASELINE_UIPROVIDER_CSP_HASH = 'sha256-/i2+VVt2qoVh0Ag9OWwyc9593DCZeYGAv6SliqVbheY=';
@@ -81,7 +84,7 @@ async function settle(page: Page) {
   await page.evaluate(() => document.fonts.ready);
 }
 
-test('公開LPの対構造ストーリー・同期デモ巡回と停止・キーボード操作・段階的開示・テーマ保持・CSPを検証', async ({ page }, testInfo) => {
+test('公開LPのエラー監視と非対称グリッド・同期デモ巡回と停止・キーボード操作・段階的開示・テーマ保持・CSPを検証', async ({ page }, testInfo) => {
   await blockExternalRequests(page);
   const { consoleErrors, pageErrors } = captureRuntimeErrors(page);
 
@@ -115,51 +118,38 @@ test('公開LPの対構造ストーリー・同期デモ巡回と停止・キー
     expect(rootShellText, `Root LP shell leaked "${term}"`).not.toContain(term);
   }
 
-  const rootArticles = page.locator('main article[id^="story-"]');
-  await expect(rootArticles).toHaveCount(4);
-  for (let i = 0; i < 4; i++) {
-    const chapter = rootArticles.nth(i);
-    await expect(chapter.locator('.lp-pair__pane--pain h4')).toBeVisible();
-    await expect(chapter.locator('.lp-pair__pane--solve h4')).toBeVisible();
-    const demoRegion = chapter.getByRole('region');
-    const demoTabs = demoRegion.getByRole('tab');
-    await expect(demoTabs).toHaveCount(3);
+  await expect(page.locator('main > section')).toHaveCount(5);
+  await expect(page.locator('.lp-report')).toContainText('峠の地図の画像が読み込めず、会話の途中で停止しました');
+  await expect(page.locator('.lp-report')).toContainText('第3章・氷の分岐シーンで停止');
+  await expect(page.locator('.lp-report')).toContainText('10回 · 8端末');
+  await expect(page.locator('.lp-report code')).toHaveCount(0);
+  await expect(page.locator('a[href="/tokushoho"]')).toHaveCount(0);
+  const cards = page.locator('.lp-bento article');
+  await expect(cards).toHaveCount(4);
+  const widths = await cards.evaluateAll(items => items.map(el => el.clientWidth));
+  expect(widths[0]).toBeGreaterThan(widths[1]!);
+  expect(widths[2]).toBeLessThan(widths[3]!);
+  for (const { route } of SERVICE_LP_EXPECTATIONS) {
+    await expect(page.locator(`main section a[href="${route}"]`)).toBeVisible();
   }
-
-  const li1Chapter = page.locator('#story-li1');
-  const li1InitialQuestion = await li1Chapter.locator('.lp-pair__pane--pain h4').textContent();
-  const li1DemoRegion = li1Chapter.getByRole('region');
-  const li1RootTabs = li1DemoRegion.getByRole('tab');
-  const rootDemoHeights: number[] = [];
-  for (let idx = 0; idx < 3; idx++) {
-    await li1RootTabs.nth(idx).click();
-    rootDemoHeights.push(await li1DemoRegion.evaluate((el) => el.getBoundingClientRect().height));
-  }
-  await li1RootTabs.nth(1).click();
-  const li1SecondQuestion = await li1Chapter.locator('.lp-pair__pane--pain h4').textContent();
-  expect(li1SecondQuestion).not.toBe(li1InitialQuestion);
-  const rootDelta = Math.max(...rootDemoHeights) - Math.min(...rootDemoHeights);
-  audit.demoHeightDeltaPx['/@1440'] = Number(rootDelta.toFixed(2));
-  expect(rootDelta).toBeLessThanOrEqual(1);
-
-  const foundationItems = page.locator('section[aria-labelledby="lp-foundation"] li');
-  await expect(foundationItems).toHaveCount(4);
-
-  await page.locator('a[href="#story-clip"]').first().click();
-  const clipChapterTop = await page.locator('#story-clip').evaluate((el) => el.getBoundingClientRect().top);
-  expect(clipChapterTop).toBeLessThan(260);
 
   audit.inlineStyleCounts['/'] = await page.locator('.lp [style]').count();
   expect(audit.inlineStyleCounts['/']).toBe(0);
   audit.routesVerified.push('/');
 
+  const bannerStart = Date.now();
+  await page.locator('.lp-bento a[href="/banner"]').click();
+  await expect(page).toHaveURL(/\/banner$/);
+  await expect(page.locator('.lp-hero h1')).toBeVisible();
+  audit.transitionMs['root->banner'] = Date.now() - bannerStart;
+  expect(audit.transitionMs['root->banner']).toBeLessThan(1_000);
   const deepLinkStart = Date.now();
-  await page.locator('a[href="/banner#episode-circle-broadcast"]').click();
+  await page.goto('/banner#episode-circle-broadcast');
   await expect(page).toHaveURL(/\/banner#episode-circle-broadcast$/);
   const bannerHeroDemo = page.locator('.lp-hero').getByRole('region');
   await expect(bannerHeroDemo.getByRole('tab').nth(1)).toHaveAttribute('aria-selected', 'true');
-  audit.transitionMs['root->banner#episode-circle-broadcast'] = Date.now() - deepLinkStart;
-  expect(audit.transitionMs['root->banner#episode-circle-broadcast']).toBeLessThan(1_000);
+  audit.transitionMs['banner->#episode-circle-broadcast'] = Date.now() - deepLinkStart;
+  expect(audit.transitionMs['banner->#episode-circle-broadcast']).toBeLessThan(1_000);
   const focusedId = await page.evaluate(() => document.activeElement?.id ?? '');
   expect(focusedId).toBe('episode-circle-broadcast');
   const targetTop = await page.locator('#episode-circle-broadcast').evaluate((el) => el.getBoundingClientRect().top);
@@ -236,35 +226,12 @@ test('公開LPの対構造ストーリー・同期デモ巡回と停止・キー
     expect(audit.transitionMs[`${spec.route}:episode-preview`]).toBeLessThan(1_000);
 
     await expect(page.locator('section[aria-labelledby="lp-others"] li')).toHaveCount(3);
-
-    const guideTablist = page.getByRole('tablist', { name: '導入方法の切り替え' });
-    const nocodeTab = guideTablist.getByRole('tab', { name: 'そのまま使う（ノーコード）', exact: true });
-    const devTab = guideTablist.getByRole('tab', { name: '開発者向け', exact: true });
-    const devStart = Date.now();
-    await nocodeTab.focus();
-    await page.keyboard.press('ArrowRight');
-    await expect(devTab).toHaveAttribute('aria-selected', 'true');
-    await expect(page.locator('#lp-guide')).toHaveText('開発者向けの連携仕様');
-    await expect(page.locator(`main a[href="${spec.devDocPath}"]`)).toBeVisible();
-    audit.transitionMs[`${spec.route}:developer-tab`] = Date.now() - devStart;
-    expect(audit.transitionMs[`${spec.route}:developer-tab`]).toBeLessThan(1_000);
-
-    if (spec.hasCodeTabs) {
-      const jsTab = page.getByRole('tab', { name: 'JavaScript', exact: true });
-      await jsTab.click();
-      await expect(jsTab).toHaveAttribute('aria-selected', 'true');
-      await expect(page.locator('main pre:not([hidden]) code')).toContainText('await fetch(');
-    }
+    await expect(page.locator('#lp-guide')).toHaveText('導入はノーコードの 3 ステップ');
+    await expect(page.locator('main pre code')).toHaveCount(0);
+    await expect(page.locator('a[href="/tokushoho"]')).toHaveCount(0);
 
     audit.inlineStyleCounts[spec.route] = await page.locator('.lp [style]').count();
     expect(audit.inlineStyleCounts[spec.route]).toBe(0);
-
-    await nocodeTab.click();
-    await expect(page.locator('#lp-guide')).toHaveText('導入はノーコードの 3 ステップ');
-    const restoredText = (await page.locator('.lp').textContent()) ?? '';
-    for (const term of DEVELOPER_ONLY_TERMS) {
-      expect(restoredText, `${spec.route} retained "${term}" after returning to nocode tab`).not.toContain(term);
-    }
 
     audit.routesVerified.push(spec.route);
   }
@@ -352,6 +319,7 @@ test('公開LP全ルートのダーク/ライト・1440/768/390/320pxレスポ�
     await page.goto(route, { waitUntil: 'domcontentloaded' });
     await settle(page);
 
+    await expect(page.locator('main')).not.toContainText(/これを課題に感じてない|これで解決できるよ|これまでは|これからは|場面\s*[1-4１-４]/);
     for (const width of [1440, 768, 390, 320] as const) {
       await page.setViewportSize({ width, height: 844 });
 
@@ -371,7 +339,7 @@ test('公開LP全ルートのダーク/ライト・1440/768/390/320pxレスポ�
           const innerWidth = window.innerWidth;
           const controls = Array.from(
             document.querySelectorAll<HTMLElement>(
-              '.lp-header a, .lp-service-strip a, .lp-footer a, .lp-footer .feedback-link, main a:not(.link), main button, main [role="tab"], main summary',
+              '.lp-header a, .lp-service-strip a, .lp-footer a, .lp-footer .feedback-link, main a, main button, main [role="tab"], main summary',
             ),
           ).filter((el) => {
             const style = getComputedStyle(el);
@@ -395,9 +363,7 @@ test('公開LP全ルートのダーク/ライト・1440/768/390/320pxレスポ�
 
         expect(metrics.scrollWidth, `${route} (${theme}, ${width}px) overflowed horizontally`).toBeLessThanOrEqual(metrics.innerWidth);
         expect(metrics.maxRightOverflowPx, `${route} (${theme}, ${width}px) clipped a control`).toBeLessThanOrEqual(1);
-        if (width <= 820) {
-          expect(metrics.minHitHeightPx, `${route} (${theme}, ${width}px) had <44px touch target`).toBeGreaterThanOrEqual(44);
-        }
+        expect(metrics.minHitHeightPx, `${route} (${theme}, ${width}px) had <44px touch target`).toBeGreaterThanOrEqual(44);
 
         responsiveAudit.viewportChecks.push({
           route,
@@ -409,10 +375,8 @@ test('公開LP全ルートのダーク/ライト・1440/768/390/320pxレスポ�
         });
       }
 
-      if (width === 768 || width === 390 || width === 320) {
-        const targetDemo = route === '/'
-          ? page.locator('#story-banner').getByRole('region')
-          : page.locator('.lp-hero').getByRole('region');
+      if (route !== '/' && width <= 768) {
+        const targetDemo = page.locator('.lp-hero').getByRole('region');
         const demoTabs = targetDemo.getByRole('tab');
         const mobileHeights: number[] = [];
         for (let stageIdx = 0; stageIdx < 3; stageIdx++) {
@@ -423,14 +387,6 @@ test('公開LP全ルートのダーク/ライト・1440/768/390/320pxレスポ�
         responsiveAudit.demoHeightDeltaPx[`${route}@${width}`] = Number(delta.toFixed(2));
         expect(delta, `${route} demo shifted height at ${width}px`).toBeLessThanOrEqual(1);
       }
-
-      if (route !== '/' && width === 320) {
-        const guideTablist = page.getByRole('tablist', { name: '導入方法の切り替え' });
-        await guideTablist.getByRole('tab', { name: '開発者向け', exact: true }).click();
-        const devOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-        expect(devOverflow, `${route} developer tab overflowed at 320px`).toBeLessThanOrEqual(0);
-        await guideTablist.getByRole('tab', { name: 'そのまま使う（ノーコード）', exact: true }).click();
-      }
     }
   }
 
@@ -438,4 +394,79 @@ test('公開LP全ルートのダーク/ライト・1440/768/390/320pxレスポ�
   expect(pageErrors).toEqual([]);
 
   writeFileSync(testInfo.outputPath('lp-responsive-audit.json'), JSON.stringify(responsiveAudit, null, 2));
+});
+
+test('村長との会話で記録が変わり、匿名化したエラーと印刷用QRを確認できる', async ({ page }) => {
+  await blockExternalRequests(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  const record = page.locator('.lp-record');
+  await page.getByRole('button', { name: 'いいえ', exact: true }).click();
+  await expect(record).toContainText('イベント #18');
+  await expect(record).toContainText('宿屋の画像');
+  await page.getByRole('button', { name: 'はい', exact: true }).click();
+  await expect(record).toContainText('イベント #12');
+  await expect(record).toContainText('峠の地図の画像が見つかりません');
+
+  for (const route of ['/', '/clip', '/li1']) {
+    if (route !== '/') await page.goto(route);
+    if (route !== '/li1') {
+      const report = route === '/' ? page.locator('.lp-report') : page.getByRole('tabpanel').filter({ hasText: '峠の地図の画像が読み込めず停止しました' });
+      await expect(report).toContainText('個人情報は');
+      await expect(report).toContainText('雪原の村 · イベント #12');
+    }
+    if (route !== '/clip') {
+      const qr = page.getByRole('img', { name: /印刷用 QR コード/ });
+      await expect(qr.locator('path')).toBeVisible();
+      await expect(page.getByText('印刷用 QR コードをそのまま保存', { exact: true })).toBeVisible();
+    }
+  }
+});
+
+function events(page: Page, name: string) {
+  return page.evaluate(eventName => {
+    const dataLayer: IArguments[] = Reflect.get(window, 'dataLayer');
+    return dataLayer.filter(row => row[0] === 'event' && row[1] === eventName).map(row => row[2]);
+  }, name);
+}
+
+test('登録ボタンの計測はページと配置だけを送る', async ({ page }) => {
+  await blockExternalRequests(page);
+  for (const surface of ['root', 'li1', 'banner', 'logset', 'clip']) {
+    for (const placement of ['hero', 'footer']) {
+      await page.goto(surface === 'root' ? '/' : '/' + surface);
+      const section = placement === 'hero' ? '.lp-hero' : '.lp-cta';
+      await page.locator(section + ' a[href^="/register"]').click();
+      await expect(page).toHaveURL(/\/register/);
+      expect(await events(page, 'lp_cta_click')).toEqual([{ surface, placement }]);
+    }
+  }
+});
+
+test('仮想パスキーと登録APIの成功応答で登録完了を記録する', async ({ page }) => {
+  await blockExternalRequests(page);
+  await attachVirtualAuthenticator(page);
+  await page.route('**/auth/passkey/registration/options', route => route.fulfill({ json: { data: {
+    challenge: 'YWJjZGVmZ2hpamtsbW5vcA', rp: { name: 'ReleaseKit', id: 'localhost' },
+    user: { id: 'dXNlcg', name: 'test', displayName: 'test' },
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+  } } }));
+  await page.route('**/auth/passkey/registration/verify', route => route.fulfill({ json: { data: { userId: 'test', redirectTo: '/' } } }));
+  await page.goto('/register/passkey');
+  await page.getByPlaceholder('山田 花子').fill('テスト');
+  expect(await events(page, 'registration_complete')).toEqual([]);
+  await page.getByRole('button', { name: 'この端末で作成' }).click();
+  await expect.poll(() => events(page, 'registration_complete')).toEqual([{ method: 'passkey' }]);
+});
+
+test('初回リンクの作成成功をURLなしで記録する', async ({ page, account }) => {
+  expect(account.circleId).toBeTruthy();
+  await page.locator('.sidebar a[href^="/app/links"]').first().click();
+  await page.getByRole('button', { name: 'リンクを作成' }).first().click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel(/リンク先 URL/).fill('https://example.com/private');
+  expect(await events(page, 'link_created')).toEqual([]);
+  await dialog.getByRole('button', { name: '作成', exact: true }).click();
+  await expect.poll(() => events(page, 'link_created')).toEqual([{ is_first: true }]);
 });

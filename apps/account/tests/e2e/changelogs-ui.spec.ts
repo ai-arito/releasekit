@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises';
-import { expect, test } from './support/fixtures';
+import { expect, openTestDatabase, test } from './support/fixtures';
 
 test('changelogs uses the desktop studio, locale chips and multilingual share images', async ({ page, browser, account }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(`/app/changelogs?circle=${account.circleId}&work=${account.workId}`);
+  await page.goto(`/app/changelogs?circle=${account.circleId}&work=${account.workId}&from=account`);
 
   await expect(page.locator('.dashboard-content > .public-url-panel')).toHaveCount(0);
 
@@ -13,7 +13,20 @@ test('changelogs uses the desktop studio, locale chips and multilingual share im
   await expect(page.locator('.locale-single-badge')).toHaveCount(0);
   await expect(studioPane.getByRole('button', { name: '対応言語を追加' })).toBeVisible();
 
-  await studioPane.locator('#entry-version').fill('1.0.0');
+  const undo = studioPane.getByRole('button', { name: '元に戻す' });
+  const redo = studioPane.getByRole('button', { name: 'やり直す' });
+  const version = studioPane.locator('#entry-version');
+  await expect(undo).toBeDisabled();
+  await version.pressSequentially('1.0.0');
+  await version.press('ControlOrMeta+z');
+  await expect(version).toHaveValue('');
+  await expect(undo).toBeDisabled();
+  await redo.click();
+  await expect(version).toHaveValue('1.0.0');
+  await studioPane.getByText('日時指定', { exact: true }).click();
+  await expect(studioPane.locator('#entry-published-at')).toBeVisible();
+  await undo.click();
+  await expect(studioPane.locator('#entry-published-at')).toHaveCount(0);
   const previewShare = studioPane.locator('.entry-preview').getByRole('button', { name: '告知画像' });
   await expect(previewShare).toHaveCount(0);
   await studioPane.locator('#entry-content-ja').fill('初期リリースを公開しました。');
@@ -27,6 +40,7 @@ test('changelogs uses the desktop studio, locale chips and multilingual share im
   await expect(share).toHaveCount(0);
   await studioPane.locator('.chg-studio__foot button[type="submit"]').click();
 
+  await expect(page.getByText('更新履歴を追加しました。', { exact: true }).first()).toBeVisible();
   await expect(page.locator('.entry-row--timeline')).toHaveCount(1);
   await expect(page.locator('.entry-legend')).toHaveCount(0);
   const missing = page.getByRole('button', { name: /未翻訳あり/ });
@@ -36,6 +50,7 @@ test('changelogs uses the desktop studio, locale chips and multilingual share im
   const urlDialog = page.getByRole('dialog', { name: '公開 URL' });
   await expect(urlDialog.locator('.public-url-panel')).toBeVisible();
   await urlDialog.getByRole('button', { name: '閉じる' }).first().click();
+  await expect(urlDialog).toHaveCount(0);
 
   await page.getByRole('button', { name: '1.0.0を編集' }).click();
   await expect(studioPane).toBeVisible();
@@ -60,7 +75,20 @@ test('changelogs uses the desktop studio, locale chips and multilingual share im
 
   await page.getByRole('button', { name: '1.0.0を編集' }).click();
   await studioPane.locator('#language-panel-en-tab').click();
-  await studioPane.locator('#entry-content-en').fill('Initial release published.');
+  const english = studioPane.locator('#entry-content-en');
+  const save = studioPane.locator('.chg-studio__foot button[type="submit"]');
+  await expect(undo).toBeDisabled();
+  await expect(save).toBeDisabled();
+  await english.pressSequentially('Initial');
+  await studioPane.locator('#language-panel-ja-tab').click();
+  await undo.click();
+  await expect(english).toBeVisible();
+  await expect(english).toHaveValue('');
+  await expect(save).toBeDisabled();
+  await english.press('ControlOrMeta+Shift+z');
+  await expect(english).toHaveValue('Initial');
+  await expect(save).toBeEnabled();
+  await english.fill('Initial release published.');
   await studioPane.locator('.chg-studio__foot button[type="submit"]').click();
   await expect(page.locator('.entry-row--timeline .locale-status-chip')).toHaveCount(0);
 
@@ -131,7 +159,28 @@ test('changelogs uses the desktop studio, locale chips and multilingual share im
   const rows = page.locator('.entry-row--timeline');
   await expect(rows).toHaveCount(2);
   await expect(missing).toContainText('1');
+  const context = new URL(page.url()).searchParams;
+  expect(context.get('circle')).toBe(account.circleId);
+  expect(context.get('work')).toBe(account.workId);
+  expect(context.get('from')).toBe('account');
   await missing.click();
+  context.set('untranslated', '1');
+  await page.getByTitle('絞り込み', { exact: true }).click();
+  const search = page.getByLabel('キーワードで絞り込み');
+  await search.pressSequentially('1.1');
+  await expect(search).toBeFocused();
+  context.set('q', '1.1');
+  await expect(page).toHaveURL(url => url.searchParams.toString() === context.toString());
+  await page.reload();
+  await expect(missing).toHaveAttribute('aria-pressed', 'true');
+  await expect(rows).toHaveCount(1);
+  await expect(search).toHaveValue('1.1');
+  await page.goBack();
+  await expect(missing).toHaveAttribute('aria-pressed', 'false');
+  await expect(rows).toHaveCount(2);
+  await expect(search).toHaveValue('');
+  await page.goForward();
+  await expect(search).toHaveValue('1.1');
   await expect(missing).toHaveAttribute('aria-pressed', 'true');
   await expect(rows).toHaveCount(1);
   await expect(rows).toContainText('1.1.0');
@@ -148,8 +197,34 @@ test('changelogs uses the desktop studio, locale chips and multilingual share im
   await expect(rows).toHaveCount(0);
   await expect(missing).toContainText('0');
   await page.getByRole('button', { name: '絞り込みを解除' }).click();
+  await expect(search).toBeFocused();
   await expect(rows).toHaveCount(2);
   await expect(rows.locator('.locale-status-chip')).toHaveCount(0);
+
+  const sharedUrl = `/app/changelogs?circle=${account.circleId}&work=${account.workId}&channel=beta&platform=windows`;
+  await page.goto(sharedUrl);
+  await page.getByRole('button', { name: '項目設定', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page).toHaveURL(url => !url.searchParams.has('channel') && !url.searchParams.has('platform'));
+
+  const db = openTestDatabase('changelog_outputs');
+  try {
+    db.prepare(`UPDATE changelog_outputs SET update_types_json='["修正"]' WHERE work_id=?`).run(account.workId);
+    db.prepare(`UPDATE changelog_entries SET release_channel='stable', platforms_json='["linux"]'
+      WHERE output_id IN (SELECT id FROM changelog_outputs WHERE work_id=?)`).run(account.workId);
+  } finally {
+    db.close();
+  }
+  await page.goto(sharedUrl);
+  await expect(rows).toHaveCount(2);
+  await expect(page.locator('.entry-filters select[aria-label="チャンネル"]')).toHaveCount(0);
+  await expect(page.locator('.entry-filters select[aria-label="対象プラットフォーム"]')).toHaveCount(0);
+
+  await page.getByTitle('絞り込み', { exact: true }).click();
+  await page.getByRole('button', { name: /^修正：表示中/ }).click();
+  await page.getByRole('button', { name: 'すべての更新種別を表示' }).click();
+  await expect(search).toBeFocused();
+  await expect(page).toHaveURL(url => !url.searchParams.has('hide'));
 
   const recordDir = process.env.RECORD_WALKTHROUGH_DIR;
   if (recordDir) {

@@ -1,4 +1,4 @@
-import { SDJwtInstance, decodeJwt, splitSdJwt, type Hasher, type JwtPayload } from "@sd-jwt/core";
+import { SdJwtInstance, decodeJwt, splitSdJwt, type Hasher, type JwtPayload } from "@sd-jwt/core";
 import { compactVerify, importJWK, type JWK } from "jose";
 import { resolveTxt } from "node:dns/promises";
 import { z } from "zod";
@@ -284,9 +284,9 @@ export async function verifyEmailVerificationToken(
   };
 
   const current = Math.floor(Date.now() / 1_000);
-  let result: Awaited<ReturnType<SDJwtInstance<Record<string, unknown>>["verify"]>>;
+  let result: Awaited<ReturnType<SdJwtInstance<Record<string, unknown>>["verify"]>>;
   try {
-    const verifierInstance = new SDJwtInstance<Record<string, unknown>>({
+    const verifierInstance = new SdJwtInstance<Record<string, unknown>>({
       hasher,
       verifier,
       kbVerifier,

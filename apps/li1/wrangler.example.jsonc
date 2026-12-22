@@ -1,0 +1,83 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "releasekit-li1",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": [
+    "nodejs_compat",
+    "global_fetch_strictly_public"
+  ],
+  "routes": [
+    {
+      "pattern": "li1.releasekit.example.com",
+      "custom_domain": true
+    },
+    {
+      "pattern": "links.releasekit.example.com",
+      "custom_domain": true
+    }
+  ],
+  "assets": {
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/*",
+      "!/assets/*",
+      "!/docs/*",
+      "!/llms.txt"
+    ]
+  },
+  "cache": {
+    "enabled": true,
+    "cross_version_cache": true
+  },
+  "vars": {
+    "APP_ORIGIN": "https://li1.releasekit.example.com",
+    "SHORT_ORIGIN": "https://links.releasekit.example.com",
+    "ACCOUNT_ORIGIN": "https://releasekit.app"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "releasekit-li1",
+      "migrations_dir": "./migrations",
+      "database_id": "<YOUR_D1_DATABASE_ID>"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "*/30 * * * *"
+    ]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 0.005
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.001
+    }
+  },
+  "ratelimits": [
+    {
+      "name": "PUBLIC_REDIRECT_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    }
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+  "exports": {
+    "default": {
+      "type": "worker",
+      "cache": {
+        "enabled": true,
+        "cross_version_cache": true
+      }
+    }
+  }
+}

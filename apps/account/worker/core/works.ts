@@ -3,7 +3,7 @@ import { versionedMediaUrl } from "../../shared/media";
 import type { WorkLanguageSettings } from "../../shared/work-languages";
 import type { CircleOperationContext } from "./circle-operations";
 import { now } from "./crypto";
-import { audit } from "./db";
+import { audit, auditStatements } from "./db";
 import { ApiError } from "./http";
 import { replaceMediaObject, type DeferOperation, type MediaUpload } from "./media";
 import { deliverServiceDeletionNotifications, workDeletionNotificationStatements } from "./service-deletion-notifications";
@@ -83,18 +83,18 @@ export async function createWork(
     );
   }
 
-  await env.DB.batch(statements);
-  if (options.defer) {
-    options.defer(syncCreatedWorkLanguages(env, { circleId, workId }));
-  }
-  await audit(env.DB, {
+  statements.push(...auditStatements(env.DB, [{
     actorUserId: actor.userId,
     circleId,
     action: "work.created",
     targetType: "work",
     targetId: workId,
     metadata: { ...actor.auditMetadata, primaryLocale: languageSettings.primaryLocale, locales: languageSettings.locales },
-  });
+  }]));
+  await env.DB.batch(statements);
+  if (options.defer) {
+    options.defer(syncCreatedWorkLanguages(env, { circleId, workId }));
+  }
   return { id: workId, languageSettings };
 }
 

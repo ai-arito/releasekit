@@ -1,6 +1,16 @@
+import { copyText } from "../shared/clipboard";
+import { toTokyoInput as datetimeInput } from "../shared/format";
+import { InfoModal, InlineSelect, missingActionSummary } from "../shared/ui";
+import { useDisclosure, useMediaQuery } from "../shared/hooks";
+import { EXPLICIT_OVERVIEW_PATH } from "../../../shared/account-types";
+import { DraftHistoryButtons } from "../../components/draft-history-buttons";
+import { useDraftHistory } from "../../lib/use-draft-history";
+import { useListSearch } from "../../lib/use-list-search";
+import "../shared/styles.css";
 import "./styles.css";
 import { MissingLocaleFilter } from "../../components/missing-locale-filter";
-import { ShareCardDialog, type ShareEntry } from "./share-card-dialog";
+import { ShareCardDialog } from "./lazy-share";
+import type { ShareEntry } from "./share-card-dialog";
 import {
   Avatar,
   buttonClass,
@@ -9,6 +19,9 @@ import {
   IconButton,
   PageHeading,
   PermissionNotice,
+  Button,
+  Modal,
+  Notice,
   SavingIndicator,
   Segments,
   ServiceGlyph,
@@ -20,7 +33,6 @@ import {
   useUnsavedChanges,
 } from "@service-arito/ui";
 import { contextSearch } from "@service-arito/brand";
-import { dashboardSelection } from "@service-arito/logset-core/browser";
 import {
   ArrowUpRight,
   BookOpen,
@@ -45,7 +57,7 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { Link } from "react-router-dom";
 import {
   CHANGELOG_CHANNELS,
@@ -62,16 +74,16 @@ import {
   type ChangelogSettings,
   type ChangelogUpdateType,
 } from "@service-arito/logset-core/browser";
-import { Button, ErrorNotice, Modal, Notice, Select } from "./ui";
+import { ErrorNotice, Select } from "./ui";
 import { ChangelogsProvider, logsetApi as api, useChangelogsSession as useSession } from "./changelogs-context";
 import { useToast } from "../../context/toast-context";
 import { ApiClientError, jsonBody } from "../../lib/api";
 import { useWorkPage } from "../work-page";
 import { useWorkSummaries } from "../../components/work-summaries";
-import { WorkLocalesModal } from "../../components/work-locales-modal";
+import { WorkLocalesModal } from "../shared/lazy-panel";
 import { formatDate } from "./date";
 import type { ChangelogEntry, EntryPublishMode, ManagedOutput, OutputDetail } from "./types";
-import { prepareEntry, type LocalizationDraft, type LocalizationDrafts } from "./entry-draft";
+import { languageName, normalizedEntry, prepareEntry, type EntryDraft, type LocalizationDraft, type LocalizationDrafts } from "./entry-draft";
 import { EntryPreview, entrySaveLabel, RESCHEDULE_WARNING } from "./entry-preview";
 
 const DEFAULT_LANGUAGE_SETTINGS = { primaryLocale: "ja", locales: ["ja"] } as const;
@@ -82,10 +94,6 @@ type LocalizationStatus = {
 };
 
 type EditorViewMode = "split" | "edit" | "preview";
-
-function datetimeInput(timestamp: number): string {
-  return new Date(timestamp + 9 * 60 * 60_000).toISOString().slice(0, 16);
-}
 
 function currentDatetimeInTokyo(): string {
   return datetimeInput(Date.now());
@@ -110,22 +118,12 @@ function settingsCopy(settings: ChangelogSettings): ChangelogSettings {
   };
 }
 
-function defaultSettingsForWork(languageSettings: { primaryLocale: string; locales: string[] } | null): ChangelogSettings {
-  if (!languageSettings || languageSettings.locales.length === 0) {
-    return {
-      primaryLocale: DEFAULT_LANGUAGE_SETTINGS.primaryLocale,
-      locales: [...DEFAULT_LANGUAGE_SETTINGS.locales],
-      updateTypes: [],
-      hiddenPublicUpdateTypes: [],
-      optionalFields: [...DEFAULT_OPTIONAL_FIELDS],
-    };
-  }
+function defaultSettingsForWork(languageSettings: Pick<ChangelogSettings, "primaryLocale" | "locales"> | null): ChangelogSettings {
+  const languages = languageSettings?.locales.length ? languageSettings : DEFAULT_LANGUAGE_SETTINGS;
   return {
-    primaryLocale: languageSettings.primaryLocale || DEFAULT_LANGUAGE_SETTINGS.primaryLocale,
-    locales: [...languageSettings.locales],
-    updateTypes: [],
-    hiddenPublicUpdateTypes: [],
-    optionalFields: [...DEFAULT_OPTIONAL_FIELDS],
+    primaryLocale: languages.primaryLocale || DEFAULT_LANGUAGE_SETTINGS.primaryLocale,
+    locales: [...languages.locales],
+    updateTypes: [], hiddenPublicUpdateTypes: [], optionalFields: [...DEFAULT_OPTIONAL_FIELDS],
   };
 }
 
@@ -140,16 +138,6 @@ function sortEntriesForManagement(entries: readonly ChangelogEntry[]): Changelog
     if (left.createdAt !== right.createdAt) return right.createdAt - left.createdAt;
     return right.id.localeCompare(left.id);
   });
-}
-
-const languageNames = new Intl.DisplayNames(["ja-JP"], { type: "language" });
-
-function languageName(locale: ChangelogLocale): string {
-  try {
-    return languageNames.of(locale) ?? locale;
-  } catch {
-    return locale;
-  }
 }
 
 function channelValue(value: string): ChangelogChannel {
@@ -179,10 +167,14 @@ const SUGGESTED_UPDATE_TYPES = ["新機能", "改善", "不具合修正", "お�
 
 const GUIDE_PATH = "/docs/changelogs/guide";
 
+function toggleValue<T>(values: T[], value: T) {
+  return values.includes(value) ? values.filter(item => item !== value) : [...values, value];
+}
+
 const COPY_TARGETS = {
-  page: { label: "公開ページの URL", copied: "公開ページの URL をコピーしました。", failed: "公開ページの URL をコピーできませんでした。" },
-  json: { label: "公開 JSON の URL", copied: "公開 JSON の URL をコピーしました。", failed: "公開 JSON の URL をコピーできませんでした。" },
-  link: { label: "固定リンク", copied: "固定リンクをコピーしました。", failed: "固定リンクをコピーできませんでした。" },
+  page: { label: "公開ページの URL", copy: "公開ページ URL をコピー", open: "公開ページを開く" },
+  json: { label: "公開 JSON の URL", copy: "公開 JSON をコピー", open: "公開 JSON を開く" },
+  link: { label: "固定リンク", copy: "固定リンクをコピー", open: "固定リンクを開く" },
 } as const;
 type CopyTarget = keyof typeof COPY_TARGETS;
 
@@ -202,8 +194,6 @@ const EDITOR_VIEW_MODES_COMPACT: readonly { id: "edit" | "preview"; label: strin
   { id: "edit", label: "編集" },
   { id: "preview", label: "プレビュー" },
 ];
-
-const REOPEN_SETTINGS_KEY = "logset:reopen-settings";
 
 type EntryFilter = { query: string; hiddenUpdateTypes: ChangelogUpdateType[]; channel: string; platform: string; state: "" | "draft" | "published" | "scheduled"; untranslated: boolean };
 const EMPTY_FILTER: EntryFilter = { query: "", hiddenUpdateTypes: [], channel: "", platform: "", state: "", untranslated: false };
@@ -257,15 +247,6 @@ function clearInvalid(event: FormEvent<HTMLInputElement | HTMLTextAreaElement>):
   if (event.currentTarget.checkValidity()) event.currentTarget.removeAttribute("aria-invalid");
 }
 
-function missingActionSummary(canCreate: boolean, canUpdate: boolean, canDelete: boolean): string | null {
-  const actions: string[] = [];
-  if (!canCreate) actions.push("作成");
-  if (!canUpdate) actions.push("編集");
-  if (!canDelete) actions.push("削除");
-  if (actions.length === 0) return null;
-  return `更新履歴の${actions.join("・")}`;
-}
-
 export function DashboardPage() {
   const { selection } = useSession();
   const { selectedWork, invalid } = selection;
@@ -282,19 +263,12 @@ function WorkDashboard() {
   const [detailError, setDetailError] = useState<unknown>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailReloadKey, setDetailReloadKey] = useState(0);
-  const [optimisticIds, setOptimisticIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [optimisticIds, setOptimisticIds] = useState<string[]>([]);
   const [editing, setEditing] = useState<ChangelogEntry | "new" | null>(null);
   const [entrySettings, setEntrySettings] = useState<ChangelogSettings>(() => defaultSettingsForWork(null));
   const [entryOutput, setEntryOutput] = useState<ManagedOutput | null>(null);
-  const [version, setVersion] = useState("");
-  const [localizationDrafts, setLocalizationDrafts] = useState<LocalizationDrafts>({});
   const [activeLocale, setActiveLocale] = useState<ChangelogLocale>(DEFAULT_LANGUAGE_SETTINGS.primaryLocale);
   const [editorView, setEditorView] = useState<EditorViewMode>("split");
-  const [updateType, setUpdateType] = useState<ChangelogUpdateType>("");
-  const [platforms, setPlatforms] = useState<ChangelogPlatform[]>([]);
-  const [channel, setChannel] = useState<ChangelogChannel | "">("");
-  const [publishMode, setPublishMode] = useState<EntryPublishMode>("now");
-  const [publishedAt, setPublishedAt] = useState(() => currentDatetimeInTokyo());
   const [formError, setFormError] = useState<unknown>(null);
   const [localizationError, setLocalizationError] = useState<{ locale: ChangelogLocale; message: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -310,23 +284,13 @@ function WorkDashboard() {
   const [copyFailure, setCopyFailure] = useState<{ target: CopyTarget; value: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [saveWarnings, setSaveWarnings] = useState<string[] | null>(null);
-  const [filter, setFilter] = useState<EntryFilter>(EMPTY_FILTER);
+  const { params, searchKey, commit } = useListSearch();
   const [now, setNow] = useState(() => Date.now());
   const [shareEntry, setShareEntry] = useState<ShareEntry | null>(null);
-  const [publicUrlOpen, setPublicUrlOpen] = useState(false);
-  const [localesModalOpen, setLocalesModalOpen] = useState(false);
+  const publicUrlDialog = useDisclosure();
+  const localesDialog = useDisclosure();
   const [savedLanguageSettings, setSavedLanguageSettings] = useState<{ primaryLocale: string; locales: string[] } | null>(null);
-  const [isDesktopStudio, setIsDesktopStudio] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia("(min-width: 1080px)").matches : true,
-  );
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const mq = window.matchMedia("(min-width: 1080px)");
-    const sync = () => setIsDesktopStudio(mq.matches);
-    sync();
-    mq.addEventListener("change", sync);
-    return () => mq.removeEventListener("change", sync);
-  }, []);
+  const isDesktopStudio = useMediaQuery("(min-width: 1080px)");
   const entryFormId = useId();
   const settingsFormId = useId();
   const localizationContentRef = useRef<HTMLTextAreaElement>(null);
@@ -350,16 +314,90 @@ function WorkDashboard() {
   const canConfigure = selectedOutput ? canUpdate : canCreate;
   const selectedDetail = detail?.output.id === selectedOutput?.id ? detail : null;
   const isDetailLoading = Boolean(selectedOutput && !selectedDetail && !detailError) || detailLoading;
+  const history = useDraftHistory<EntryDraft>({
+    version: "", localizationDrafts: {}, updateType: "", platforms: [], channel: "", publishMode: "now", publishedAt: "",
+  }, {
+    equals: (a, b) => JSON.stringify(a) === JSON.stringify(b),
+    onRestore(previous, restored) {
+      setSaveWarnings(null);
+      setLocalizationError(null);
+      setFormError(null);
+      const changed = entrySettings.locales.find(locale =>
+        previous.localizationDrafts[locale] !== restored.localizationDrafts[locale]);
+      if (changed) setActiveLocale(changed);
+    },
+  });
+  const { version, localizationDrafts, updateType, platforms, channel, publishMode, publishedAt } = history.present;
+
+  function updateEntry(patch: Partial<EntryDraft>, coalesceKey?: string) {
+    history.set(current => ({ ...current, ...patch }), { coalesceKey });
+  }
+
   const activeDraft = localizationDrafts[activeLocale] ?? { title: "", content: "" };
 
   const [pageOffset, setPageOffset] = useState(0);
 
+  useEffect(() => setPageOffset(0), [params]);
+
+  const outputSettings = selectedDetail?.output.settings ?? null;
+  const showChannel = developerMode && Boolean(outputSettings?.optionalFields.includes("channel"));
+  const showPlatform = Boolean(outputSettings?.optionalFields.includes("platforms"));
+  const rawState = params.get("state");
+  const hidden = params.getAll("hide");
+  const filter: EntryFilter = {
+    query: params.get("q") ?? "",
+    state: rawState === "draft" || rawState === "published" || rawState === "scheduled" ? rawState : "",
+    channel: showChannel ? CHANGELOG_CHANNELS.find(item => item.value === params.get("channel"))?.value ?? "" : "",
+    platform: showPlatform ? CHANGELOG_PLATFORMS.find(item => item.value === params.get("platform"))?.value ?? "" : "",
+    untranslated: effectiveLanguageSettings.locales.length > 1 && params.get("untranslated") === "1",
+    hiddenUpdateTypes: hidden.filter(value => selectedDetail?.output.settings.updateTypes.includes(value)),
+  };
+
+  function changeFilter(patch: Partial<EntryFilter>, replace = false) {
+    const next = new URLSearchParams(params);
+    function set(key: string, value: string | undefined) {
+      if (value === undefined) return;
+      if (value) next.set(key, value);
+      else next.delete(key);
+    }
+    set("q", patch.query);
+    set("state", patch.state);
+    set("channel", patch.channel);
+    set("platform", patch.platform);
+    if (patch.untranslated !== undefined) set("untranslated", patch.untranslated ? "1" : "");
+    if (patch.hiddenUpdateTypes) {
+      next.delete("hide");
+      for (const value of patch.hiddenUpdateTypes) next.append("hide", value);
+    }
+    commit(next, replace);
+  }
+
+  const pendingQueryFocus = useRef(false);
+  function resetFilter(patch: Partial<EntryFilter>) {
+    pendingQueryFocus.current = true;
+    changeFilter(patch);
+  }
+  useLayoutEffect(() => {
+    if (!pendingQueryFocus.current) return;
+    pendingQueryFocus.current = false;
+    focusQuery();
+  }, [searchKey]);
+
+  function focusQuery() {
+    const input = filterQueryRef.current;
+    const panel = input?.closest("details");
+    if (panel) panel.open = true;
+    input?.focus();
+  }
+
   const entryBaseline = useRef("");
   const settingsBaseline = useRef("");
-  const entryDraft = JSON.stringify({ version, localizationDrafts, updateType, platforms, channel, publishMode, publishedAt });
-  const settingsDraft = JSON.stringify({ settingsUpdateTypes, settingsHiddenPublicUpdateTypes, settingsOptionalFields });
+  const entryDraft = JSON.stringify(history.present);
+  const unchanged = editing !== null && editing !== "new" && entryDraft === entryBaseline.current
+    && entrySettings.locales.join() === entryOutput?.settings.locales.join();
+  const settingsDraft = JSON.stringify([settingsUpdateTypes, settingsHiddenPublicUpdateTypes, settingsOptionalFields]);
   const confirmLeave = useUnsavedChanges(Boolean((editing && entryDraft !== entryBaseline.current) || (settingsOpen && (settingsDraft !== settingsBaseline.current || updateTypeInput)) || busy));
-  useEffect(() => { setOutputs(dashboard.outputs); }, [dashboard]);
+  useEffect(() => { setOutputs(dashboard.outputs); }, [dashboard.outputs]);
 
   useEffect(() => {
     if (!selectedOutput) {
@@ -379,7 +417,7 @@ function WorkDashboard() {
       .catch((caught: unknown) => { if (active) { setDetail(null); setDetailError(caught); } })
       .finally(() => { if (active) setDetailLoading(false); });
     return () => { active = false; };
-  }, [selectedOutput?.id, detailReloadKey, pageOffset, dashboard]);
+  }, [selectedOutput?.id, detailReloadKey, pageOffset, dashboard.detail]);
 
   useEffect(() => {
     if (localizationError?.locale !== activeLocale) return;
@@ -389,33 +427,17 @@ function WorkDashboard() {
   useEffect(() => { if (saveWarnings !== null) setSaveWarnings(null); }, [entryDraft, editing]);
   useEffect(() => { if (saveWarnings) saveWarningsRef.current?.scrollIntoView({ block: "nearest" }); }, [saveWarnings]);
 
-  const publicationTimes = selectedDetail?.entries
-    .filter((entry) => entry.status === "published")
-    .map((entry) => entry.publishedAt) ?? [];
-  if (editing && publishMode === "scheduled") {
-    publicationTimes.push(publishedTimestamp(publishedAt));
-  }
-  if (editing && editing !== "new" && editing.status === "published") {
-    publicationTimes.push(editing.publishedAt);
-  }
-  const nextScheduledAt = publicationTimes.reduce<number | null>(
-    (next, timestamp) => timestamp > now && (next === null || timestamp < next) ? timestamp : next,
-    null,
-  );
+  const publicationTimes = selectedDetail?.entries.filter(entry => entry.status === "published").map(entry => entry.publishedAt) ?? [];
+  if (editing && publishMode === "scheduled") publicationTimes.push(publishedTimestamp(publishedAt));
+  if (editing && editing !== "new" && editing.status === "published") publicationTimes.push(editing.publishedAt);
+  const nextScheduledAt = Math.min(...publicationTimes.filter(timestamp => timestamp > now));
   useEffect(() => {
-    if (nextScheduledAt === null) return;
+    if (!Number.isFinite(nextScheduledAt)) return;
     const current = Date.now();
     const delay = Math.max(0, Math.min(nextScheduledAt - current, 60_000 - current % 60_000));
     const timer = window.setTimeout(() => setNow(Date.now()), delay + 50);
     return () => window.clearTimeout(timer);
   }, [nextScheduledAt, now]);
-
-  useEffect(() => {
-    const reopenWorkId = sessionStorage.getItem(REOPEN_SETTINGS_KEY);
-    if (reopenWorkId === null) return;
-    sessionStorage.removeItem(REOPEN_SETTINGS_KEY);
-    if (selectedWork && canConfigure && reopenWorkId === selectedWork.id) openSettings();
-  }, []);
 
   async function selectWork(workId: string) {
     const work = works.find((item) => item.id === workId);
@@ -448,16 +470,9 @@ function WorkDashboard() {
     setEditing(entry ?? "new");
     setEntryOutput(output ?? null);
     setEntrySettings(settings);
-    setVersion(entry?.version ?? "");
-    setLocalizationDrafts(drafts);
     setActiveLocale(settings.primaryLocale || DEFAULT_LANGUAGE_SETTINGS.primaryLocale);
     setEditorView("split");
-    setUpdateType(entry?.updateType ?? "");
-    setPlatforms(entry?.platforms ?? []);
-    setChannel(entry?.channel ?? "");
-    setPublishMode(initialMode);
-    setPublishedAt(publication);
-    entryBaseline.current = JSON.stringify({
+    const initial: EntryDraft = {
       version: entry?.version ?? "",
       localizationDrafts: drafts,
       updateType: entry?.updateType ?? "",
@@ -465,21 +480,22 @@ function WorkDashboard() {
       channel: entry?.channel ?? "",
       publishMode: initialMode,
       publishedAt: publication,
-    });
+    };
+    history.reset(initial);
+    entryBaseline.current = JSON.stringify(initial);
+    setSaveWarnings(null);
     setFormError(null);
     setLocalizationError(null);
   }
 
   function updateLocalization(field: keyof LocalizationDraft, value: string) {
-    setLocalizationDrafts((current) => ({
-      ...current,
-      [activeLocale]: { ...(current[activeLocale] ?? { title: "", content: "" }), [field]: value },
-    }));
+    updateEntry({
+      localizationDrafts: {
+        ...localizationDrafts,
+        [activeLocale]: { ...activeDraft, [field]: value },
+      },
+    }, `${field}:${activeLocale}`);
     if (localizationError?.locale === activeLocale) setLocalizationError(null);
-  }
-
-  function selectEntryLocale(locale: ChangelogLocale) {
-    setActiveLocale(locale);
   }
 
   function handleLocaleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
@@ -494,14 +510,12 @@ function WorkDashboard() {
     event.preventDefault();
     const nextLocale = locales[nextIndex];
     if (!nextLocale) return;
-    selectEntryLocale(nextLocale);
+    setActiveLocale(nextLocale);
     localeTabRefs.current[nextLocale]?.focus();
   }
 
   function togglePlatform(platform: ChangelogPlatform) {
-    setPlatforms((current) => current.includes(platform)
-      ? current.filter((item) => item !== platform)
-      : [...current, platform]);
+    updateEntry({ platforms: toggleValue(platforms, platform) });
   }
 
   const fallbackPublishedAt = editing && editing !== "new" && editing.status === "published" && editing.publishedAt <= now
@@ -509,12 +523,7 @@ function WorkDashboard() {
     : now;
 
   const preparedEntry = prepareEntry(entrySettings, {
-    version,
-    localizationDrafts,
-    updateType,
-    platforms,
-    channel,
-    publishMode,
+    ...history.present,
     publishedAt: publishedTimestamp(publishedAt),
     fallbackPublishedAt,
   });
@@ -547,20 +556,21 @@ function WorkDashboard() {
   }
 
   function addOptimisticId(id: string) {
-    setOptimisticIds((current) => {
-      const next = new Set(current);
-      next.add(id);
-      return next;
-    });
+    setOptimisticIds(current => [...current, id]);
   }
 
   function removeOptimisticId(id: string) {
-    setOptimisticIds((current) => {
-      if (!current.has(id)) return current;
-      const next = new Set(current);
-      next.delete(id);
-      return next;
+    setOptimisticIds(current => current.filter(value => value !== id));
+  }
+
+  async function persistSettings(workId: string, settings: Pick<ChangelogSettings, "updateTypes" | "hiddenPublicUpdateTypes" | "optionalFields">) {
+    const { updateTypes, hiddenPublicUpdateTypes, optionalFields } = settings;
+    const saved = await api<ManagedOutput>(`/works/${workId}/settings`, {
+      method: "PUT", ...jsonBody({ updateTypes, hiddenPublicUpdateTypes, optionalFields }),
     });
+    if (mounted.current) setOutputs(current => current.some(item => item.id === saved.id)
+      ? current.map(item => item.id === saved.id ? saved : item) : [saved, ...current]);
+    return saved;
   }
 
   async function saveEntry(event: FormEvent<HTMLFormElement>) {
@@ -569,7 +579,7 @@ function WorkDashboard() {
   }
 
   async function submitEntry(confirmed: boolean) {
-    if (busy || !editing || !selectedWork) return;
+    if (busy || unchanged || !editing || !selectedWork) return;
     setFormError(null);
     setLocalizationError(null);
     const problem = preparedEntry.problems[0];
@@ -592,139 +602,54 @@ function WorkDashboard() {
     const payload = preparedEntry.payload;
     const previousDetail = detail;
 
+    let optimistic = false;
+    const creating = editing === "new";
+    const id = creating ? `optimistic-${Date.now()}` : editing.id;
     try {
-      let targetOutput = entryOutput;
-      if (!targetOutput) {
-        targetOutput = await api<ManagedOutput>(`/works/${selectedWork.id}/settings`, {
-          method: "PUT",
-          ...jsonBody({
-            updateTypes: entrySettings.updateTypes,
-            hiddenPublicUpdateTypes: entrySettings.hiddenPublicUpdateTypes,
-            optionalFields: entrySettings.optionalFields,
-          }),
+      const output = entryOutput ?? await persistSettings(selectedWork.id, entrySettings);
+      if (!mounted.current) return;
+      if (!entryOutput) setEntryOutput(output);
+
+      function applyEntry(entry: ChangelogEntry, pending: boolean) {
+        if (pageOffset !== 0) return;
+        const nextOutput = creating && !pending ? { ...output, updatedAt: entry.updatedAt } : output;
+        setDetail(current => {
+          const matched = current?.output.id === output.id;
+          if (!matched && !creating) return current;
+          const entries = matched ? current.entries : [];
+          const next = creating && (pending || !matched)
+            ? [entry, ...entries]
+            : entries.map(item => item.id === id ? entry : item);
+          return {
+            output: !creating && current ? current.output : nextOutput,
+            entries: sortEntriesForManagement(next),
+            hasMore: !matched && pending ? false : current?.hasMore ?? false,
+          };
         });
-        if (!mounted.current) return;
-        setOutputs((current) => current.some((o) => o.id === targetOutput!.id)
-          ? current.map((o) => o.id === targetOutput!.id ? targetOutput! : o)
-          : [targetOutput!, ...current]);
-        setEntryOutput(targetOutput);
       }
 
-      if (editing === "new") {
-        const tempId = `optimistic-${Date.now()}`;
-        const optimisticEntry: ChangelogEntry = {
-          id: tempId,
-          version: payload.version,
-          missingLocales: missingLocales(entrySettings.locales, payload.localizations),
-          localizations: payload.localizations.map((item) => ({
-            locale: item.locale,
-            title: item.title ?? null,
-            content: item.content,
-          })),
-          updateType: payload.updateType ?? null,
-          platforms: payload.platforms ?? [],
-          channel: payload.channel ?? null,
-          status: payload.status,
-          publishedAt: payload.publishedAt,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        };
-        addOptimisticId(tempId);
-        if (pageOffset === 0) {
-          setDetail((current) => {
-            const baseEntries = current?.output.id === targetOutput!.id ? current.entries : [];
-            return {
-              output: targetOutput!,
-              entries: sortEntriesForManagement([optimisticEntry, ...baseEntries]),
-              hasMore: current?.output.id === targetOutput!.id ? current.hasMore : false,
-            };
-          });
-        }
-        try {
-          const created = await api<ChangelogEntry>(
-            `/outputs/${targetOutput.id}/entries`,
-            { method: "POST", ...jsonBody(payload) },
-          );
-          if (!mounted.current) return;
-          removeOptimisticId(tempId);
-          const updatedOutput = { ...targetOutput, updatedAt: created.updatedAt };
-          setOutputs((current) => current.map((output) => output.id === updatedOutput.id ? updatedOutput : output));
-          if (pageOffset === 0) {
-            setDetail((current) => {
-              const entries = current?.output.id === updatedOutput.id
-                ? current.entries.map((entry) => entry.id === tempId ? created : entry)
-                : [created];
-              return {
-                output: updatedOutput,
-                entries: sortEntriesForManagement(entries),
-                hasMore: current?.hasMore ?? false,
-              };
-            });
-          } else {
-            reloadEntriesAfterSave();
-          }
-          showToast(payload.status === "draft" ? "下書きを保存しました。" : "更新履歴を追加しました。");
-          setEditing(null);
-        } catch (caught) {
-          removeOptimisticId(tempId);
-          setDetail(previousDetail);
-          throw caught;
-        }
-      } else {
-        const targetId = editing.id;
-        const optimisticUpdated: ChangelogEntry = {
-          ...editing,
-          version: payload.version,
-          missingLocales: missingLocales(entrySettings.locales, payload.localizations),
-          localizations: payload.localizations.map((item) => ({
-            locale: item.locale,
-            title: item.title ?? null,
-            content: item.content,
-          })),
-          updateType: payload.updateType ?? null,
-          platforms: payload.platforms ?? [],
-          channel: payload.channel ?? null,
-          status: payload.status,
-          publishedAt: payload.publishedAt,
-          updatedAt: Date.now(),
-        };
-        addOptimisticId(targetId);
-        if (pageOffset === 0) {
-          setDetail((current) => current && current.output.id === targetOutput!.id
-            ? {
-                ...current,
-                entries: sortEntriesForManagement(current.entries.map((entry) => entry.id === targetId ? optimisticUpdated : entry)),
-              }
-            : current);
-        }
-        try {
-          const savedEntry = await api<ChangelogEntry>(`/entries/${targetId}`, {
-            method: "PUT",
-            ...jsonBody(payload),
-          });
-          if (!mounted.current) return;
-          removeOptimisticId(targetId);
-          if (pageOffset === 0) {
-            setDetail((current) => current && current.output.id === targetOutput!.id
-              ? {
-                  ...current,
-                  entries: sortEntriesForManagement(current.entries.map((entry) => entry.id === targetId ? savedEntry : entry)),
-                }
-              : current);
-          } else {
-            reloadEntriesAfterSave();
-          }
-          showToast(payload.status === "draft" ? "下書きを保存しました。" : "更新履歴を更新しました。");
-          setEditing(null);
-        } catch (caught) {
-          removeOptimisticId(targetId);
-          setDetail(previousDetail);
-          throw caught;
-        }
-      }
+      optimistic = true;
+      addOptimisticId(id);
+      applyEntry({
+        id, createdAt: creating ? Date.now() : editing.createdAt, updatedAt: Date.now(),
+        ...normalizedEntry(payload),
+        missingLocales: missingLocales(entrySettings.locales, payload.localizations),
+      }, true);
+      const saved = await api<ChangelogEntry>(creating ? `/outputs/${output.id}/entries` : `/entries/${id}`, {
+        method: creating ? "POST" : "PUT", ...jsonBody(payload),
+      });
+      if (!mounted.current) return;
+      if (creating) setOutputs(outputs => outputs.map(item =>
+        item.id === output.id ? { ...output, updatedAt: saved.updatedAt } : item));
+      if (pageOffset === 0) applyEntry(saved, false);
+      else reloadEntriesAfterSave();
+      showToast(payload.status === "draft" ? "下書きを保存しました。" : creating ? "更新履歴を追加しました。" : "更新履歴を更新しました。");
+      setEditing(null);
     } catch (caught) {
+      if (optimistic) setDetail(previousDetail);
       setFormError(caught);
     } finally {
+      removeOptimisticId(id);
       setBusy(false);
     }
   }
@@ -733,11 +658,7 @@ function WorkDashboard() {
     const settings = selectedOutput
       ? settingsCopy(selectedOutput.settings)
       : defaultSettingsForWork(effectiveLanguageSettings);
-    settingsBaseline.current = JSON.stringify({
-      settingsUpdateTypes: settings.updateTypes,
-      settingsHiddenPublicUpdateTypes: settings.hiddenPublicUpdateTypes,
-      settingsOptionalFields: settings.optionalFields,
-    });
+    settingsBaseline.current = JSON.stringify([settings.updateTypes, settings.hiddenPublicUpdateTypes, settings.optionalFields]);
     setSettingsUpdateTypes(settings.updateTypes);
     setSettingsHiddenPublicUpdateTypes(settings.hiddenPublicUpdateTypes);
     setSettingsOptionalFields(settings.optionalFields);
@@ -751,18 +672,11 @@ function WorkDashboard() {
 
   function addUpdateType() {
     const value = updateTypeInput.trim();
-    if (!value) {
-      setUpdateTypeInputError("追加する更新種別を入力してください。");
-      return;
-    }
-    if (value.length > 60) {
-      setUpdateTypeInputError("更新種別は60文字以内で入力してください。");
-      return;
-    }
-    if (settingsUpdateTypes.includes(value)) {
-      setUpdateTypeInputError("この更新種別はすでに追加されています。");
-      return;
-    }
+    const error = !value ? "追加する更新種別を入力してください。"
+      : value.length > 60 ? "更新種別は60文字以内で入力してください。"
+      : settingsUpdateTypes.includes(value) ? "この更新種別はすでに追加されています。"
+      : null;
+    if (error) return setUpdateTypeInputError(error);
     setSettingsUpdateTypes((current) => [...current, value]);
     setUpdateTypeInput("");
     setUpdateTypeInputError(null);
@@ -773,11 +687,9 @@ function WorkDashboard() {
   }
 
   function toggleHiddenPublicUpdateType(value: ChangelogUpdateType) {
-    setSettingsHiddenPublicUpdateTypes((current) => {
-      const nextSet = new Set(current);
-      if (nextSet.has(value)) nextSet.delete(value);
-      else nextSet.add(value);
-      return settingsUpdateTypes.filter((item) => nextSet.has(item));
+    setSettingsHiddenPublicUpdateTypes(current => {
+      const hidden = new Set(toggleValue(current, value));
+      return settingsUpdateTypes.filter(item => hidden.has(item));
     });
   }
 
@@ -787,9 +699,7 @@ function WorkDashboard() {
   }
 
   function toggleOptionalField(field: ChangelogOptionalField) {
-    setSettingsOptionalFields((current) => current.includes(field)
-      ? current.filter((item) => item !== field)
-      : [...current, field]);
+    setSettingsOptionalFields(current => toggleValue(current, field));
   }
 
   async function saveSettings(event: FormEvent<HTMLFormElement>) {
@@ -798,23 +708,20 @@ function WorkDashboard() {
     setBusy(true);
     setSettingsError(null);
     try {
-      const saved = await api<ManagedOutput>(`/works/${selectedWork.id}/settings`, {
-        method: "PUT",
-        ...jsonBody({
-          updateTypes: settingsUpdateTypes,
-          hiddenPublicUpdateTypes: settingsHiddenPublicUpdateTypes,
-          optionalFields: settingsOptionalFields,
-        }),
+      const saved = await persistSettings(selectedWork.id, {
+        updateTypes: settingsUpdateTypes,
+        hiddenPublicUpdateTypes: settingsHiddenPublicUpdateTypes,
+        optionalFields: settingsOptionalFields,
       });
       if (!mounted.current) return;
-      setOutputs((current) => current.some((output) => output.id === saved.id)
-        ? current.map((output) => output.id === saved.id ? saved : output)
-        : [saved, ...current]);
       setDetail((current) => current?.output.id === saved.id ? { ...current, output: saved } : current);
-      setFilter((current) => ({
-        ...current,
-        hiddenUpdateTypes: current.hiddenUpdateTypes.filter((item) => saved.settings.updateTypes.includes(item)),
-      }));
+      const removed = selectedOutput?.settings.updateTypes.filter(value => !saved.settings.updateTypes.includes(value)) ?? [];
+      const remaining = hidden.filter(value => !removed.includes(value));
+      const cleanup: Partial<EntryFilter> = {};
+      if (remaining.length !== hidden.length) cleanup.hiddenUpdateTypes = remaining;
+      if (params.has("channel") && !saved.settings.optionalFields.includes("channel")) cleanup.channel = "";
+      if (params.has("platform") && !saved.settings.optionalFields.includes("platforms")) cleanup.platform = "";
+      if (Object.keys(cleanup).length) changeFilter(cleanup);
       setSettingsOpen(false);
       setCopyFailure(null);
       showToast("項目設定を保存しました。");
@@ -853,11 +760,10 @@ function WorkDashboard() {
   }
 
   async function copy(value: string, target: CopyTarget) {
-    try {
-      await navigator.clipboard.writeText(value);
+    if (await copyText(value)) {
       setCopyFailure(null);
-      showToast(COPY_TARGETS[target].copied, "info");
-    } catch {
+      showToast(`${COPY_TARGETS[target].label}${target === "link" ? "" : " "}をコピーしました。`, "info");
+    } else {
       setCopyFailure({ target, value });
     }
   }
@@ -867,7 +773,7 @@ function WorkDashboard() {
     const target = COPY_TARGETS[copyFailure.target];
     return <Notice announce tone="danger" actions={<Button variant="ghost" size="sm" onClick={() => setCopyFailure(null)}>閉じる</Button>}>
       <span className="copy-fallback">
-        <span>{target.failed}</span>
+        <span>{target.label}{copyFailure.target === "link" ? "" : " "}をコピーできませんでした。</span>
         <span>下の URL を選択して手動でコピーしてください。</span>
         <input className="input mono" readOnly value={copyFailure.value} aria-label={target.label} onFocus={(event) => event.currentTarget.select()} />
       </span>
@@ -890,23 +796,22 @@ function WorkDashboard() {
     }
   }
 
-  const languageSettingsHref = selectedWork
-    ? `/app/circles/${selectedWork.circle.id}/works/${selectedWork.id}${contextSearch({ circleId: selectedWork.circle.id, workId: selectedWork.id }, "account")}`
-    : "/app";
   const permissionManageHref = selectedWork
     ? `/app/circles/${selectedWork.circle.id}/permissions${contextSearch({ circleId: selectedWork.circle.id, workId: selectedWork.id }, "account")}`
     : undefined;
-  const rememberSettingsReturn = () => { if (selectedWork && canConfigure) sessionStorage.setItem(REOPEN_SETTINGS_KEY, selectedWork.id); };
   const closeSettings = () => { if (!busy) confirmLeave(() => { setSettingsOpen(false); setCopyFailure(null); }); };
 
+  function urlActions(url: string, target: CopyTarget) {
+    const { open, copy: label } = COPY_TARGETS[target];
+    return <>
+      <code title={url}>{displayPublicUrl(url)}</code>
+      <IconButton label={label} onClick={() => void copy(url, target)}><Copy size={16} aria-hidden="true" /></IconButton>
+      <a className="icon-btn" href={url} target="_blank" rel="noreferrer" aria-label={open} title={open}><ArrowUpRight size={16} aria-hidden="true" /></a>
+    </>;
+  }
+
   function li1Setting(output: ManagedOutput) {
-    if (output.li1Url) {
-      return <>
-        <code title={output.li1Url}>{displayPublicUrl(output.li1Url)}</code>
-        <IconButton label="固定リンクをコピー" onClick={() => void copy(output.li1Url!, "link")}><Copy size={16} aria-hidden="true" /></IconButton>
-        <a className="icon-btn" href={output.li1Url} target="_blank" rel="noreferrer" aria-label="固定リンクを開く" title="固定リンクを開く"><ArrowUpRight size={16} aria-hidden="true" /></a>
-      </>;
-    }
+    if (output.li1Url) return urlActions(output.li1Url, "link");
     if (!canCreate) return <span className="muted">—</span>;
     return <Button variant="secondary" size="sm" busy={issuingLi1OutputId === output.id} aria-label="固定リンクを発行" title="固定リンクを発行" onClick={() => void issueLi1Link(output)}>発行</Button>;
   }
@@ -919,23 +824,17 @@ function WorkDashboard() {
     </>} />;
   }
 
-  const outputSettings = selectedDetail?.output.settings ?? null;
   const matchingEntries = selectedDetail?.entries.filter(entry => matchesFilter(entry, filter, now)) ?? [];
   const untranslated = matchingEntries.filter(entry => entry.missingLocales.length > 0);
   const visibleEntries = filter.untranslated ? untranslated : matchingEntries;
   const shortcuts = useListKeyboardShortcuts({
     items: visibleEntries,
     disabled: invalid || !selectedWork || isDetailLoading || busy || shareEntry !== null,
-    onFocusSearch: selectedDetail?.entries.length ? () => {
-      const input = filterQueryRef.current;
-      const panel = input?.closest("details");
-      if (panel) panel.open = true;
-      input?.focus();
-    } : undefined,
+    onFocusSearch: selectedDetail?.entries.length ? focusQuery : undefined,
     onCreate: canCreate ? () => confirmLeave(() => openEntry()) : undefined,
     onOpen: canUpdate ? index => {
       const entry = visibleEntries[index];
-      if (entry && !optimisticIds.has(entry.id)) confirmLeave(() => openEntry(entry));
+      if (entry && !optimisticIds.includes(entry.id)) confirmLeave(() => openEntry(entry));
     } : undefined,
   });
 
@@ -945,14 +844,14 @@ function WorkDashboard() {
       {invalid && <Notice announce tone="danger">指定された作品を利用できません。</Notice>}
       {contextError && <Notice announce tone="danger">{contextError}</Notice>}
       {works.length > 0 ? <WorkList works={context?.circleId && !invalid ? works.filter((work) => work.circle.id === context.circleId) : works} onSelect={selectWork} />
-        : <EmptyState title="作品はありません" icon={<ClockCounterClockwise size={24} />} actions={<a className={buttonClass({ variant: "primary", size: "sm" })} href="/app">アカウントで作品を作成</a>} />}
+        : <EmptyState title="作品はありません" icon={<ClockCounterClockwise size={24} />} actions={<Link className={buttonClass({ variant: "primary", size: "sm" })} to={context?.circleId ? `/app?circle=${encodeURIComponent(context.circleId)}&from=account` : EXPLICIT_OVERVIEW_PATH}>アカウントで作品を作成</Link>} />}
     </>;
   }
 
   const entryCount = selectedDetail?.entries.length ?? 0;
   const hasMore = selectedDetail?.hasMore ?? false;
   const isTrueEmpty = !isDetailLoading && detailError === null && entryCount === 0 && pageOffset === 0;
-  const missingAction = missingActionSummary(canCreate, canUpdate, canDelete);
+  const missingAction = missingActionSummary("更新履歴", canCreate, canUpdate, canDelete);
   const languageSummary = effectiveLanguageSettings.locales
     .map((locale) => `${languageName(locale)}${locale === effectiveLanguageSettings.primaryLocale ? "（基準）" : ""}`)
     .join("・");
@@ -963,18 +862,35 @@ function WorkDashboard() {
     <Button variant="ghost" size="sm" disabled={!hasMore || isDetailLoading} onClick={() => setPageOffset((value) => value + 100)}>次の100件</Button>
   </nav>;
 
+  const jsonRow = selectedOutput && (
+    <div className="public-json-row public-json-row--json">
+      <BracketsCurly size={16} aria-hidden="true" />
+      <span className="public-json-label">JSON</span>
+      {urlActions(selectedOutput.jsonUrl, "json")}
+    </div>
+  );
+  const secondaryLinks = selectedOutput && <>
+    <div className="public-json-row public-json-row--link">
+      <ServiceGlyph icon="link" size={16} />
+      <span className="public-json-label">固定リンク</span>
+      {li1Setting(selectedOutput)}
+    </div>
+    {developerMode ? jsonRow : (
+      <details className="public-dev-details">
+        <summary>
+          <span>JSON URL</span>
+          <CaretDown size={14} className="disclosure-caret" aria-hidden="true" />
+        </summary>
+        {jsonRow}
+      </details>
+    )}
+  </>;
   const publicLinks = selectedOutput && (
     <div className="panel panel--clip public-url-panel">
       <div className="public-json-row public-json-row--primary">
         <Globe size={16} aria-hidden="true" />
         <span className="public-json-label">公開ページ</span>
-        <code title={selectedOutput.publicUrl}>{displayPublicUrl(selectedOutput.publicUrl)}</code>
-        <IconButton label="公開ページ URL をコピー" onClick={() => void copy(selectedOutput.publicUrl, "page")}>
-          <Copy size={16} aria-hidden="true" />
-        </IconButton>
-        <a className="icon-btn" href={selectedOutput.publicUrl} target="_blank" rel="noreferrer" aria-label="公開ページを開く" title="公開ページを開く">
-          <ArrowUpRight size={16} aria-hidden="true" />
-        </a>
+        {urlActions(selectedOutput.publicUrl, "page")}
         <Link className="more-link public-guide-link" to={GUIDE_PATH}>
           <BookOpen size={15} aria-hidden="true" />
           使い方
@@ -986,84 +902,10 @@ function WorkDashboard() {
           <span>共有リンク</span>
           <CaretDown size={14} className="disclosure-caret" aria-hidden="true" />
         </summary>
-        <div className="public-secondary-rows">
-          <div className="public-json-row public-json-row--link">
-            <ServiceGlyph icon="link" size={16} />
-            <span className="public-json-label">固定リンク</span>
-            {li1Setting(selectedOutput)}
-          </div>
-          {developerMode ? (
-            <div className="public-json-row public-json-row--json">
-              <BracketsCurly size={16} aria-hidden="true" />
-              <span className="public-json-label">JSON</span>
-              <code title={selectedOutput.jsonUrl}>{displayPublicUrl(selectedOutput.jsonUrl)}</code>
-              <IconButton label="公開 JSON をコピー" onClick={() => void copy(selectedOutput.jsonUrl, "json")}>
-                <Copy size={16} aria-hidden="true" />
-              </IconButton>
-              <a className="icon-btn" href={selectedOutput.jsonUrl} target="_blank" rel="noreferrer" aria-label="公開 JSON を開く" title="公開 JSON を開く">
-                <ArrowUpRight size={16} aria-hidden="true" />
-              </a>
-            </div>
-          ) : (
-            <details className="public-dev-details">
-              <summary>
-                <span>JSON URL</span>
-                <CaretDown size={14} className="disclosure-caret" aria-hidden="true" />
-              </summary>
-              <div className="public-json-row public-json-row--json">
-                <BracketsCurly size={16} aria-hidden="true" />
-                <span className="public-json-label">JSON</span>
-                <code title={selectedOutput.jsonUrl}>{displayPublicUrl(selectedOutput.jsonUrl)}</code>
-                <IconButton label="公開 JSON をコピー" onClick={() => void copy(selectedOutput.jsonUrl, "json")}>
-                  <Copy size={16} aria-hidden="true" />
-                </IconButton>
-                <a className="icon-btn" href={selectedOutput.jsonUrl} target="_blank" rel="noreferrer" aria-label="公開 JSON を開く" title="公開 JSON を開く">
-                  <ArrowUpRight size={16} aria-hidden="true" />
-                </a>
-              </div>
-            </details>
-          )}
-        </div>
+        <div className="public-secondary-rows">{secondaryLinks}</div>
       </details>
 
-      <div className="public-desktop-rows">
-        <div className="public-json-row public-json-row--link">
-          <ServiceGlyph icon="link" size={16} />
-          <span className="public-json-label">固定リンク</span>
-          {li1Setting(selectedOutput)}
-        </div>
-        {developerMode ? (
-          <div className="public-json-row public-json-row--json">
-            <BracketsCurly size={16} aria-hidden="true" />
-            <span className="public-json-label">JSON</span>
-            <code title={selectedOutput.jsonUrl}>{displayPublicUrl(selectedOutput.jsonUrl)}</code>
-            <IconButton label="公開 JSON をコピー" onClick={() => void copy(selectedOutput.jsonUrl, "json")}>
-              <Copy size={16} aria-hidden="true" />
-            </IconButton>
-            <a className="icon-btn" href={selectedOutput.jsonUrl} target="_blank" rel="noreferrer" aria-label="公開 JSON を開く" title="公開 JSON を開く">
-              <ArrowUpRight size={16} aria-hidden="true" />
-            </a>
-          </div>
-        ) : (
-          <details className="public-dev-details">
-            <summary>
-              <span>JSON URL</span>
-              <CaretDown size={14} className="disclosure-caret" aria-hidden="true" />
-            </summary>
-            <div className="public-json-row public-json-row--json">
-              <BracketsCurly size={16} aria-hidden="true" />
-              <span className="public-json-label">JSON</span>
-              <code title={selectedOutput.jsonUrl}>{displayPublicUrl(selectedOutput.jsonUrl)}</code>
-              <IconButton label="公開 JSON をコピー" onClick={() => void copy(selectedOutput.jsonUrl, "json")}>
-                <Copy size={16} aria-hidden="true" />
-              </IconButton>
-              <a className="icon-btn" href={selectedOutput.jsonUrl} target="_blank" rel="noreferrer" aria-label="公開 JSON を開く" title="公開 JSON を開く">
-                <ArrowUpRight size={16} aria-hidden="true" />
-              </a>
-            </div>
-          </details>
-        )}
-      </div>
+      <div className="public-desktop-rows">{secondaryLinks}</div>
     </div>
   );
 
@@ -1075,12 +917,13 @@ function WorkDashboard() {
   const mainOptionalFields = CHANGELOG_OPTIONAL_FIELDS.filter((field) => field.value !== "channel" || developerMode);
   const channelOption = CHANGELOG_OPTIONAL_FIELDS.find((field) => field.value === "channel");
 
+  const editorTitle = editing === "new" ? "更新履歴を追加" : "更新履歴を編集";
   const closeEntryEditor = () => { if (!busy) confirmLeave(() => setEditing(null)); };
   const entryEditorFooter = saveWarnings
     ? <><Button variant="secondary" disabled={busy} onClick={() => setSaveWarnings(null)}>戻る</Button><Button busy={busy} onClick={() => void submitEntry(true)}>{saveLabel}</Button></>
-    : <><Button variant="secondary" disabled={busy} onClick={closeEntryEditor}>キャンセル</Button><Button type="submit" form={entryFormId} busy={busy}>{saveLabel}</Button></>;
+    : <><Button variant="secondary" disabled={busy} onClick={closeEntryEditor}>キャンセル</Button><Button type="submit" form={entryFormId} busy={busy} disabled={unchanged}>{saveLabel}</Button></>;
   const entryEditorForm = (
-<form id={entryFormId} aria-busy={busy || undefined} onSubmit={(event) => void saveEntry(event)}>
+      <form id={entryFormId} onKeyDown={busy ? undefined : history.onKeyDown} aria-busy={busy || undefined} onSubmit={(event) => void saveEntry(event)}>
         <fieldset className="entry-editor" disabled={busy}>
           {formError !== null && <ErrorNotice error={formError} />}
 
@@ -1094,7 +937,7 @@ function WorkDashboard() {
                 required
                 maxLength={100}
                 value={version}
-                onChange={(event) => setVersion(event.target.value)}
+                onChange={(event) => updateEntry({ version: event.target.value }, "version")}
                 onInvalid={markInvalid}
                 onInput={clearInvalid}
                 placeholder="例: 1.2.0"
@@ -1108,10 +951,12 @@ function WorkDashboard() {
                 options={PUBLISH_MODES.map((option) => ({ id: option.value, label: option.label }))}
                 onChange={(nextValue) => {
                   const mode = nextValue as EntryPublishMode;
-                  setPublishMode(mode);
-                  if (mode === "scheduled" && publishedTimestamp(publishedAt) <= Date.now()) {
-                    setPublishedAt(datetimeInput(Date.now() + 60 * 60_000));
-                  }
+                  updateEntry({
+                    publishMode: mode,
+                    publishedAt: mode === "scheduled" && publishedTimestamp(publishedAt) <= Date.now()
+                      ? datetimeInput(Date.now() + 60 * 60_000)
+                      : publishedAt,
+                  });
                 }}
                 disabled={busy}
               />
@@ -1120,7 +965,7 @@ function WorkDashboard() {
             {entrySettings.updateTypes.length > 0 && (
               <div className="entry-meta-bar__field entry-meta-bar__field--type">
                 <label className="entry-field__label" htmlFor="entry-update-type">更新種別</label>
-                <Select id="entry-update-type" value={updateType} onChange={(event) => setUpdateType(event.target.value)}>
+                <Select id="entry-update-type" value={updateType} onChange={(event) => updateEntry({ updateType: event.target.value })}>
                   <option value="">なし</option>
                   {entrySettings.updateTypes.map((value) => <option key={value} value={value}>{value}</option>)}
                 </Select>
@@ -1140,7 +985,7 @@ function WorkDashboard() {
                   required
                   step={60}
                   value={publishedAt}
-                  onChange={(event) => setPublishedAt(event.target.value)}
+                  onChange={(event) => updateEntry({ publishedAt: event.target.value })}
                   onInvalid={markInvalid}
                   onInput={clearInvalid}
                   aria-describedby="entry-published-at-zone"
@@ -1159,61 +1004,53 @@ function WorkDashboard() {
 
           <div className="entry-toolbar">
             <div className="entry-toolbar__locales">
-              {entrySettings.locales.length > 1 ? (
-                <>
-                  <div className="locale-pills" role="tablist" aria-label="更新内容の言語">
-                    {entrySettings.locales.map((locale, index) => {
-                      const status = localizationStatus(locale, entrySettings.primaryLocale, localizationDrafts[locale]);
-                      const isPrimary = locale === entrySettings.primaryLocale;
-                      const isSelected = activeLocale === locale;
-                      const dotClass = status.tone === "complete"
-                        ? "locale-dot--filled"
-                        : status.tone === "attention"
-                          ? "locale-dot--attention"
-                          : "locale-dot--empty";
-                      const fullLabel = `${languageName(locale)}${isPrimary ? "（基準）" : ""}・${status.label}`;
-                      const accessibleLabel = `${locale}${isPrimary ? " 基準" : ""}（${languageName(locale)}・${status.label}）`;
-                      return (
-                        <button
-                          key={locale}
-                          ref={(node) => { localeTabRefs.current[locale] = node; }}
-                          id={`language-panel-${locale}-tab`}
-                          type="button"
-                          role="tab"
-                          tabIndex={isSelected ? 0 : -1}
-                          aria-selected={isSelected}
-                          aria-controls={isSelected ? `language-panel-${locale}` : undefined}
-                          aria-label={accessibleLabel}
-                          title={fullLabel}
-                          className={`locale-pill${isSelected ? " is-selected" : ""}${status.tone === "complete" ? " is-filled" : ""}`}
-                          onClick={() => selectEntryLocale(locale)}
-                          onKeyDown={(event) => handleLocaleTabKeyDown(event, index)}
-                        >
-                          <span className={`locale-dot ${dotClass}`} aria-hidden="true" />
-                          <span className="locale-pill__code">{locale}</span>
-                          {isPrimary && <span className="locale-pill__primary">基準</span>}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {canConfigure && (
-                    <Button variant="ghost" size="sm" onClick={() => setLocalesModalOpen(true)}>
-                      <Globe size={14} aria-hidden="true" />
-                      対応言語
-                    </Button>
-                  )}
-                </>
-              ) : (
-                canConfigure ? (
-                  <Button variant="ghost" size="sm" onClick={() => setLocalesModalOpen(true)}>
-                    <Globe size={14} aria-hidden="true" />
-                    対応言語を追加
-                  </Button>
-                ) : null
+              {entrySettings.locales.length > 1 && (
+                <div className="locale-pills" role="tablist" aria-label="更新内容の言語">
+                  {entrySettings.locales.map((locale, index) => {
+                    const status = localizationStatus(locale, entrySettings.primaryLocale, localizationDrafts[locale]);
+                    const isPrimary = locale === entrySettings.primaryLocale;
+                    const isSelected = activeLocale === locale;
+                    const dotClass = status.tone === "complete"
+                      ? "locale-dot--filled"
+                      : status.tone === "attention"
+                        ? "locale-dot--attention"
+                        : "locale-dot--empty";
+                    const fullLabel = `${languageName(locale)}${isPrimary ? "（基準）" : ""}・${status.label}`;
+                    const accessibleLabel = `${locale}${isPrimary ? " 基準" : ""}（${languageName(locale)}・${status.label}）`;
+                    return (
+                      <button
+                        key={locale}
+                        ref={(node) => { localeTabRefs.current[locale] = node; }}
+                        id={`language-panel-${locale}-tab`}
+                        type="button"
+                        role="tab"
+                        tabIndex={isSelected ? 0 : -1}
+                        aria-selected={isSelected}
+                        aria-controls={isSelected ? `language-panel-${locale}` : undefined}
+                        aria-label={accessibleLabel}
+                        title={fullLabel}
+                        className={`locale-pill${isSelected ? " is-selected" : ""}${status.tone === "complete" ? " is-filled" : ""}`}
+                        onClick={() => setActiveLocale(locale)}
+                        onKeyDown={(event) => handleLocaleTabKeyDown(event, index)}
+                      >
+                        <span className={`locale-dot ${dotClass}`} aria-hidden="true" />
+                        <span className="locale-pill__code">{locale}</span>
+                        {isPrimary && <span className="locale-pill__primary">基準</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {canConfigure && (
+                <Button variant="ghost" size="sm" {...WorkLocalesModal.intent} onClick={localesDialog.show}>
+                  <Globe size={14} aria-hidden="true" />
+                  {entrySettings.locales.length > 1 ? "対応言語" : "対応言語を追加"}
+                </Button>
               )}
             </div>
 
             <div className="entry-toolbar__view">
+              <DraftHistoryButtons history={history} disabled={busy} />
               <div className="entry-view-desktop">
                 <Segments
                   label="表示モード"
@@ -1298,7 +1135,7 @@ function WorkDashboard() {
                   <div className="labeled-grid">
                     {showChannelField && <>
                       <label className="labeled-grid__label" htmlFor="entry-channel">チャンネル</label>
-                      <Select id="entry-channel" value={channel} onChange={(event) => setChannel(event.target.value ? channelValue(event.target.value) : "")}><option value="">なし</option>{CHANGELOG_CHANNELS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</Select>
+                      <Select id="entry-channel" value={channel} onChange={(event) => updateEntry({ channel: event.target.value ? channelValue(event.target.value) : "" })}><option value="">なし</option>{CHANGELOG_CHANNELS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</Select>
                     </>}
                     {entrySettings.optionalFields.includes("platforms") && <>
                       <span className="labeled-grid__label labeled-grid__label--top" id="entry-platforms">対象</span>
@@ -1333,7 +1170,6 @@ function WorkDashboard() {
         </fieldset>
       </form>
   );
-  void rememberSettingsReturn;
 
   return <>
     {shortcuts.helpModal}
@@ -1346,7 +1182,7 @@ function WorkDashboard() {
             使い方
           </Link>
           {selectedOutput && (
-            <Button variant="secondary" aria-label="公開 URL" title="公開 URL" onClick={() => setPublicUrlOpen(true)}>
+            <Button variant="secondary" aria-label="公開 URL" title="公開 URL" onClick={publicUrlDialog.show}>
               <Globe size={16} aria-hidden="true" />
               公開 URL
             </Button>
@@ -1413,19 +1249,22 @@ function WorkDashboard() {
           <section className="panel panel--clip" aria-label={`${selectedWork.name}の更新履歴`} aria-busy={isDetailLoading || undefined} inert={isDetailLoading || undefined}>
             <EntryFilters
               filter={filter}
-              onChange={setFilter}
+              onChange={changeFilter}
               settings={outputSettings}
               missingCount={untranslated.length}
               total={entryCount}
               shown={visibleEntries.length}
               partial={hasMore || pageOffset > 0}
               queryRef={filterQueryRef}
-              developerMode={developerMode}
+              searchKey={searchKey}
+              showChannel={showChannel}
+              showPlatform={showPlatform}
+              onResetTypes={() => resetFilter({ hiddenUpdateTypes: [] })}
             />
             {visibleEntries.length === 0 ? (
               <div className="entry-filters__empty">
                 <p>該当なし</p>
-                <Button variant="ghost" size="sm" onClick={() => { setFilter(EMPTY_FILTER); filterQueryRef.current?.focus(); }}>絞り込みを解除</Button>
+                <Button variant="ghost" size="sm" onClick={() => resetFilter(EMPTY_FILTER)}>絞り込みを解除</Button>
               </div>
             ) : (
               <ol ref={shortcuts.listRef} className="entry-list entry-list--timeline">
@@ -1434,7 +1273,7 @@ function WorkDashboard() {
                   const missing = entry.missingLocales;
                   const isDraft = entry.status === "draft";
                   const scheduled = !isDraft && entry.publishedAt > now;
-                  const isOptimistic = optimisticIds.has(entry.id);
+                  const isOptimistic = optimisticIds.includes(entry.id);
                   const dotState = isDraft ? "empty" : scheduled ? "scheduled" : "active";
                   const statusLabel = isDraft ? "下書き" : scheduled ? "公開予約" : "公開中";
                   return (
@@ -1463,7 +1302,7 @@ function WorkDashboard() {
                             )}
                             <div className="entry-row__actions">
                               <Button size="sm" variant="ghost" disabled={isOptimistic}
-                                onClick={() => setShareEntry({ ...entry, initial: localization })}>告知画像</Button>
+                                {...ShareCardDialog.intent} onClick={() => setShareEntry({ ...entry, initial: localization })}>告知画像</Button>
                               {canUpdate && <IconButton label={`${entry.version}を編集`} disabled={isOptimistic} onClick={() => openEntry(entry)}><PencilSimple size={16} aria-hidden="true" /></IconButton>}
                               {canDelete && <IconButton label={`${entry.version}を削除`} disabled={isOptimistic} onClick={() => setDeletingEntry(entry)}><Trash size={16} aria-hidden="true" /></IconButton>}
                             </div>
@@ -1516,9 +1355,9 @@ function WorkDashboard() {
         )}
     </section>
     {isDesktopStudio && Boolean(editing) && (
-      <aside className="panel panel--clip chg-studio__pane" aria-label={editing === "new" ? "更新履歴を追加" : "更新履歴を編集"}>
+      <aside className="panel panel--clip chg-studio__pane" aria-label={editorTitle}>
         <div className="chg-studio__head">
-          <h2 className="chg-studio__title">{editing === "new" ? "更新履歴を追加" : "更新履歴を編集"}</h2>
+          <h2 className="chg-studio__title">{editorTitle}</h2>
           <IconButton label="エディタを閉じる" disabled={busy} onClick={closeEntryEditor}>
             <X size={16} aria-hidden="true" />
           </IconButton>
@@ -1539,7 +1378,7 @@ function WorkDashboard() {
         onClose={closeEntryEditor}
         size="lg"
         className="entry-modal"
-        title={editing === "new" ? "更新履歴を追加" : "更新履歴を編集"}
+        title={editorTitle}
         footer={entryEditorFooter}
       >
         {Boolean(editing) ? entryEditorForm : null}
@@ -1550,22 +1389,16 @@ function WorkDashboard() {
       publicUrl={selectedOutput ? selectedOutput.li1Url ?? selectedOutput.publicUrl : null}
       onClose={() => setShareEntry(null)} />}
 
-    <Modal
-      open={publicUrlOpen && Boolean(selectedOutput)}
-      onClose={() => setPublicUrlOpen(false)}
-      title="公開 URL"
-      footer={<Button variant="secondary" onClick={() => setPublicUrlOpen(false)}>閉じる</Button>}
-    >
+    <InfoModal secondary title="公開 URL" open={publicUrlDialog.open && Boolean(selectedOutput)} onClose={publicUrlDialog.onClose}>
       <div className="public-url-modal-stack">
         {publicLinks}
         {selectedOutput && li1ErrorNotice(selectedOutput)}
         {copyFailureNotice()}
       </div>
-    </Modal>
+    </InfoModal>
 
-    <WorkLocalesModal
-      open={localesModalOpen}
-      onClose={() => setLocalesModalOpen(false)}
+    {localesDialog.open && <WorkLocalesModal
+      {...localesDialog.props}
       circleId={selectedWork.circle.id}
       circleName={selectedWork.circle.name}
       workId={selectedWork.id}
@@ -1574,36 +1407,21 @@ function WorkDashboard() {
       canUpdate={selectedWork.permissions.includes("work.update") || canConfigure}
       onSaved={(nextSettings) => {
         setSavedLanguageSettings(nextSettings);
-        if (nextSettings.locales.length <= 1) setFilter(current => ({ ...current, untranslated: false }));
-        setEntrySettings((cur) => ({
-          ...cur,
-          primaryLocale: nextSettings.primaryLocale,
-          locales: [...nextSettings.locales],
-        }));
-        setLocalizationDrafts((cur) => (
-          cur[nextSettings.primaryLocale]
-            ? cur
-            : { ...cur, [nextSettings.primaryLocale]: { title: "", content: "" } }
-        ));
-        setActiveLocale((cur) => (
-          nextSettings.locales.includes(cur) ? cur : nextSettings.primaryLocale
-        ));
-        setOutputs((cur) => cur.map((o) => (
-          o.work.id === selectedWork.id
-            ? { ...o, settings: { ...o.settings, primaryLocale: nextSettings.primaryLocale, locales: [...nextSettings.locales] } }
-            : o
-        )));
-        setDetail((cur) => (
-          cur && cur.output.work.id === selectedWork.id
-            ? {
-                ...cur,
-                output: { ...cur.output, settings: { ...cur.output.settings, primaryLocale: nextSettings.primaryLocale, locales: [...nextSettings.locales] } },
-                entries: cur.entries.map(entry => ({ ...entry, missingLocales: missingLocales(nextSettings.locales, entry.localizations) })),
-              }
-            : cur
-        ));
+        if (nextSettings.locales.length <= 1) changeFilter({ untranslated: false });
+        const applyLocales = (settings: ChangelogSettings) => ({
+          ...settings, primaryLocale: nextSettings.primaryLocale, locales: [...nextSettings.locales],
+        });
+        const updateOutput = (output: ManagedOutput) => output.work.id === selectedWork.id
+          ? { ...output, settings: applyLocales(output.settings) } : output;
+        setEntrySettings(applyLocales);
+        setActiveLocale(locale => nextSettings.locales.includes(locale) ? locale : nextSettings.primaryLocale);
+        setOutputs(outputs => outputs.map(updateOutput));
+        setDetail(detail => detail?.output.work.id === selectedWork.id ? {
+          ...detail, output: updateOutput(detail.output),
+          entries: detail.entries.map(entry => ({ ...entry, missingLocales: missingLocales(nextSettings.locales, entry.localizations) })),
+        } : detail);
       }}
-    />
+    />}
 
     <Modal
       open={settingsOpen}
@@ -1698,7 +1516,7 @@ function WorkDashboard() {
             <dt className="labeled-grid__label">言語</dt>
             <dd className="language-summary">
               <span>{languageSummary}</span>
-              <Button variant="ghost" size="sm" onClick={() => { void languageSettingsHref; setLocalesModalOpen(true); }}>対応言語を変更</Button>
+              <Button variant="ghost" size="sm" {...WorkLocalesModal.intent} onClick={localesDialog.show}>対応言語を変更</Button>
             </dd>
           </dl>
         </fieldset>
@@ -1722,18 +1540,20 @@ function WorkDashboard() {
   </>;
 }
 
-function EntryFilters({ filter, onChange, settings, missingCount, total, shown, partial, queryRef, developerMode }: {
+function EntryFilters({ filter, onChange: update, settings, missingCount, total, shown, partial, queryRef, searchKey, showChannel, showPlatform, onResetTypes }: {
   missingCount: number;
   filter: EntryFilter;
-  onChange: (filter: EntryFilter) => void;
+  onChange: (patch: Partial<EntryFilter>, replace?: boolean) => void;
   settings: ChangelogSettings;
   total: number;
   shown: number;
   partial: boolean;
   queryRef: RefObject<HTMLInputElement | null>;
-  developerMode: boolean;
+  searchKey: string;
+  showChannel: boolean;
+  showPlatform: boolean;
+  onResetTypes: () => void;
 }) {
-  const update = (patch: Partial<EntryFilter>) => onChange({ ...filter, ...patch });
   return <details className="entry-filter-panel">
     <summary title="絞り込み">
       <span className="entry-filter-panel__title">
@@ -1754,7 +1574,7 @@ function EntryFilters({ filter, onChange, settings, missingCount, total, shown, 
     <div className="entry-filters" role="search" aria-label="更新履歴の絞り込み">
       <div className="inline-search entry-filters__search">
         <MagnifyingGlass size={16} aria-hidden="true" />
-        <input ref={queryRef} className="input" type="search" value={filter.query} onChange={(event) => update({ query: event.target.value })} placeholder="バージョン・タイトル・本文" aria-label="キーワードで絞り込み" />
+        <input ref={queryRef} className="input" type="search" key={searchKey} defaultValue={filter.query} onChange={(event) => update({ query: event.target.value }, true)} placeholder="バージョン・タイトル・本文" aria-label="キーワードで絞り込み" />
       </div>
       {settings.updateTypes.length > 0 && (
         <div className="entry-type-filters" role="group" aria-label="更新種別の絞り込み">
@@ -1791,49 +1611,31 @@ function EntryFilters({ filter, onChange, settings, missingCount, total, shown, 
               className="type-filter-chip type-filter-chip__reset"
               aria-label="すべての更新種別を表示"
               title="すべての更新種別を表示"
-              onClick={() => { update({ hiddenUpdateTypes: [] }); queryRef.current?.focus(); }}
+              onClick={onResetTypes}
             >
               すべて
             </button>
           )}
         </div>
       )}
-      {developerMode && settings.optionalFields.includes("channel") && (
-        <div className="inline-select">
-          <GitBranch size={15} className="inline-select__icon" aria-hidden="true" />
-          <select value={filter.channel} onChange={(event) => update({ channel: event.target.value })} aria-label="チャンネル">
-            <option value="">すべてのチャンネル</option>
-            {CHANGELOG_CHANNELS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-          </select>
-          <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-        </div>
-      )}
-      {settings.optionalFields.includes("platforms") && (
-        <div className="inline-select">
-          <Desktop size={15} className="inline-select__icon" aria-hidden="true" />
-          <select value={filter.platform} onChange={(event) => update({ platform: event.target.value })} aria-label="対象プラットフォーム">
-            <option value="">すべての対象</option>
-            {CHANGELOG_PLATFORMS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-          </select>
-          <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-        </div>
-      )}
-      <div className="inline-select">
-        <Funnel size={15} className="inline-select__icon" aria-hidden="true" />
-        <select value={filter.state} onChange={(event) => update({ state: event.target.value === "draft" || event.target.value === "published" || event.target.value === "scheduled" ? event.target.value : "" })} aria-label="状態">
-          <option value="">すべての状態</option>
-          <option value="published">公開中</option>
-          <option value="scheduled">公開予約</option>
-          <option value="draft">下書き</option>
-        </select>
-        <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-      </div>
+      {([
+        { key: "channel", visible: showChannel, icon: GitBranch, label: "チャンネル", all: "すべてのチャンネル", options: CHANGELOG_CHANNELS },
+        { key: "platform", visible: showPlatform, icon: Desktop, label: "対象プラットフォーム", all: "すべての対象", options: CHANGELOG_PLATFORMS },
+        { key: "state", visible: true, icon: Funnel, label: "状態", all: "すべての状態", options: [
+          { value: "published", label: "公開中" }, { value: "scheduled", label: "公開予約" }, { value: "draft", label: "下書き" },
+        ] },
+      ] as const).map(({ key, visible, icon: Icon, label, all, options }) => visible && (
+        <InlineSelect key={key} icon={Icon} label={label} value={filter[key]}
+          onChange={({ target: { value } }) => update({ [key]: key === "state" && !options.some(item => item.value === value) ? "" : value })}>
+          <option value="">{all}</option>
+          {options.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
+        </InlineSelect>
+      ))}
     </div>
   </details>;
 }
 
-type Work = ReturnType<typeof dashboardSelection<SessionWork>>["works"][number];
-type SessionWork = ReturnType<typeof useSession>["snapshot"]["circles"][number]["works"][number];
+type Work = ReturnType<typeof useSession>["selection"]["works"][number];
 
 function WorkList({ works, onSelect }: { works: Work[]; onSelect: (workId: string) => Promise<void> }) {
   const page = useWorkPage(works);

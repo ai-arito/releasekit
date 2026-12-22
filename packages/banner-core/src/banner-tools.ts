@@ -18,14 +18,13 @@ import {
   listWorks,
   normalizeLocale,
   updateBanner,
-  type BannerMediaInput,
 } from "./banners";
 import { BannerApiError } from "./http";
 import { getNote, NOTE_BODY_MAX_LENGTH, saveNote } from "./notes";
 import type { BannerAuthorizationContext, BannerRuntime } from "./runtime";
 
 const mediaInputSchema = z.object({
-  fileName: z.string().trim().min(1).max(255).describe("元のファイル名"),
+  fileName: z.string().describe("元のファイル名"),
   contentType: z.enum([
     "image/avif", "image/gif", "image/jpeg", "image/png", "image/webp", "video/mp4", "video/webm",
   ]).describe("画像または動画のContent-Type"),
@@ -34,27 +33,27 @@ const mediaInputSchema = z.object({
     .describe("画像または動画ファイルのBase64データ"),
 }).strict();
 
+const localeSchema = z.string().trim().min(1).max(63).describe("BCP 47形式の言語コード");
 const linkedVariantSchema = z.object({
-  locale: z.string().trim().min(1).max(63).describe("BCP 47形式の言語コード"),
+  locale: localeSchema,
   useDefaultContent: z.literal(true).describe("基準言語の表示内容へ連動します"),
 }).strict();
 
+const localizedFields = {
+  locale: localeSchema,
+  useDefaultContent: z.literal(false).describe("この言語固有の表示内容を使用します"),
+  destinationUrl: z.string().trim().min(1).max(2_048).describe("この言語での遷移先URL"),
+};
+
 const createVariantSchema = z.discriminatedUnion("useDefaultContent", [
   linkedVariantSchema,
-  z.object({
-    locale: z.string().trim().min(1).max(63).describe("BCP 47形式の言語コード"),
-    useDefaultContent: z.literal(false).describe("この言語固有の表示内容を使用します"),
-    destinationUrl: z.string().trim().min(1).max(2_048).describe("この言語での遷移先URL"),
-    media: mediaInputSchema,
-  }).strict(),
+  z.object({ ...localizedFields, media: mediaInputSchema }).strict(),
 ]);
 
 const updateVariantSchema = z.discriminatedUnion("useDefaultContent", [
   linkedVariantSchema,
   z.object({
-    locale: z.string().trim().min(1).max(63).describe("BCP 47形式の言語コード"),
-    useDefaultContent: z.literal(false).describe("この言語固有の表示内容を使用します"),
-    destinationUrl: z.string().trim().min(1).max(2_048).describe("この言語での遷移先URL"),
+    ...localizedFields,
     media: mediaInputSchema.optional().describe("差し替える画像または動画。既存言語で変更しない場合は省略します"),
   }).strict(),
 ]);
@@ -67,6 +66,7 @@ const nameDescription = `管理名（${BANNER_NAME_MAX_LENGTH}文字以内・1�
 const pausedDescription = "trueで一時停止します。表示期間に関係なく、公開JSONと公開メディアURLに出なくなります。falseで再開します";
 
 const createDisplayFields = {
+  variants: z.array(createVariantSchema).min(1).max(100).describe("言語別の表示内容"),
   name: z.string().max(BANNER_NAME_MAX_LENGTH).optional().describe(`${nameDescription}。省略すると未設定です`),
   paused: z.boolean().optional().describe(`${pausedDescription}。省略するとfalse（公開）で作成します`),
   priority: z.number().int().min(0).max(9_999).describe("表示順。小さい値から表示します"),
@@ -85,13 +85,11 @@ export const BANNER_TOOL_INPUT_SCHEMAS = {
   }).strict(),
   create_banner: z.object({
     workId: z.uuid().describe("バナーを登録する作品ID"),
-    variants: z.array(createVariantSchema).min(1).max(100).describe("言語別の表示内容"),
     ...createDisplayFields,
   }).strict(),
   create_circle_banner: z.object({
     circleId: z.uuid().describe("共通バナーを登録するサークルID"),
     excludedWorkIds: z.array(z.uuid()).max(1000).optional().describe("配信しない作品ID。同じサークルの作品を指定。省略すると全作品が対象で、新規作品も対象になります"),
-    variants: z.array(createVariantSchema).min(1).max(100).describe("言語別の表示内容"),
     ...createDisplayFields,
   }).strict(),
   update_banner: z.object({
@@ -123,7 +121,7 @@ export const BANNER_TOOL_INPUT_SCHEMAS = {
   }).strict(),
   get_public_url: z.object({
     workId: z.uuid().describe("作品ID"),
-    locale: z.string().trim().min(1).max(63).describe("BCP 47形式の言語コード"),
+    locale: localeSchema,
   }).strict(),
   get_note: z.object({
     circleId: z.uuid().describe("サークルID"),
@@ -168,12 +166,23 @@ function parseInput<T>(schema: z.ZodType<T>, input: unknown): T {
   return parsed.data;
 }
 
-function decodeMedia(value: z.infer<typeof mediaInputSchema>): BannerMediaInput {
+function decodeVariant(variant: z.infer<typeof updateVariantSchema>) {
+  if (variant.useDefaultContent) return variant;
+  const media = variant.media;
   return {
-    bytes: Buffer.from(value.dataBase64, "base64"),
-    contentType: value.contentType,
-    fileName: value.fileName,
+    ...variant,
+    media: media && {
+      bytes: Buffer.from(media.dataBase64, "base64"),
+      contentType: media.contentType,
+      fileName: media.fileName,
+    },
   };
+}
+
+function noteTarget({ workId, circleId }: { workId?: string; circleId: string }) {
+  return workId === undefined
+    ? { scope: "circle" as const, circleId }
+    : { scope: "work" as const, circleId, workId };
 }
 
 function timestamp(value: string | null | undefined): number | null | undefined {
@@ -203,87 +212,46 @@ export async function executeBannerTool(
     const input = parseInput(BANNER_TOOL_INPUT_SCHEMAS.list_circle_banners, rawInput);
     return listCircleBanners(runtime, authorization, input.circleId);
   }
-  if (name === "create_banner") {
-    const input = parseInput(BANNER_TOOL_INPUT_SCHEMAS.create_banner, rawInput);
-    return createWorkBanner(runtime, authorization, {
-      workId: input.workId,
+  if (name === "create_banner" || name === "create_circle_banner") {
+    const input = name === "create_banner"
+      ? parseInput(BANNER_TOOL_INPUT_SCHEMAS.create_banner, rawInput)
+      : parseInput(BANNER_TOOL_INPUT_SCHEMAS.create_circle_banner, rawInput);
+    const fields = {
       name: input.name ?? null,
       paused: input.paused ?? false,
-      variants: input.variants.map((variant) => (
-        variant.useDefaultContent
-          ? variant
-          : {
-              locale: variant.locale,
-              useDefaultContent: false,
-              destinationUrl: variant.destinationUrl,
-              media: decodeMedia(variant.media),
-            }
-      )),
+      variants: input.variants.map(decodeVariant),
       priority: input.priority,
       startsAt: timestamp(input.startsAt) ?? null,
       endsAt: timestamp(input.endsAt) ?? null,
-    });
-  }
-  if (name === "create_circle_banner") {
-    const input = parseInput(BANNER_TOOL_INPUT_SCHEMAS.create_circle_banner, rawInput);
-    return createCircleBanner(runtime, authorization, {
-      circleId: input.circleId,
-      excludedWorkIds: input.excludedWorkIds,
-      name: input.name ?? null,
-      paused: input.paused ?? false,
-      variants: input.variants.map((variant) => (
-        variant.useDefaultContent
-          ? variant
-          : {
-              locale: variant.locale,
-              useDefaultContent: false,
-              destinationUrl: variant.destinationUrl,
-              media: decodeMedia(variant.media),
-            }
-      )),
-      priority: input.priority,
-      startsAt: timestamp(input.startsAt) ?? null,
-      endsAt: timestamp(input.endsAt) ?? null,
-    });
+    };
+    return "workId" in input
+      ? createWorkBanner(runtime, authorization, { workId: input.workId, ...fields })
+      : createCircleBanner(runtime, authorization, {
+          circleId: input.circleId,
+          excludedWorkIds: input.excludedWorkIds,
+          ...fields,
+        });
   }
   if (name === "update_banner") {
     const input = parseInput(BANNER_TOOL_INPUT_SCHEMAS.update_banner, rawInput);
     return updateBanner(runtime, authorization, {
-      bannerId: input.bannerId,
-      excludedWorkIds: input.excludedWorkIds,
-      expectedUpdatedAt: input.expectedUpdatedAt,
-      variants: input.variants?.map((variant) => (
-        variant.useDefaultContent
-          ? variant
-          : {
-              locale: variant.locale,
-              useDefaultContent: false,
-              destinationUrl: variant.destinationUrl,
-              media: variant.media ? decodeMedia(variant.media) : undefined,
-            }
-      )),
-      name: input.name,
-      paused: input.paused,
-      priority: input.priority,
+      ...input,
+      variants: input.variants?.map(decodeVariant),
       startsAt: timestamp(input.startsAt),
       endsAt: timestamp(input.endsAt),
     });
   }
   if (name === "delete_banner") {
     const input = parseInput(BANNER_TOOL_INPUT_SCHEMAS.delete_banner, rawInput);
-    return deleteBanner(runtime, authorization, { bannerId: input.bannerId, expectedUpdatedAt: input.expectedUpdatedAt });
+    return deleteBanner(runtime, authorization, input);
   }
   if (name === "get_note") {
     const input = parseInput(BANNER_TOOL_INPUT_SCHEMAS.get_note, rawInput);
-    return getNote(runtime, authorization, input.workId === undefined
-      ? { scope: "circle", circleId: input.circleId }
-      : { scope: "work", circleId: input.circleId, workId: input.workId });
+    return getNote(runtime, authorization, noteTarget(input));
   }
   if (name === "update_note") {
     const input = parseInput(BANNER_TOOL_INPUT_SCHEMAS.update_note, rawInput);
-    return saveNote(runtime, authorization, input.workId === undefined
-      ? { scope: "circle", circleId: input.circleId }
-      : { scope: "work", circleId: input.circleId, workId: input.workId }, {
+    return saveNote(runtime, authorization, noteTarget(input), {
       body: input.body,
       expectedUpdatedAt: input.expectedUpdatedAt,
     });

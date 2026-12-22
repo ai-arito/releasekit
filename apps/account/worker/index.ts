@@ -1,89 +1,55 @@
+import { isAllowedOAuthRedirectUri } from "./core/oauth-redirect";
 import { isPublicUninstrumentedRequest } from "./core/request-telemetry";
 import { recordOAuthTokenFailure } from "./core/oauth-token-diagnostics";
 import { ACCOUNT_ORIGIN } from "../shared/services";
 import { getOAuthApi, OAuthProvider, type OAuthProviderOptions } from "@cloudflare/workers-oauth-provider";
 import * as Sentry from "@sentry/cloudflare";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { getPath } from "hono/utils/url";
 import { bodyLimit } from "hono/body-limit";
 import { IMAGE_INPUT_MAX_BYTES, isImageUploadRequest } from "../shared/media";
-import { ApiError, errorResponse, readThemeCookie, requireSameOrigin } from "./core/http";
+import { ApiError, errorResponse, matchesETag, readThemeCookie, requireSameOrigin } from "./core/http";
 import {
   enforceBindingRateLimit,
   positiveIntegerEnv,
-  purgeExpiredApiMcpUsage,
-  purgeExpiredAuditLogs,
-  purgeExpiredDailyBudgets,
   requestNetworkKey,
   reserveDailyBudget,
 } from "./core/db";
 import { ACCOUNT_MCP_SCOPES, isAccountMcpScope, type AccountMcpScope } from "../shared/mcp-scopes";
 import { THEME_COLORS, type Theme } from "../shared/theme";
-import {
-  deletePendingMedia as deletePendingBannerMedia,
-  drainLegacyBannerCacheMutations,
-  queueLegacyWorkLanguagePurges,
-  reconcileWorkLanguageCacheReceipts,
-} from "@service-arito/banner-core/worker";
 import { hasSensitiveQueryParam, redactSensitivePath, sanitizeSentryBreadcrumb, sanitizeSentryEvent, CLIP_DSN, CLIP_TELEMETRY, TRACKING_ORIGIN } from "../shared/tracking";
-import { purgeExpiredDeletionRequests } from "./core/deletion";
-import { purgeExpiredIntegrationAccess } from "./core/integration-access";
-import { purgeExpiredInternalSsoCodes } from "./core/internal-sso";
-import { purgeExpiredEmailVerificationChallenges } from "./core/email-verification";
-import { purgeExpiredEmailLoginLinks, purgeExpiredTemporaryData } from "./core/temporary-data";
-import {
-  purgeDeliveredServiceDeletionNotifications,
-  retryServiceDeletionNotifications,
-} from "./core/service-deletion-notifications";
-import { purgeExpiredIntentNavigationRequests } from "./core/intent-navigation";
-import { now } from "./core/crypto";
-import { retryWorkLanguageSynchronization } from "./core/work-language-sync";
-import { handleRegistrationEmailQueue, type EmailQueueJob } from "./core/registration-email-queue";
-import { handleBotInboundEmail } from "./core/bot-mail";
-import { cleanupMcpSessions } from "./mcp/account-mcp-store";
-import { AccountMcpApiHandler, type AccountMcpGrantProps } from "./mcp/account-mcp";
-import accountRoutes from "./routes/account";
-import authRoutes from "./routes/auth";
-import bannerRoutes from "./routes/banner";
-import circleRoutes from "./routes/circles";
-import clipRoutes from "./routes/clip";
-import integrationRoutes from "./routes/integrations";
-import integrationAccessRoutes from "./routes/integration-access";
-import invitationRoutes from "./routes/invitations";
-import li1Routes from "./routes/li1";
-import logsetRoutes from "./routes/logset";
-import navigationRoutes from "./routes/navigation";
-import sharedAccountRoutes from "./routes/shared-account";
-import ssoRoutes from "./routes/sso";
+import type { EmailQueueJob } from "./core/registration-email-queue";
+import { WorkerEntrypoint } from "cloudflare:workers";
+import type { AccountMcpGrantProps } from "./mcp/account-mcp";
 import type { AppEnv, Bindings } from "./types";
 
-export { Li1InternalApi } from "./internal/li1";
-export { BannerInternalApi } from "./internal/banner";
-export { LogsetInternalApi } from "./internal/logset";
-export { ClipInternalApi } from "./internal/clip";
+export class BannerInternalApi extends WorkerEntrypoint<Bindings> {
+  override async fetch(request: Request): Promise<Response> {
+    const { handleBannerInternalRequest } = await import("./internal/banner");
+    return handleBannerInternalRequest(this.env, request, (operation) => this.ctx.waitUntil(operation));
+  }
+}
 
-const SERVICE_DELETION_NOTIFICATION_CRON = "*/10 * * * *";
+const SERVICE_DELETION_NOTIFICATION_CRON = "*/30 * * * *";
 
-const app = new Hono<AppEnv>();
+const common = new Hono<AppEnv>();
 
-app.use("*", async (c, next) => {
+common.use("*", async (c, next) => {
   const requestId = c.req.header("X-Request-Id") ?? crypto.randomUUID();
   c.set("requestId", requestId);
   await next();
   c.header("X-Request-Id", requestId);
 });
 
-const apiBodyLimit = bodyLimit({
-  maxSize: 1 * 1024 * 1024,
-  onError: (_c) => {
-    throw new ApiError(413, "PAYLOAD_TOO_LARGE", "リクエストのサイズが上限を超えています。");
-  },
-});
-const imageBodyLimit = bodyLimit({
-  maxSize: IMAGE_INPUT_MAX_BYTES,
-  onError: (_c) => {
-    throw new ApiError(413, "PAYLOAD_TOO_LARGE", "画像は10MB以下にしてください。");
-  },
-});
+function requestLimit(maxSize: number, message = "リクエストのサイズが上限を超えています。", code = "PAYLOAD_TOO_LARGE") {
+  return bodyLimit({
+    maxSize,
+    onError: () => { throw new ApiError(413, code, message); },
+  });
+}
+
+const apiBodyLimit = requestLimit(1024 * 1024);
+const imageBodyLimit = requestLimit(IMAGE_INPUT_MAX_BYTES, "画像は10MB以下にしてください。");
 const bannerMediaBodyLimit = bodyLimit({
   maxSize: 6 * 1024 * 1024,
   onError: (c) => {
@@ -95,18 +61,9 @@ const bannerMediaBodyLimit = bodyLimit({
     );
   },
 });
-const clipDifBodyLimit = bodyLimit({
-  maxSize: 51 * 1024 * 1024,
-  onError: (_c) => {
-    throw new ApiError(413, "DEBUG_FILE_TOO_LARGE", "デバッグシンボルは 50MiB 以下にしてください。");
-  },
-});
-const clipSourceMapBodyLimit = bodyLimit({
-  maxSize: 20 * 1024 * 1024,
-  onError: (_c) => {
-    throw new ApiError(413, "PAYLOAD_TOO_LARGE", "Source Map のサイズが上限（20MiB）を超えています。");
-  },
-});
+const clipDifBodyLimit = requestLimit(51 * 1024 * 1024, "デバッグシンボルは 50MiB 以下にしてください。", "DEBUG_FILE_TOO_LARGE");
+const clipSourceMapBodyLimit = requestLimit(20 * 1024 * 1024, "Source Map のサイズが上限（20MiB）を超えています。");
+
 function isBannerMediaUploadRequest(method: string, pathname: string): boolean {
   if (method === "POST") {
     return pathname === "/api/v1/banner/banners"
@@ -123,7 +80,7 @@ function isClipDifUploadRequest(method: string, pathname: string): boolean {
 function isClipSourceMapUploadRequest(method: string, pathname: string): boolean {
   return method === "POST" && /^\/api\/v1\/clip\/projects\/[^/]+\/symbols\/sourcemap$/u.test(pathname);
 }
-app.use("/api/*", (c, next) => isImageUploadRequest(c.req.method, c.req.path)
+common.use("/api/*", (c, next) => isImageUploadRequest(c.req.method, c.req.path)
   ? imageBodyLimit(c, next)
   : isBannerMediaUploadRequest(c.req.method, c.req.path)
     ? bannerMediaBodyLimit(c, next)
@@ -132,43 +89,16 @@ app.use("/api/*", (c, next) => isImageUploadRequest(c.req.method, c.req.path)
       : isClipSourceMapUploadRequest(c.req.method, c.req.path)
         ? clipSourceMapBodyLimit(c, next)
         : apiBodyLimit(c, next));
-app.use("/integration/v1/token", bodyLimit({
-  maxSize: 16 * 1024,
-  onError: (_c) => {
-    throw new ApiError(413, "PAYLOAD_TOO_LARGE", "リクエストのサイズが上限を超えています。");
-  },
-}));
-app.use("/integration/v1/tools/call", bodyLimit({
-  maxSize: 15 * 1024 * 1024,
-  onError: (_c) => {
-    throw new ApiError(413, "PAYLOAD_TOO_LARGE", "リクエストのサイズが上限を超えています。");
-  },
-}));
-const SSO_TOKEN_PATH = "/api/v1/sso/token";
-app.use("/api/*", (c, next) => c.req.path === SSO_TOKEN_PATH
-  ? next()
-  : requireSameOrigin(c, next));
+common.use("/integration/v1/token", requestLimit(16 * 1024));
+common.use("/integration/v1/tools/call", requestLimit(15 * 1024 * 1024));
+common.use("/api/*", requireSameOrigin);
 
 const healthPayload = { status: "ok", service: "releasekit" };
-app.get("/api/health", (c) => c.json(healthPayload));
-app.route("/api/v1/auth", authRoutes);
-app.route("/api/v1", sharedAccountRoutes);
-app.route("/api/v1/account", accountRoutes);
-app.route("/api/v1/circles", circleRoutes);
-app.route("/api/v1/invitations", invitationRoutes);
-app.route("/api/v1/banner", bannerRoutes);
-app.route("/api/v1/clip", clipRoutes);
-app.route("/api/v1/li1", li1Routes);
-app.route("/api/v1/logset", logsetRoutes);
-app.route("/api/v1/navigation", navigationRoutes);
-app.route("/api/v1/integrations", integrationRoutes);
-app.route("/integration/v1", integrationAccessRoutes);
-app.route("/api/v1/sso", ssoRoutes);
+common.get("/api/health", (c) => c.json(healthPayload));
+common.get("/.well-known/openid-configuration", (c) => c.text("Not Found", 404));
+common.get("/favicon.ico", (c) => c.redirect("/favicon.png", 308));
 
-app.get("/.well-known/openid-configuration", (c) => c.text("Not Found", 404));
-app.get("/favicon.ico", (c) => c.redirect("/favicon.png", 308));
-
-app.notFound(async (c) => {
+async function notFound(c: Context<AppEnv>) {
   if (c.req.path.startsWith("/api/")) {
     return c.json({
       error: {
@@ -180,11 +110,8 @@ app.notFound(async (c) => {
   }
   const assetUrl = new URL(c.req.url);
   if (assetUrl.pathname === "/.well-known/security.txt") assetUrl.pathname = "/security.txt";
-  let asset = await c.env.ASSETS.fetch(new Request(assetUrl, c.req.raw));
-  if (asset.status === 404 && isSpaPageRequest(c.req.method, c.req.path)) {
-    assetUrl.pathname = "/";
-    asset = await c.env.ASSETS.fetch(new Request(assetUrl, c.req.raw));
-  }
+  if (isSpaPageRequest(c.req.method, c.req.path)) return spaResponse(c, assetUrl.origin);
+  const asset = await c.env.ASSETS.fetch(new Request(assetUrl, c.req.raw));
   const headers = new Headers(asset.headers);
   headers.set("Cache-Control", staticAssetCacheControl(c.req.path, asset));
   // Assets answer text/markdown and text/plain without a charset, and browsers then read the Japanese text as Latin-1.
@@ -197,7 +124,43 @@ app.notFound(async (c) => {
   });
   if (!response.headers.get("Content-Type")?.toLowerCase().includes("text/html")) return response;
   return renderThemedHtml(response, readThemeCookie(c));
-});
+}
+
+type StaticBody = { body: string; headers: Headers };
+const pages = new Map<Theme | null, StaticBody>();
+let shell: StaticBody | undefined;
+
+async function spaResponse(c: Context<AppEnv>, origin: string): Promise<Response> {
+  const theme = readThemeCookie(c);
+  let page = pages.get(theme);
+  if (!page) {
+    let source = shell;
+    if (!source) {
+      const asset = await c.env.ASSETS.fetch(origin + "/");
+      if (asset.status !== 200 || !asset.headers.get("Content-Type")?.includes("text/html")) return asset;
+      const headers = new Headers(asset.headers);
+      headers.set("Cache-Control", "private, no-cache");
+      headers.append("Vary", "Cookie");
+      headers.set("Content-Type", "text/html; charset=utf-8");
+      headers.delete("Content-Length");
+      source = { body: await asset.text(), headers };
+      if (!import.meta.env.DEV && !headers.has("Set-Cookie")
+        && (headers.has("ETag") || c.env.CF_VERSION_METADATA?.id)) shell = source;
+    }
+    const rendered = renderThemedHtml(new Response(source.body, { headers: source.headers }), theme);
+    page = { body: await rendered.text(), headers: rendered.headers };
+    if (source === shell) {
+      const version = c.env.CF_VERSION_METADATA?.id || source.headers.get("ETag")!.replace(/^(?:W\/)?"|"$/gu, "");
+      page.headers.set("ETag", `"${version}-${theme ?? "default"}"`);
+      pages.set(theme, page);
+    }
+  }
+  const etag = page.headers.get("ETag");
+  if (etag && matchesETag(c.req.header("If-None-Match"), etag)) {
+    return new Response(null, { status: 304, headers: page.headers });
+  }
+  return new Response(c.req.method === "HEAD" ? null : page.body, { headers: page.headers });
+}
 
 function isSpaPageRequest(method: string, path: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
@@ -207,7 +170,7 @@ function isSpaPageRequest(method: string, path: string): boolean {
   } catch {
     return false;
   }
-  if (decodedPath === "/assets" || decodedPath.startsWith("/assets/")) return false;
+  if (decodedPath === "/index" || decodedPath === "/assets" || decodedPath.startsWith("/assets/")) return false;
   return !decodedPath.includes(".");
 }
 
@@ -241,10 +204,47 @@ function renderThemedHtml(response: Response, cookieTheme: Theme | null): Respon
     .transform(response);
 }
 
-app.onError((error, c) => errorResponse(c, error));
+function createApp() {
+  const app = new Hono<AppEnv>();
+  app.route("/", common);
+  app.notFound(notFound);
+  app.onError((error, c) => errorResponse(c, error));
+  return app;
+}
+
+function lazyRoute(prefix: string, load: () => Promise<{ default: Hono<AppEnv> }>) {
+  let cached: Promise<Hono<AppEnv>> | undefined;
+  async function mount() {
+    const app = createApp();
+    if (prefix === "/api/v1/account" || prefix === "/api/v1/navigation") {
+      app.route("/api/v1", (await import("./routes/shared-account")).default);
+    }
+    app.route(prefix, (await load()).default);
+    return app;
+  }
+  return { prefix, get: () => cached ??= mount() };
+}
+
+const publicApp = createApp();
+const routes = [
+  lazyRoute("/api/v1/auth", () => import("./routes/auth")),
+  lazyRoute("/api/v1/account", () => import("./routes/account")),
+  lazyRoute("/api/v1/circles", () => import("./routes/circles")),
+  lazyRoute("/api/v1/invitations", () => import("./routes/invitations")),
+  lazyRoute("/api/v1/banner", () => import("./routes/banner")),
+  lazyRoute("/api/v1/clip", () => import("./routes/clip")),
+  lazyRoute("/api/v1/li1", () => import("./routes/li1")),
+  lazyRoute("/api/v1/logset", () => import("./routes/logset")),
+  lazyRoute("/api/v1/navigation", () => import("./routes/navigation")),
+  lazyRoute("/api/v1/integrations", () => import("./routes/integrations")),
+  lazyRoute("/integration/v1", () => import("./routes/integration-access")),
+];
 
 const applicationHandler: ExportedHandler<Bindings> = {
-  fetch(request, env, ctx) {
+  async fetch(request, env, ctx) {
+    const path = getPath(request);
+    const route = routes.find(({ prefix }) => path === prefix || path.startsWith(prefix + "/"));
+    const app = route ? await route.get() : publicApp;
     return app.fetch(request, env, ctx);
   },
 };
@@ -271,6 +271,28 @@ function downscopeMcpTokenProps(
   };
 }
 
+class AccountMcpApiHandler extends WorkerEntrypoint<Bindings, AccountMcpGrantProps> {
+  override async fetch(request: Request): Promise<Response> {
+    const props = this.ctx.props;
+    const { requireActiveUser } = await import("./core/auth");
+    try { await requireActiveUser(this.env.DB, props.userId); }
+    catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      return Response.json({ error: error.code }, { status: error.status, headers: { "Cache-Control": "no-store" } });
+    }
+    const { createAccountMcpHttpHandler } = await import("./mcp/account-mcp");
+    const handler = createAccountMcpHttpHandler(this.env, props, this.ctx);
+    return handler.fetch(request, {
+      authInfo: {
+        token: "validated-by-workers-oauth-provider",
+        clientId: props.clientId,
+        scopes: props.scopes,
+        resource: new URL("/mcp", ACCOUNT_ORIGIN),
+      },
+    });
+  }
+}
+
 const oauthProviderOptions = {
   apiRoute: "/mcp",
   apiHandler: AccountMcpApiHandler,
@@ -287,6 +309,16 @@ const oauthProviderOptions = {
   },
   clientIdMetadataDocumentEnabled: true,
   clientRegistrationEndpoint: "/oauth/register",
+  clientRegistrationCallback({ clientMetadata }) {
+    const redirects = clientMetadata.redirect_uris;
+    if (Array.isArray(redirects) && redirects.some(uri => typeof uri !== "string" || !isAllowedOAuthRedirectUri(uri))) {
+      return {
+        code: "invalid_client_metadata",
+        description: "Plaintext HTTP redirect_uri is only allowed for loopback hosts (localhost, 127.0.0.1, [::1]).",
+        status: 400,
+      };
+    }
+  },
   allowPlainPKCE: false,
   allowImplicitFlow: false,
   accessTokenTTL: 24 * 60 * 60,
@@ -307,6 +339,13 @@ function sentrySecurityReportEndpoint(dsnValue: string): string | null {
   return endpoint.toString();
 }
 const cspReportEndpoint = sentrySecurityReportEndpoint(CLIP_DSN);
+
+const reportToHeaderValue = JSON.stringify({
+  group: CSP_REPORT_GROUP,
+  max_age: 604800,
+  endpoints: [{ url: cspReportEndpoint }],
+  include_subdomains: false,
+});
 
 const baseContentSecurityPolicyDirectives = [
   "default-src 'self'",
@@ -375,12 +414,7 @@ export function applySecurityHeaders(
   );
   if (allowCspReporting && cspReportEndpoint) {
     secured.headers.set("Reporting-Endpoints", `${CSP_REPORT_GROUP}="${cspReportEndpoint}"`);
-    secured.headers.append("Report-To", JSON.stringify({
-      group: CSP_REPORT_GROUP,
-      max_age: 604800,
-      endpoints: [{ url: cspReportEndpoint }],
-      include_subdomains: false,
-    }));
+    secured.headers.append("Report-To", reportToHeaderValue);
   }
   secured.headers.set("Cross-Origin-Opener-Policy", "same-origin");
   secured.headers.set("Cross-Origin-Resource-Policy", "same-site");
@@ -409,8 +443,7 @@ function isLocalRequest(url: URL): boolean {
   return url.hostname === "localhost" || url.hostname === "127.0.0.1";
 }
 
-function requireHttps(request: Request, requestId: string): Response | null {
-  const url = new URL(request.url);
+function requireHttps(request: Request, requestId: string, url: URL): Response | null {
   if (url.protocol === "https:" || isLocalRequest(url)) return null;
   if (request.method === "GET" || request.method === "HEAD") {
     url.protocol = "https:";
@@ -425,9 +458,8 @@ function requireHttps(request: Request, requestId: string): Response | null {
   }, { status: 400 });
 }
 
-function providerBodyLimit(request: Request): number | null {
+function providerBodyLimit(request: Request, path: string): number | null {
   if (request.method !== "POST") return null;
-  const path = new URL(request.url).pathname;
   if (path === "/oauth/token") return 16 * 1024;
   if (path === "/oauth/register") return 64 * 1024;
   return null;
@@ -436,8 +468,9 @@ function providerBodyLimit(request: Request): number | null {
 async function boundedProviderRequest(
   request: Request,
   requestId: string,
+  path: string,
 ): Promise<Request | Response> {
-  const limit = providerBodyLimit(request);
+  const limit = providerBodyLimit(request, path);
   if (limit === null || request.body === null) return request;
   const declaredLength = request.headers.get("Content-Length");
   if (declaredLength !== null) {
@@ -477,10 +510,7 @@ function isOAuthMetadataPath(pathname: string): boolean {
     || pathname === "/.well-known/oauth-protected-resource/mcp";
 }
 
-function oauthMetadataCacheKey(request: Request): Request {
-  const url = new URL(request.url);
-  return new Request(`${url.origin}${url.pathname}`, { method: "GET" });
-}
+const metadata = new Map<string, StaticBody>();
 
 function normalizeOAuthMetadataHeaders(headers: Headers): void {
   headers.set("Access-Control-Allow-Origin", "*");
@@ -500,8 +530,9 @@ async function limitClientRegistration(
   request: Request,
   env: Bindings,
   requestId: string,
+  path: string,
 ): Promise<Response | null> {
-  if (request.method !== "POST" || new URL(request.url).pathname !== "/oauth/register") return null;
+  if (request.method !== "POST" || path !== "/oauth/register") return null;
   try {
     await enforceBindingRateLimit(
       env.OAUTH_REGISTER_IP_LIMITER,
@@ -528,8 +559,9 @@ async function limitOAuthToken(
   request: Request,
   env: Bindings,
   requestId: string,
+  path: string,
 ): Promise<Response | null> {
-  if (request.method !== "POST" || new URL(request.url).pathname !== "/oauth/token") return null;
+  if (request.method !== "POST" || path !== "/oauth/token") return null;
   try {
     await enforceBindingRateLimit(
       env.SSO_TOKEN_IP_LIMITER,
@@ -564,7 +596,7 @@ const accountWorker = {
     const requestHeaders = new Headers(request.headers);
     requestHeaders.set("X-Request-Id", requestId);
     const identifiedRequest = new Request(request, { headers: requestHeaders });
-    const httpsResponse = requireHttps(identifiedRequest, requestId);
+    const httpsResponse = requireHttps(identifiedRequest, requestId, requestUrl);
     if (httpsResponse) return applySecurityHeaders(httpsResponse, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     if ((request.method === "GET" || request.method === "HEAD") && requestUrl.pathname === "/api/health") {
       const health = Response.json(healthPayload);
@@ -584,32 +616,21 @@ const accountWorker = {
     const metadataPath = requestUrl.pathname;
     const isOAuthMetadataRequest = (request.method === "GET" || request.method === "HEAD")
       && isOAuthMetadataPath(metadataPath);
-    const metadataCacheKey = isOAuthMetadataRequest ? oauthMetadataCacheKey(request) : null;
-    const edgeCache = (caches as unknown as { default?: Cache }).default ?? null;
-    if (metadataCacheKey && edgeCache) {
-      const cached = await edgeCache.match(metadataCacheKey);
-      if (cached) {
-        const headers = new Headers(cached.headers);
-        normalizeOAuthMetadataHeaders(headers);
-        headers.set("X-Request-Id", requestId);
-        headers.set("Cache-Control", "public, max-age=300");
-        headers.set("Cloudflare-CDN-Cache-Control", "public, max-age=3600");
-        if (request.method === "HEAD") {
-          void cached.body?.cancel();
-          return new Response(null, { status: cached.status, statusText: cached.statusText, headers });
-        }
-        return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers });
-      }
+    const metadataCacheKey = isOAuthMetadataRequest ? requestUrl.origin + metadataPath : null;
+    const cached = metadataCacheKey && metadata.get(metadataCacheKey);
+    if (cached) {
+      const result = new Response(request.method === "HEAD" ? null : cached.body, { headers: cached.headers });
+      return applySecurityHeaders(result, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
-    const boundedRequest = await boundedProviderRequest(identifiedRequest, requestId);
+    const boundedRequest = await boundedProviderRequest(identifiedRequest, requestId, requestUrl.pathname);
     if (boundedRequest instanceof Response) {
       return applySecurityHeaders(boundedRequest, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
-    const registrationLimited = await limitClientRegistration(boundedRequest, env, requestId);
+    const registrationLimited = await limitClientRegistration(boundedRequest, env, requestId, requestUrl.pathname);
     if (registrationLimited) {
       return applySecurityHeaders(registrationLimited, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
-    const tokenLimited = await limitOAuthToken(boundedRequest, env, requestId);
+    const tokenLimited = await limitOAuthToken(boundedRequest, env, requestId, requestUrl.pathname);
     if (tokenLimited) {
       return applySecurityHeaders(tokenLimited, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
@@ -617,88 +638,38 @@ const accountWorker = {
       && requestUrl.pathname === "/oauth/token" ? boundedRequest.clone() : null;
     const response = await oauthProvider.fetch(boundedRequest, env, ctx);
     if (tokenDiagnosticRequest) await recordOAuthTokenFailure(tokenDiagnosticRequest, response);
-    const secured = applySecurityHeaders(response, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
-    if (metadataCacheKey && secured.status === 200 && !secured.headers.has("Set-Cookie")) {
-      normalizeOAuthMetadataHeaders(secured.headers);
-      secured.headers.set("Cloudflare-CDN-Cache-Control", "public, max-age=3600");
-      secured.headers.set("Cache-Control", "public, max-age=300");
-      if (request.method === "GET" && edgeCache) {
-        const toCache = secured.clone();
-        normalizeOAuthMetadataHeaders(toCache.headers);
-        toCache.headers.delete("X-Request-Id");
-        toCache.headers.set("Cache-Control", "public, max-age=3600");
-        ctx.waitUntil(edgeCache.put(metadataCacheKey, toCache));
+    if (metadataCacheKey && response.status === 200 && !response.headers.has("Set-Cookie")) {
+      const headers = new Headers(response.headers);
+      normalizeOAuthMetadataHeaders(headers);
+      headers.set("Cloudflare-CDN-Cache-Control", "public, max-age=3600");
+      headers.set("Cache-Control", "public, max-age=300");
+      if (request.method === "GET") {
+        const body = await response.text();
+        if (metadata.size >= 8) metadata.clear();
+        metadata.set(metadataCacheKey, { body, headers });
+        return applySecurityHeaders(new Response(body, { headers }), requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
       }
+      void response.body?.cancel();
+      return applySecurityHeaders(new Response(null, { headers }), requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
     }
-    return secured;
+    return applySecurityHeaders(response, requestId, env.EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN, requestUrl);
   },
-  queue(batch, env) {
+  async queue(batch, env) {
+    const { handleRegistrationEmailQueue } = await import("./core/registration-email-queue");
     return handleRegistrationEmailQueue(batch, env);
   },
   async email(message, env) {
+    const { handleBotInboundEmail } = await import("./core/bot-mail");
     if (await handleBotInboundEmail(message, env)) return;
     return handleClipInboundEmail(message, env);
   },
   async scheduled(event, env, ctx) {
-    if (event.cron === SERVICE_DELETION_NOTIFICATION_CRON) {
-      if (new Date(event.scheduledTime).getUTCMinutes() % 30 === 0) {
-        ctx.waitUntil(cleanupMcpSessions(env.DB));
-      }
-      ctx.waitUntil((async () => {
-        const result = await purgeExpiredDeletionRequests({
-          ...env,
-          OAUTH_PROVIDER: getOAuthApi(oauthProviderOptions, env),
-        });
-        if (Object.values(result).some((count) => count > 0)) {
-          console.log(JSON.stringify({ message: "expired deletion requests processed", ...result }));
-        }
-        if (result.circlesFailed > 0 || result.usersFailed > 0) {
-          throw new Error("Expired deletion requests could not all be processed");
-        }
-      })());
-      ctx.waitUntil((async () => {
-        const result = await retryWorkLanguageSynchronization(env);
-        if (result.attempted > 0) console.log(JSON.stringify({ message: "work language synchronization retried", ...result }));
-      })());
-      ctx.waitUntil((async () => {
-        const result = await retryServiceDeletionNotifications(env);
-        if (result.delivered > 0 || result.failed > 0) {
-          console.log(JSON.stringify({ message: "service deletion notifications retried", ...result }));
-        }
-      })());
-      ctx.waitUntil((async () => {
-        await queueLegacyWorkLanguagePurges(env.BANNER_DB);
-        await drainLegacyBannerCacheMutations(env.BANNER_DB);
-        await reconcileWorkLanguageCacheReceipts(env.BANNER_DB);
-        await deletePendingBannerMedia({ db: env.BANNER_DB, media: env.BANNER_MEDIA });
-      })());
-      return;
-    }
-    ctx.waitUntil((async () => {
-      const results: { name: string; result?: unknown; error?: string }[] = [];
-      const failures: unknown[] = [];
-      const cleanup = async (name: string, operation: () => Promise<unknown>): Promise<void> => {
-        try {
-          results.push({ name, result: await operation() });
-        } catch (error) {
-          failures.push(error);
-          results.push({ name, error: error instanceof Error ? error.message : String(error) });
-        }
-      };
-      await cleanup("temporaryData", () => purgeExpiredTemporaryData(env.DB));
-      await cleanup("serviceDeletionNotifications", () => purgeDeliveredServiceDeletionNotifications(env.DB));
-      await cleanup("integrations", () => purgeExpiredIntegrationAccess(env.DB));
-      await cleanup("oauth", () => oauthProvider.purgeExpiredData(env, { batchSize: 200 }));
-      await cleanup("internalSso", () => purgeExpiredInternalSsoCodes(env.DB));
-      await cleanup("emailVerificationChallenges", () => purgeExpiredEmailVerificationChallenges(env.DB));
-      await cleanup("emailLoginLinks", () => purgeExpiredEmailLoginLinks(env.DB));
-      await cleanup("intentNavigationRequests", () => purgeExpiredIntentNavigationRequests(env.DB, now()));
-      await cleanup("auditLogs", () => purgeExpiredAuditLogs(env.DB));
-      await cleanup("circleApiMcpUsage", () => purgeExpiredApiMcpUsage(env.DB));
-      await cleanup("resourceDailyBudgets", () => purgeExpiredDailyBudgets(env.DB));
-      console.log(JSON.stringify({ message: "scheduled cleanup completed", results, failed: failures.length }));
-      if (failures.length > 0) throw new AggregateError(failures, "Scheduled cleanup failed");
-    })());
+    const { runScheduled } = await import("./scheduled");
+    runScheduled(
+      env, ctx, event.cron === SERVICE_DELETION_NOTIFICATION_CRON,
+      () => getOAuthApi(oauthProviderOptions, env),
+      () => oauthProvider.purgeExpiredData(env, { batchSize: 200 }),
+    );
   },
 } satisfies ExportedHandler<Bindings, EmailQueueJob>;
 

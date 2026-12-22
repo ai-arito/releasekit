@@ -1,3 +1,4 @@
+import { servicePath } from "../../lib/landing-routes";
 import { Heading } from '@astryxdesign/core/Heading';
 import { ActionLink, Avatar, Button, EmptyState, LoadErrorNotice, PageHeader } from '../../components/ui';
 import { ArrowRight, Cube, GearSix, LockSimple, Plus, UserPlus, UsersThree } from "@phosphor-icons/react";
@@ -165,43 +166,14 @@ export function OverviewToolCards({
           );
 
           return canOpen ? (
-            serviceId === "li1" ? (
-              <Link
-                key={serviceId}
-                className="panel overview-tool"
-                to={`/app/links${contextSearch(ctx, "account")}`}
-                aria-label={status ? `${info.name}（${status.label}）を開く` : `${info.name}を開く`}
-              >
-                {inner}
-              </Link>
-            ) : serviceId === "banner" ? (
-              <Link
-                key={serviceId}
-                className="panel overview-tool"
-                to={`/app/banners${contextSearch(ctx, "account")}`}
-                aria-label={status ? `${info.name}（${status.label}）を開く` : `${info.name}を開く`}
-              >
-                {inner}
-              </Link>
-            ) : serviceId === "logset" ? (
-              <Link
-                key={serviceId}
-                className="panel overview-tool"
-                to={`/app/changelogs${contextSearch(ctx, "account")}`}
-                aria-label={status ? `${info.name}（${status.label}）を開く` : `${info.name}を開く`}
-              >
-                {inner}
-              </Link>
-            ) : (
-              <Link
-                key={serviceId}
-                className="panel overview-tool"
-                to={work ? `/app/clip/projects/${work.id}/issues${contextSearch(ctx, "account")}` : `/app/clip${contextSearch(ctx, "account")}`}
-                aria-label={status ? `${info.name}（${status.label}）を開く` : `${info.name}を開く`}
-              >
-                {inner}
-              </Link>
-            )
+            <Link
+              key={serviceId}
+              className="panel overview-tool"
+              to={servicePath(serviceId, work?.id) + contextSearch(ctx, "account")}
+              aria-label={status ? `${info.name}（${status.label}）を開く` : `${info.name}を開く`}
+            >
+              {inner}
+            </Link>
           ) : (
             <Surface padding={0} key={serviceId} className="panel overview-tool overview-tool--disabled">
               {inner}
@@ -210,6 +182,64 @@ export function OverviewToolCards({
         })}
       </div>
     </>
+  );
+}
+
+export function OverviewHero({ circle, work, counts, circlePage, onCreate, inviteVariant = "secondary" }: ServiceTarget & {
+  counts: { memberCount: number | null; workCount: number | null } | null;
+  circlePage?: boolean;
+  onCreate: () => void;
+  inviteVariant?: "primary" | "secondary";
+}) {
+  const { href } = useAccountNavigation();
+  const target = work ?? circle;
+  const base = `/app/circles/${circle.id}`;
+  const settings = work ? `${base}/works/${work.id}` : `${base}/settings`;
+  const label = work ? "作品設定" : "サークル設定";
+  return (
+    <Surface padding={0} className={circlePage ? "panel overview-hero circle-identity" : "panel overview-hero"}>
+      <div className="overview-hero__main">
+        <Avatar name={target.name} src={target.iconUrl} size="md" square />
+        <div className="overview-hero__text">
+          <div className="overview-hero__title-row">
+            <Heading level={circlePage ? 1 : 2} className="overview-hero__name">{target.name}</Heading>
+          </div>
+          {counts && (
+            <div className="overview-hero__meta">
+              {counts.memberCount !== null && (
+                <StatChip
+                  icon={<UsersThree size={14} aria-hidden="true" />}
+                  value={counts.memberCount}
+                  label={`メンバー ${counts.memberCount}人`}
+                />
+              )}
+              {counts.workCount !== null && (
+                <StatChip
+                  icon={<Cube size={14} aria-hidden="true" />}
+                  value={counts.workCount}
+                  label={`作品 ${counts.workCount}件`}
+                />
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="overview-hero__actions">
+        <ActionLink variant="secondary" size="sm" to={href(settings)} aria-label={label} title={label}>
+          <GearSix size={16} aria-hidden="true" />設定
+        </ActionLink>
+        {circle.permissions.includes("work.create") && (
+          <Button variant="secondary" size="sm" onClick={onCreate} aria-label="作品を追加" title="作品を追加">
+            <Plus size={16} aria-hidden="true" />追加
+          </Button>
+        )}
+        {circle.permissions.includes("member.invite") && (
+          <ActionLink variant={inviteVariant} size="sm" to={href(`${base}/members`)} state={{ invite: true }} aria-label="メンバーを招待" title="メンバーを招待">
+            <UserPlus size={16} aria-hidden="true" />招待
+          </ActionLink>
+        )}
+      </div>
+    </Surface>
   );
 }
 
@@ -225,10 +255,9 @@ export function DashboardPage() {
   const activeTarget = known && known.id === context?.circleId ? { circle: known, work } : null;
   const activeSummary = activeTarget
     ? snapshot.circles.find((item) => item.id === activeTarget.circle.id) ?? null
-    : snapshot.circles[0] ?? null;
+    : null;
   const canViewWorks = Boolean(activeTarget?.circle.permissions.includes("work.view"));
   const canCreateWork = Boolean(activeTarget?.circle.permissions.includes("work.create"));
-  const canInvite = Boolean(activeTarget?.circle.permissions.includes("member.invite"));
 
   const overview = useOverview(canViewWorks ? activeTarget?.circle.id : undefined, activeTarget?.work);
   const { page, summary: workSummaries } = overview;
@@ -242,73 +271,11 @@ export function DashboardPage() {
 
       {activeTarget && (
         <section aria-label="作業中の対象">
-          <Surface padding={0} className="panel overview-hero">
-            <div className="overview-hero__main">
-              <Avatar
-                name={activeTarget.work ? activeTarget.work.name : activeTarget.circle.name}
-                src={activeTarget.work ? activeTarget.work.iconUrl : activeTarget.circle.iconUrl}
-                size="md"
-                square
-              />
-              <div className="overview-hero__text">
-                <div className="overview-hero__title-row">
-                  <Heading level={2} className="overview-hero__name">
-                    {activeTarget.work ? activeTarget.work.name : activeTarget.circle.name}
-                  </Heading>
-                </div>
-                <div className="overview-hero__meta">
-                  {activeSummary && activeSummary.memberCount !== null && (
-                    <StatChip
-                      icon={<UsersThree size={14} aria-hidden="true" />}
-                      value={activeSummary.memberCount}
-                      label={`メンバー ${activeSummary.memberCount}人`}
-                    />
-                  )}
-                  {activeSummary && activeSummary.workCount !== null && (
-                    <StatChip
-                      icon={<Cube size={14} aria-hidden="true" />}
-                      value={activeSummary.workCount}
-                      label={`作品 ${activeSummary.workCount}件`}
-                    />
-                  )}
-                </div>
-              </div>
-            </div>
-            <div className="overview-hero__actions">
-              <ActionLink
-                variant="secondary"
-                size="sm"
-                to={href(activeTarget.work ? `/app/circles/${activeTarget.circle.id}/works/${activeTarget.work.id}` : `/app/circles/${activeTarget.circle.id}/settings`)}
-                aria-label={activeTarget.work ? "作品設定" : "サークル設定"}
-                title={activeTarget.work ? "作品設定" : "サークル設定"}
-              >
-                <GearSix size={16} aria-hidden="true" />設定
-              </ActionLink>
-              {canCreateWork && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setCreateWorkOpen(true)}
-                  aria-label="作品を追加"
-                  title="作品を追加"
-                >
-                  <Plus size={16} aria-hidden="true" />追加
-                </Button>
-              )}
-              {canInvite && (
-                <ActionLink
-                  variant="secondary"
-                  size="sm"
-                  to={href(`/app/circles/${activeTarget.circle.id}/members`)}
-                  state={{ invite: true }}
-                  aria-label="メンバーを招待"
-                  title="メンバーを招待"
-                >
-                  <UserPlus size={16} aria-hidden="true" />招待
-                </ActionLink>
-              )}
-            </div>
-          </Surface>
+          <OverviewHero
+            {...activeTarget}
+            counts={{ memberCount: activeSummary?.memberCount ?? null, workCount: activeSummary?.workCount ?? null }}
+            onCreate={() => setCreateWorkOpen(true)}
+          />
         </section>
       )}
 

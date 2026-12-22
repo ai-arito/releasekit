@@ -13,6 +13,7 @@ import { useAccount } from "../../context/account-context";
 import { useAccountNavigation } from "../../context/navigation-context";
 import { useToast } from "../../context/toast-context";
 import type { CircleOutletContext } from "../../layouts/circle-layout";
+import { useDialogAction } from "./use-dialog-action";
 import { api, ApiClientError, errorMessage, jsonBody } from "../../lib/api";
 import { roleLabel } from "../../lib/format";
 import { integrationDocsSection } from "../../lib/codex-mcp";
@@ -85,6 +86,17 @@ const PRESET_DESCRIPTIONS: Record<IntegrationPresetId, string> = {
   creator: "リンク・バナー・更新履歴・クリップの作成と更新を許可します（削除やメンバー管理は含みません）。",
   custom: "必要な権限だけをグループごとに選べます。",
 };
+
+function download(blob: Blob, filename: string, parent: HTMLElement) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  parent.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
 
 function curlExample(guide: CircleIntegrationGuide): string {
   const circleId = guide.request.body.input.circleId;
@@ -219,17 +231,18 @@ function ManagedIntegrations({ circle }: Pick<CircleOutletContext, "circle">) {
   const [termsOfServiceUrl, setTermsOfServiceUrl] = useState("");
   const [legalErrors, setLegalErrors] = useState<LegalUrlErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, setBusy, dialogError, setDialogError, runDialog } = useDialogAction();
   const [loadError, setLoadError] = useState<string | null>(null);
   const [cardError, setCardError] = useState<{ id: string; message: string } | null>(null);
   const [credentialError, setCredentialError] = useState<string | null>(null);
-  const [dialogError, setDialogError] = useState<string | null>(null);
   const { showToast } = useToast();
+
+  const clientsPath = `/integrations/circles/${circle.id}/clients`;
 
   async function load() {
     try {
       const [integrationData, usageData] = await Promise.all([
-        api<CircleIntegration[]>(`/integrations/circles/${circle.id}/clients`),
+        api<CircleIntegration[]>(clientsPath),
         api<CircleApiMcpUsage>(`/integrations/circles/${circle.id}/usage`),
       ]);
       setIntegrations(integrationData);
@@ -266,14 +279,7 @@ function ManagedIntegrations({ circle }: Pick<CircleOutletContext, "circle">) {
       ]),
     ];
     const blob = new Blob(["\uFEFF", rows.map((row) => row.map(csvCell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `api-mcp-usage-${usage.period}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    download(blob, `api-mcp-usage-${usage.period}.csv`, document.body);
     showToast("利用状況を CSV で書き出しました。");
   }
 
@@ -347,13 +353,13 @@ function ManagedIntegrations({ circle }: Pick<CircleOutletContext, "circle">) {
       };
       if (editing === "new") {
         const result = await api<{ id: string; clientId: string; clientSecret: string }>(
-          `/integrations/circles/${circle.id}/clients`,
+          clientsPath,
           { method: "POST", ...jsonBody({ ...body, mode }) },
         );
         setIssuedCredential({ integrationId: result.id, integrationName: body.name, clientId: result.clientId, clientSecret: result.clientSecret, rotated: false });
         showToast("API 連携を作成しました。");
       } else if (editing) {
-        await api(`/integrations/circles/${circle.id}/clients/${editing.id}`, { method: "PUT", ...jsonBody(body) });
+        await api(`${clientsPath}/${editing.id}`, { method: "PUT", ...jsonBody(body) });
         showToast("保存しました。");
       }
       setEditing(null);
@@ -370,89 +376,65 @@ function ManagedIntegrations({ circle }: Pick<CircleOutletContext, "circle">) {
   async function rotate() {
     if (!rotateTarget) return;
     const integration = rotateTarget;
-    setBusy(true);
-    setDialogError(null);
-    setCredentialError(null);
-    try {
+    return runDialog(async () => {
+      setCredentialError(null);
       const result = await api<{ clientSecret: string }>(
-        `/integrations/circles/${circle.id}/clients/${integration.id}/credentials/rotate`,
+        `${clientsPath}/${integration.id}/credentials/rotate`,
         { method: "POST" },
       );
       setIssuedCredential({ integrationId: integration.id, integrationName: integration.name, clientId: integration.clientId, clientSecret: result.clientSecret, rotated: true });
       setRotateTarget(null);
       await load();
       showToast("再発行しました。");
-    } catch (caught) {
-      setDialogError(errorMessage(caught));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
-  async function disable() {
-    if (!disableTarget) return;
-    setBusy(true);
-    setDialogError(null);
-    try {
-      await api(`/integrations/circles/${circle.id}/clients/${disableTarget.id}/disable`, { method: "POST" });
-      if (issuedCredential?.integrationId === disableTarget.id) setIssuedCredential(null);
-      setDisableTarget(null);
+  async function deactivate(action: "disable" | "delete") {
+    const disabling = action === "disable";
+    const target = disabling ? disableTarget : deleteTarget;
+    if (!target) return;
+    return runDialog(async () => {
+      const path = `${clientsPath}/${target.id}`;
+      if (disabling) await api(`${path}/disable`, { method: "POST" });
+      else await api(path, { method: "DELETE" });
+      if (issuedCredential?.integrationId === target.id) setIssuedCredential(null);
+      if (disabling) setDisableTarget(null);
+      else setDeleteTarget(null);
       await load();
-      showToast(`${disableTarget.name}を停止しました。`);
-    } catch (caught) {
-      setDialogError(errorMessage(caught));
-    } finally {
-      setBusy(false);
-    }
+      showToast(`${target.name}を${disabling ? "停止" : "削除"}しました。`);
+    });
   }
 
-  async function enable(integration: CircleIntegration) {
+  async function runCardAction(id: string, action: () => Promise<void>) {
     setBusy(true);
     setCardError(null);
     try {
-      await api(`/integrations/circles/${circle.id}/clients/${integration.id}/enable`, { method: "POST" });
+      await action();
+    } catch (caught) {
+      setCardError({ id, message: errorMessage(caught) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function enable(integration: CircleIntegration) {
+    return runCardAction(integration.id, async () => {
+      await api(`${clientsPath}/${integration.id}/enable`, { method: "POST" });
       await load();
       showToast(`${integration.name}を再開しました。`);
-    } catch (caught) {
-      setCardError({ id: integration.id, message: errorMessage(caught) });
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
-  async function deleteIntegration() {
-    if (!deleteTarget) return;
-    setBusy(true);
-    setDialogError(null);
-    try {
-      await api(`/integrations/circles/${circle.id}/clients/${deleteTarget.id}`, { method: "DELETE" });
-      if (issuedCredential?.integrationId === deleteTarget.id) setIssuedCredential(null);
-      setDeleteTarget(null);
-      await load();
-      showToast(`${deleteTarget.name}を削除しました。`);
-    } catch (caught) {
-      setDialogError(errorMessage(caught));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function openGuide(integration: CircleIntegration, view: Exclude<GuideView, null>) {
-    setBusy(true);
-    setCardError(null);
-    setDialogError(null);
-    setGuide(null);
-    try {
-      const nextGuide = await api<CircleIntegrationGuide>(`/integrations/circles/${circle.id}/clients/${integration.id}/guide`);
+  function openGuide(integration: CircleIntegration, view: Exclude<GuideView, null>) {
+    return runCardAction(integration.id, async () => {
+      setDialogError(null);
+      setGuide(null);
+      const nextGuide = await api<CircleIntegrationGuide>(`${clientsPath}/${integration.id}/guide`);
       setDetailId(null);
       setGuide(nextGuide);
       setGuideName(integration.name);
       setGuideView(view);
-    } catch (caught) {
-      setCardError({ id: integration.id, message: errorMessage(caught) });
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   function closeGuide() {
@@ -471,14 +453,8 @@ function ManagedIntegrations({ circle }: Pick<CircleOutletContext, "circle">) {
 
   function downloadSetup() {
     if (!guide) return;
-    const url = URL.createObjectURL(new Blob([guide.setupMarkdown], { type: "text/markdown;charset=utf-8" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `releasekit-account-${guide.clientId}-setup.md`;
-    document.documentElement.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    const blob = new Blob([guide.setupMarkdown], { type: "text/markdown;charset=utf-8" });
+    download(blob, `releasekit-account-${guide.clientId}-setup.md`, document.documentElement);
     showToast("セットアップ用の Markdown をダウンロードしました。");
   }
 
@@ -662,10 +638,10 @@ function ManagedIntegrations({ circle }: Pick<CircleOutletContext, "circle">) {
       <ConfirmModal open={Boolean(rotateTarget)} onClose={() => setRotateTarget(null)} title={rotateTarget ? `「${rotateTarget.name}」のシークレットキーを再発行しますか？` : "シークレットキーを再発行しますか？"} confirmLabel="再発行" danger busy={busy} error={dialogError} onConfirm={() => void rotate()}>
         <ul className="impacts"><li><ArrowsClockwise size={16} aria-hidden="true" /><span>古いシークレットキーと発行済みトークンは、すぐに無効になります。</span></li><li><Key size={16} aria-hidden="true" /><span>サーバー・CI を新しいシークレットキーへ更新するまで、連携からの操作は失敗します。</span></li></ul>
       </ConfirmModal>
-      <ConfirmModal open={Boolean(disableTarget)} onClose={() => setDisableTarget(null)} title={`${disableTarget?.name ?? "API 連携"}を停止しますか？`} confirmLabel="停止" danger busy={busy} error={dialogError} onConfirm={() => void disable()}>
+      <ConfirmModal open={Boolean(disableTarget)} onClose={() => setDisableTarget(null)} title={`${disableTarget?.name ?? "API 連携"}を停止しますか？`} confirmLabel="停止" danger busy={busy} error={dialogError} onConfirm={() => void deactivate("disable")}>
         <ul className="impacts"><li><Prohibit size={16} aria-hidden="true" /><span>発行済みトークンも無効になり、この連携から操作できなくなります。</span></li></ul>
       </ConfirmModal>
-      <ConfirmModal open={Boolean(deleteTarget)} onClose={() => setDeleteTarget(null)} title={`${deleteTarget?.name ?? "API 連携"}を削除しますか？`} confirmLabel="削除" danger busy={busy} error={dialogError} onConfirm={() => void deleteIntegration()}>
+      <ConfirmModal open={Boolean(deleteTarget)} onClose={() => setDeleteTarget(null)} title={`${deleteTarget?.name ?? "API 連携"}を削除しますか？`} confirmLabel="削除" danger busy={busy} error={dialogError} onConfirm={() => void deactivate("delete")}>
         <ul className="impacts"><li><Trash size={16} aria-hidden="true" /><span>シークレットキーとこの連携へのユーザーの許可も削除され、元に戻せません。</span></li></ul>
       </ConfirmModal>
 

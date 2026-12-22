@@ -1,3 +1,5 @@
+import { servicePath } from "../lib/landing-routes";
+import { cachedData, loadCached } from "../lib/api-cache";
 import { useAccount } from "../context/account-context";
 import { Heading } from '@astryxdesign/core/Heading';
 import { Surface, StatusDot, type StatusDotState } from '@service-arito/ui';
@@ -28,9 +30,9 @@ import { LoadErrorNotice } from "./ui";
 
 export function useWorkSummaries(targets: readonly WorkTarget[]) {
   const key = JSON.stringify(targets);
-  const [state, setState] = useState<{ key: string; works: readonly WorkSummary[] } | null>(() =>
-    targets.length === 0 ? { key, works: [] } : null,
-  );
+  const [state, setState] = useState<{ key: string; works: readonly WorkSummary[] | null }>(() => (
+    { key, works: targets.length === 0 ? [] : cachedData<WorkSummary[]>("/account/work-summary:" + key) ?? null }
+  ));
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -43,17 +45,23 @@ export function useWorkSummaries(targets: readonly WorkTarget[]) {
     const abort = new AbortController();
     void (async () => {
       try {
-        const works: WorkSummary[] = [];
-        for (let offset = 0; offset < input.length; offset += 100) {
-          const response = await api<WorkSummaryResponse>("/account/work-summary", { method: "POST", signal: abort.signal, ...jsonBody({ targets: input.slice(offset, offset + 100) }) });
-          works.push(...response.works);
-        }
+        const works = await loadCached("/account/work-summary:" + key, async () => {
+          const results: WorkSummary[] = [];
+          for (let offset = 0; offset < input.length; offset += 100) {
+            const response = await api<WorkSummaryResponse>("/account/work-summary", {
+              method: "POST", ...jsonBody({ targets: input.slice(offset, offset + 100) }),
+            });
+            results.push(...response.works);
+          }
+          return results;
+        }, abort.signal);
         if (!abort.signal.aborted) setState({ key, works });
       } catch (error) { if (!abort.signal.aborted) setError(errorMessage(error)); }
     })();
     return () => abort.abort();
   }, [key, attempt]);
-  return { works: state?.key === key ? state.works : null, error, retry: () => setAttempt(n => n + 1) };
+  const works = state.key === key ? state.works : null;
+  return { works: error ? null : works ?? null, error, retry: () => setAttempt(n => n + 1) };
 }
 
 export function useOverview(circleId: string | undefined, activeWork?: Work | null) {
@@ -77,9 +85,10 @@ export function useOverview(circleId: string | undefined, activeWork?: Work | nu
     return () => controller.abort();
   }, [all, attempt, snapshot.circles]);
   const current = overview?.id === all ? overview : null;
+  const totals = current ? current.data : all && cachedData<CircleOverview>(`/circles/${all}/overview`);
   return {
     page, summary,
-    totals: all ? current?.data ?? null : undefined,
+    totals: all ? totals || null : undefined,
     error: current?.error,
     retry: () => setAttempt(n => n + 1),
   };
@@ -98,7 +107,7 @@ function logsetStatus(published: number, scheduled: number): ServiceVisualStatus
   return { dot: "empty", shortText: "—", label: "公開なし" };
 }
 
-export type ServiceVisualStatus = {
+type ServiceVisualStatus = {
   dot: StatusDotState;
   shortText: string;
   label: string;
@@ -169,81 +178,56 @@ export function aggregateServiceStatus(
     return { dot: "empty", shortText: "—", label: "未利用" };
   }
 
-  if (service === "li1") {
-    let total = 0;
-    let atLeast = false;
-    for (const s of ready) {
-      const links = (s.value as SummaryValueMap["li1"]).links;
-      total += links.value;
-      if (links.precision === "at-least") atLeast = true;
-    }
-    const text = `${total}${atLeast ? "+" : ""}`;
-    return total > 0
-      ? { dot: "active", shortText: text, label: `${text}件` }
-      : { dot: "empty", shortText: "—", label: "0件" };
-  }
-  if (service === "banner") {
-    let live = 0;
-    let liveAtLeast = false;
-    let scheduled = 0;
-    let scheduledAtLeast = false;
-    for (const s of ready) {
-      const v = s.value as SummaryValueMap["banner"];
-      live += v.live.value;
-      if (v.live.precision === "at-least") liveAtLeast = true;
-      scheduled += v.scheduled.value;
-      if (v.scheduled.precision === "at-least") scheduledAtLeast = true;
-    }
-    if (live > 0 || liveAtLeast) {
-      const text = `${live}${liveAtLeast ? "+" : ""}`;
-      return { dot: "active", shortText: text, label: `公開中 ${text}` };
-    }
-    if (scheduled > 0 || scheduledAtLeast) {
-      const text = `${scheduled}${scheduledAtLeast ? "+" : ""}`;
-      return { dot: "scheduled", shortText: text, label: `予約 ${text}` };
-    }
-    return { dot: "empty", shortText: "—", label: "公開中なし" };
-  }
   if (service === "logset") {
     let published = 0;
     let scheduled = 0;
-    for (const s of ready) {
-      const v = s.value as SummaryValueMap["logset"];
-      if (v.latest) published += 1;
-      else if (v.next) scheduled += 1;
+    for (const state of ready) {
+      const value = state.value as SummaryValueMap["logset"];
+      if (value.latest) published += 1;
+      else if (value.next) scheduled += 1;
     }
     return logsetStatus(published, scheduled);
   }
-  let attention = 0;
-  let attentionAtLeast = false;
-  let unresolved = 0;
-  let unresolvedAtLeast = false;
-  for (const s of ready) {
-    const v = s.value as SummaryValueMap["clip"];
-    attention += v.attention.value;
-    if (v.attention.precision === "at-least") attentionAtLeast = true;
-    unresolved += v.unresolved.value;
-    if (v.unresolved.precision === "at-least") unresolvedAtLeast = true;
+
+  function total<S extends HubServiceId>(select: (value: SummaryValueMap[S]) => SummaryCount) {
+    let sum = 0;
+    let atLeast = false;
+    for (const state of ready) {
+      const count = select(state.value as SummaryValueMap[S]);
+      sum += count.value;
+      if (count.precision === "at-least") atLeast = true;
+    }
+    return { sum, visible: sum > 0 || atLeast, text: String(sum) + (atLeast ? "+" : "") };
   }
-  if (attention > 0 || attentionAtLeast) {
-    const text = `${attention}${attentionAtLeast ? "+" : ""}`;
-    return { dot: "warn", shortText: text, label: `要確認 ${text}`, warn: true };
+
+  if (service === "li1") {
+    const links = total<"li1">(v => v.links);
+    return links.sum > 0
+      ? { dot: "active", shortText: links.text, label: `${links.text}件` }
+      : { dot: "empty", shortText: "—", label: "0件" };
   }
-  if (unresolved > 0 || unresolvedAtLeast) {
-    const text = `${unresolved}${unresolvedAtLeast ? "+" : ""}`;
-    return { dot: "neutral", shortText: text, label: `未解決 ${text}` };
+  if (service === "banner") {
+    const live = total<"banner">(v => v.live);
+    if (live.visible) return { dot: "active", shortText: live.text, label: `公開中 ${live.text}` };
+    const scheduled = total<"banner">(v => v.scheduled);
+    if (scheduled.visible) return { dot: "scheduled", shortText: scheduled.text, label: `予約 ${scheduled.text}` };
+    return { dot: "empty", shortText: "—", label: "公開中なし" };
   }
+  const attention = total<"clip">(v => v.attention);
+  if (attention.visible) return { dot: "warn", shortText: attention.text, label: `要確認 ${attention.text}`, warn: true };
+  const unresolved = total<"clip">(v => v.unresolved);
+  if (unresolved.visible) return { dot: "neutral", shortText: unresolved.text, label: `未解決 ${unresolved.text}` };
   return { dot: "ok", shortText: "0", label: "未解決 0件" };
 }
 
-export type UpcomingScheduleItem = {
+type UpcomingScheduleItem = {
   workId: string;
   workName: string;
   service: "banner" | "logset";
   detail: string;
 };
 
-export function collectUpcomingSchedules(
+function collectUpcomingSchedules(
   circle: Pick<CircleDetail, "id" | "permissions">,
   works: readonly Work[],
   summaries: readonly WorkSummary[] | null,
@@ -259,28 +243,14 @@ export function collectUpcomingSchedules(
     const summary = byWork.get(work.id);
     if (!summary) continue;
 
-    if (usable.has("banner") && summary.services.banner.status === "ready") {
-      const scheduled = summary.services.banner.value.scheduled;
-      if (!isZeroCount(scheduled)) {
-        items.push({
-          workId: work.id,
-          workName: work.name,
-          service: "banner",
-          detail: `公開予約 ${formatSummaryCount(scheduled)}件`,
-        });
-      }
+    const { banner, logset } = summary.services;
+    if (usable.has("banner") && banner.status === "ready" && !isZeroCount(banner.value.scheduled)) {
+      const detail = `公開予約 ${formatSummaryCount(banner.value.scheduled)}件`;
+      items.push({ workId: work.id, workName: work.name, service: "banner", detail });
     }
-
-    if (usable.has("logset") && summary.services.logset.status === "ready") {
-      const next = summary.services.logset.value.next;
-      if (next) {
-        items.push({
-          workId: work.id,
-          workName: work.name,
-          service: "logset",
-          detail: `公開予約 v${next.version}`,
-        });
-      }
+    if (usable.has("logset") && logset.status === "ready" && logset.value.next) {
+      const detail = `公開予約 v${logset.value.next.version}`;
+      items.push({ workId: work.id, workName: work.name, service: "logset", detail });
     }
   }
 
@@ -301,13 +271,15 @@ export function UpcomingSchedulesSection({
   totals?: CircleOverview | null;
 }) {
   const [start, setStart] = useState(0);
-  const schedules = useMemo(() => totals?.schedules.flatMap(({ workId, name, banners, version }) => {
+  const items = useMemo(() => {
+    if (totals === undefined) return collectUpcomingSchedules(circle, works, summaries, activeWork);
     const result: UpcomingScheduleItem[] = [];
-    if (banners) result.push({ workId, workName: name, service: "banner", detail: "公開予約 " + banners + "件" });
-    if (version) result.push({ workId, workName: name, service: "logset", detail: "公開予約 v" + version });
+    for (const { workId, name, banners, version } of totals?.schedules ?? []) {
+      if (banners) result.push({ workId, workName: name, service: "banner", detail: `公開予約 ${banners}件` });
+      if (version) result.push({ workId, workName: name, service: "logset", detail: `公開予約 v${version}` });
+    }
     return result;
-  }), [totals]);
-  const items = totals === undefined ? collectUpcomingSchedules(circle, works, summaries, activeWork) : schedules ?? [];
+  }, [totals, circle, works, summaries, activeWork]);
   const offset = start < items.length ? start : 0;
   if (items.length === 0) return null;
 
@@ -320,7 +292,7 @@ export function UpcomingSchedulesSection({
       <ul className="panel panel--clip plain-list" aria-label="直近の予約一覧">
         {items.slice(offset, offset + PAGE_SIZE).map((item) => (
           <li key={item.workId + ":" + item.service}>
-            <Link className="row" to={(item.service === "banner" ? "/app/banners" : "/app/changelogs") + contextSearch({ circleId: circle.id, workId: item.workId }, "account")}>
+            <Link className="row" to={servicePath(item.service) + contextSearch({ circleId: circle.id, workId: item.workId }, "account")}>
               <StatusDot state="scheduled" size="sm" />
               <ServiceGlyph icon={getService(item.service).icon} size={18} />
               <span className="row__main">
@@ -412,31 +384,8 @@ export function WorkServiceCards({ circle, work }: { circle: CircleDetail; work:
       <span className="service-cards__name"><ServiceGlyph icon={item.icon} size={20} />{item.name}{usable.has(service) && <ArrowRight size={16} className="service-cards__arrow" aria-hidden="true" />}</span>
       {data ? <SummaryCell service={service} summary={data.services[service]} onRetry={summary.retry} /> : <span className="skel skel--pill" aria-hidden="true" />}
     </>;
-    return usable.has(service)
-      ? service === "li1"
-        ? <Link key={service} className="panel service-cards__item" to={`/app/links${contextSearch({ circleId: circle.id, workId: work.id }, "account")}`}>{content}</Link>
-        : service === "banner"
-          ? <Link key={service} className="panel service-cards__item" to={`/app/banners${contextSearch({ circleId: circle.id, workId: work.id }, "account")}`}>{content}</Link>
-          : service === "logset"
-            ? <Link key={service} className="panel service-cards__item" to={`/app/changelogs${contextSearch({ circleId: circle.id, workId: work.id }, "account")}`}>{content}</Link>
-            : <Link key={service} className="panel service-cards__item" to={`/app/clip/projects/${work.id}/issues${contextSearch({ circleId: circle.id, workId: work.id }, "account")}`}>{content}</Link>
-      : <Surface padding={0} key={service} className="panel service-cards__item">{content}</Surface>;
+    if (!usable.has(service)) return <Surface padding={0} key={service} className="panel service-cards__item">{content}</Surface>;
+    const to = servicePath(service, work.id) + contextSearch({ circleId: circle.id, workId: work.id }, "account");
+    return <Link key={service} className="panel service-cards__item" to={to}>{content}</Link>;
   })}</div>;
-}
-
-export function CircleWorkSummary({
-  circle,
-  works,
-  summaries,
-}: {
-  circle: CircleDetail;
-  works: readonly Work[];
-  summaries?: readonly WorkSummary[] | null;
-}) {
-  const fetched = useWorkSummaries(summaries === undefined ? works.map((work) => ({ circleId: circle.id, workId: work.id })) : []);
-  const activeSummaries = summaries !== undefined ? summaries : fetched.works;
-  if (summaries === undefined && fetched.error) {
-    return <LoadErrorNotice message={fetched.error} onRetry={fetched.retry} />;
-  }
-  return <WorkTileGrid circle={circle} works={works} summaries={activeSummaries} />;
 }

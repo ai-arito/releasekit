@@ -1,8 +1,6 @@
 const TOKYO_OFFSET_MS = 9 * 60 * 60 * 1000;
 
-export function toTokyoInput(epochMs: number): string {
-  return new Date(epochMs + TOKYO_OFFSET_MS).toISOString().slice(0, 16);
-}
+export { toTokyoInput } from "../../shared/format";
 
 export function fromTokyoInput(value: string): number | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/u.exec(value);

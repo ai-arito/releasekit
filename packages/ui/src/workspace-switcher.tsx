@@ -34,6 +34,7 @@ export type WorkspaceSwitcherProps = {
   noneLabel?: string;
   onSelect: (context: NonNullable<SavedWorkContext>) => void | Promise<void>;
   onOpen?: () => void;
+  cachedPage?: (circleId: string, offset: number) => WorkspacePage | undefined;
   loadPage?: (circleId: string, offset: number, signal: AbortSignal) => Promise<WorkspacePage>;
   loading?: boolean;
   error?: string;
@@ -48,6 +49,7 @@ export function WorkspaceSwitcher({
   noneLabel,
   onSelect,
   onOpen,
+  cachedPage,
   loadPage,
   loading,
   error,
@@ -81,6 +83,7 @@ export function WorkspaceSwitcher({
   }, [mobile]);
   useEffect(() => {
     if (!open || !circleId || !loadPage) return;
+    setPage(cachedPage?.(circleId, offset) ?? null);
     const controller = new AbortController();
     const { signal } = controller;
     void loadPage(circleId, offset, signal).then(result => {
@@ -88,10 +91,12 @@ export function WorkspaceSwitcher({
       if (offset && !result.items.length) setOffset(0);
       else setPage(result);
     }).catch(caught => {
-      if (!signal.aborted) setPageError(caught instanceof Error ? caught.message : "作品を読み込めませんでした。");
+      if (signal.aborted) return;
+      setPage(null);
+      setPageError(caught instanceof Error ? caught.message : "作品を読み込めませんでした。");
     });
     return () => controller.abort();
-  }, [open, circleId, offset, attempt, loadPage]);
+  }, [open, circleId, offset, attempt, loadPage, cachedPage]);
   function changeCircle(id: string | null) {
     setOffset(0);
     setPage(null);

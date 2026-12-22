@@ -3,12 +3,6 @@ import type { AccountNavigation } from "../lib/account-navigation";
 import type { CircleDetail, Work } from "../lib/types";
 
 export const AccountNavigationContext = createContext<AccountNavigation | null>(null);
-export const PaletteContext = createContext<(() => void) | null>(null);
-export function useOpenPalette() {
-  const open = useContext(PaletteContext);
-  if (!open) throw new Error("PaletteContext is required");
-  return open;
-}
 
 export function useAccountNavigation(): AccountNavigation {
   const navigation = useContext(AccountNavigationContext);

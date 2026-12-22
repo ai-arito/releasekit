@@ -38,23 +38,22 @@ import { createAccountLogsetRuntime, toAccountApiError } from "./logset-runtime"
 import type { Permission } from "./permissions";
 import type { Bindings } from "../types";
 
-const baseServiceToolSchema = z.object({
-  name: z.string().regex(/^[a-z][a-z0-9_]*$/u),
-  title: z.string().min(1),
-  description: z.string().min(1),
-  inputSchema: z.record(z.string(), z.unknown()),
-  readOnly: z.boolean(),
-  destructive: z.boolean(),
-  usageScope: z.literal("circle"),
-}).strict();
+type ServiceTool = {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  readOnly: boolean;
+  destructive: boolean;
+  usageScope: "circle";
+};
 
 export type ClipPermissionRequirement = {
   allOf: readonly Permission[];
   anyOf: readonly Permission[];
 };
 
-export type HubToolDescriptor = Omit<z.infer<typeof baseServiceToolSchema>, "inputSchema"> & {
-  inputSchema: Record<string, unknown>;
+export type HubToolDescriptor = ServiceTool & {
   outputSchema?: Record<string, unknown>;
   serviceInputSchema: Record<string, unknown>;
   serviceAcceptsCircleId: boolean;
@@ -82,36 +81,6 @@ function isSchemaObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function assertObjectInputSchema(
-  inputSchema: Record<string, unknown>,
-  serviceId: HubServiceId,
-  toolName: string,
-): void {
-  const unionKeys = (["oneOf", "anyOf"] as const).filter((key) => Array.isArray(inputSchema[key]));
-  if (unionKeys.length > 1) throw invalidServiceInputSchema(serviceId, toolName);
-  const unionKey = unionKeys[0];
-  if (unionKey) {
-    const branches = inputSchema[unionKey] as unknown[];
-    if (branches.length === 0 || branches.length > 50 || !branches.every(isSchemaObject)) {
-      throw invalidServiceInputSchema(serviceId, toolName);
-    }
-    for (const branch of branches) assertObjectInputSchema(branch, serviceId, toolName);
-    return;
-  }
-  if (inputSchema.type !== "object" || !isSchemaObject(inputSchema.properties)
-    || inputSchema.additionalProperties !== false) {
-    throw invalidServiceInputSchema(serviceId, toolName);
-  }
-  const propertyNames = new Set(Object.keys(inputSchema.properties));
-  if (inputSchema.required !== undefined) {
-    if (!Array.isArray(inputSchema.required)
-      || inputSchema.required.some((value) => typeof value !== "string" || !propertyNames.has(value))
-      || new Set(inputSchema.required).size !== inputSchema.required.length) {
-      throw invalidServiceInputSchema(serviceId, toolName);
-    }
-  }
-}
-
 export function externalHubInputSchema(
   inputSchema: Record<string, unknown>,
   serviceId: HubServiceId,
@@ -120,7 +89,6 @@ export function externalHubInputSchema(
   inputSchema: Record<string, unknown>;
   serviceAcceptsCircleId: boolean;
 } {
-  assertObjectInputSchema(inputSchema, serviceId, toolName);
   const unionKeys = (["oneOf", "anyOf"] as const)
     .filter((key) => Array.isArray(inputSchema[key]));
   if (unionKeys.length > 1) throw invalidServiceInputSchema(serviceId, toolName);
@@ -141,14 +109,18 @@ export function externalHubInputSchema(
       serviceAcceptsCircleId: externalBranches[0]?.serviceAcceptsCircleId ?? false,
     };
   }
-  if (inputSchema.type !== "object" || !isSchemaObject(inputSchema.properties)) {
+  if (inputSchema.type !== "object" || !isSchemaObject(inputSchema.properties)
+    || inputSchema.additionalProperties !== false) {
     throw invalidServiceInputSchema(serviceId, toolName);
   }
   const properties = inputSchema.properties;
   const serviceAcceptsCircleId = Object.hasOwn(properties, "circleId");
-  const required = Array.isArray(inputSchema.required)
-    ? inputSchema.required.filter((value): value is string => typeof value === "string")
-    : [];
+  const required = inputSchema.required === undefined ? [] : inputSchema.required;
+  if (!Array.isArray(required)
+    || required.some(key => typeof key !== "string" || !Object.prototype.propertyIsEnumerable.call(properties, key))
+    || new Set(required).size !== required.length) {
+    throw invalidServiceInputSchema(serviceId, toolName);
+  }
   return {
     inputSchema: {
       ...inputSchema,
@@ -156,38 +128,35 @@ export function externalHubInputSchema(
         ...properties,
         circleId: circleIdInputSchema,
       },
-      required: [...new Set([...required, "circleId"])],
+      required: required.includes("circleId") ? [...required] : [...required, "circleId"],
     },
     serviceAcceptsCircleId,
   };
 }
 
-type SisterServiceId = HubServiceId;
-
-const SCOPE_PREFIX = {
-  li1: "links",
-  banner: "banners",
-  logset: "changelogs",
-  clip: "clip",
-} as const satisfies Record<SisterServiceId, string>;
-
-export const HUB_CATALOG_TIMEOUT_MS = 5_000;
+const services = {
+  li1: { scope: "links", catalog: li1ToolCatalog, error: toAccountLi1ApiError },
+  banner: { scope: "banners", catalog: bannerToolCatalog, error: toAccountBannerApiError },
+  logset: { scope: "changelogs", catalog: logsetToolCatalog, error: toAccountApiError },
+  clip: { scope: "clip", catalog: clipToolCatalog, error: toAccountClipApiError },
+} as const satisfies Record<HubServiceId, unknown>;
 
 export type UnavailableHubService = { service: HubServiceId; code: string };
 
 function buildHubToolDescriptors(
-  serviceId: SisterServiceId,
-  rawTools: z.infer<typeof baseServiceToolSchema>[],
+  serviceId: HubServiceId,
+  rawTools: ServiceTool[],
 ): HubToolDescriptor[] {
   const names = new Set<string>();
   return rawTools.map((tool) => {
     if (names.has(tool.name)) {
-      throw new ApiError(503, "DUPLICATE_SERVICE_TOOL", `${serviceId}.aritoのツール名が重複しています。`, {
+      throw new ApiError(503, "DUPLICATE_SERVICE_TOOL", `サービス ${serviceId} のツール名が重複しています。`, {
         service: serviceId,
         tool: tool.name,
       });
     }
     names.add(tool.name);
+    const clipCredentials = serviceId === "clip" && (tool.name === "get_dsn_setup" || tool.name === "get_plugin_bundle");
     const externalInput = externalHubInputSchema(tool.inputSchema, serviceId, tool.name);
     return {
       ...tool,
@@ -196,23 +165,22 @@ function buildHubToolDescriptors(
       serviceAcceptsCircleId: externalInput.serviceAcceptsCircleId,
       serviceId,
       namespacedName: `${serviceId}_${tool.name}`,
-      requiredScope: `${SCOPE_PREFIX[serviceId]}.${tool.readOnly ? "read" : "write"}` as AccountMcpScope,
-      requiredPermissions: null,
+      requiredScope: `${services[serviceId].scope}.${tool.readOnly && !clipCredentials ? "read" : "write"}` as AccountMcpScope,
+      requiredPermissions: clipCredentials ? { allOf: ["clip.view", "clip.manage"], anyOf: [] } : null,
     };
   });
 }
 
-async function serviceCatalog(serviceId: SisterServiceId): Promise<HubToolDescriptor[]> {
-  if (serviceId === "logset") {
-    return buildHubToolDescriptors("logset", logsetToolCatalog());
-  }
-  if (serviceId === "banner") {
-    return buildHubToolDescriptors("banner", bannerToolCatalog());
-  }
-  if (serviceId === "li1") {
-    return buildHubToolDescriptors("li1", li1ToolCatalog());
-  }
-  return buildHubToolDescriptors("clip", clipToolCatalog());
+const serviceCatalogs = new Map<HubServiceId, HubToolDescriptor[]>();
+const toolsByName = new Map<string, HubToolDescriptor>();
+
+async function serviceCatalog(serviceId: HubServiceId): Promise<HubToolDescriptor[]> {
+  const cached = serviceCatalogs.get(serviceId);
+  if (cached) return cached;
+  const tools = buildHubToolDescriptors(serviceId, services[serviceId].catalog());
+  serviceCatalogs.set(serviceId, tools);
+  for (const tool of tools) toolsByName.set(tool.namespacedName, tool);
+  return tools;
 }
 
 export function hubToolCircleId(input: unknown): string {
@@ -229,23 +197,13 @@ export function hubToolCircleId(input: unknown): string {
 }
 
 function principalForCircle(principal: HubPrincipal, circleId: string): HubPrincipal {
-  if (principal.kind === "user") {
-    if (!principal.circleIds.includes(circleId)) {
-      throw new ApiError(403, "CIRCLE_NOT_GRANTED", "この連携には対象サークルが許可されていません。", {
-        circleId,
-      });
-    }
-    return { ...principal, circleIds: [circleId], scopes: principal.scopes };
+  const allowed = principal.kind === "user" ? principal.circleIds : principal.actor.allowedCircleIds;
+  if (!allowed?.includes(circleId)) {
+    throw new ApiError(403, "CIRCLE_NOT_GRANTED", "この連携には対象サークルが許可されていません。", { circleId });
   }
-  if (principal.actor.allowedCircleIds === null || !principal.actor.allowedCircleIds.includes(circleId)) {
-    throw new ApiError(403, "CIRCLE_NOT_GRANTED", "この連携には対象サークルが許可されていません。", {
-      circleId,
-    });
-  }
-  return {
-    ...principal,
-    actor: { ...principal.actor, allowedCircleIds: [circleId] },
-  };
+  return principal.kind === "user"
+    ? { ...principal, circleIds: [circleId] }
+    : { ...principal, actor: { ...principal.actor, allowedCircleIds: [circleId] } };
 }
 
 function serviceInput(descriptor: HubToolDescriptor, input: unknown): unknown {
@@ -255,15 +213,11 @@ function serviceInput(descriptor: HubToolDescriptor, input: unknown): unknown {
   return rest;
 }
 
-async function cachedServiceCatalog(_env: Bindings, serviceId: HubServiceId): Promise<HubToolDescriptor[]> {
-  return serviceCatalog(serviceId);
-}
-
-export async function loadHubToolCatalog(env: Bindings): Promise<{
+export async function loadHubToolCatalog(_env: Bindings): Promise<{
   tools: HubToolDescriptor[];
   unavailableServices: UnavailableHubService[];
 }> {
-  const catalogs = await Promise.allSettled(HUB_SERVICE_IDS.map((serviceId) => cachedServiceCatalog(env, serviceId)));
+  const catalogs = await Promise.allSettled(HUB_SERVICE_IDS.map(serviceCatalog));
   const tools: HubToolDescriptor[] = [];
   const unavailableServices: UnavailableHubService[] = [];
   catalogs.forEach((catalog, index) => {
@@ -299,59 +253,33 @@ export async function executeHubTool(
     principalForCircle(principal, circleId),
     descriptor.serviceId,
   );
-  if (descriptor.serviceId === "logset") {
-    try {
-      return await executeChangelogTool(
-        createAccountLogsetRuntime(env),
-        authorization as LogsetAuthorizationContext,
-        descriptor.name as ChangelogToolName,
-        serviceInput(descriptor, input),
-      );
-    } catch (error) {
-      toAccountApiError(error);
-    }
-  }
-  if (descriptor.serviceId === "banner") {
-    try {
-      return await executeBannerTool(
-        createAccountBannerRuntime(env),
-        authorization as BannerAuthorizationContext,
-        descriptor.name as BannerToolName,
-        serviceInput(descriptor, input),
-      );
-    } catch (error) {
-      toAccountBannerApiError(error);
-    }
-  }
-  if (descriptor.serviceId === "li1") {
-    try {
-      return await executeLinkTool(
-        createAccountLi1Runtime(env),
-        authorization as Li1AuthorizationContext,
-        descriptor.name as LinkToolName,
-        serviceInput(descriptor, input),
-      );
-    } catch (error) {
-      toAccountLi1ApiError(error);
-    }
-  }
+  const { serviceId, name } = descriptor;
   try {
-    return await executeClipTool(
-      createAccountClipEnv(env),
-      authorization as ClipAuthorizationContext,
-      descriptor.name as ClipToolName,
-      serviceInput(descriptor, input),
-    );
+    const args = serviceInput(descriptor, input);
+    switch (serviceId) {
+      case "logset":
+        return await executeChangelogTool(createAccountLogsetRuntime(env),
+          authorization as LogsetAuthorizationContext, name as ChangelogToolName, args);
+      case "banner":
+        return await executeBannerTool(createAccountBannerRuntime(env),
+          authorization as BannerAuthorizationContext, name as BannerToolName, args);
+      case "li1":
+        return await executeLinkTool(createAccountLi1Runtime(env),
+          authorization as Li1AuthorizationContext, name as LinkToolName, args);
+      case "clip":
+        return await executeClipTool(createAccountClipEnv(env),
+          authorization as ClipAuthorizationContext, name as ClipToolName, args);
+    }
   } catch (error) {
-    toAccountClipApiError(error);
+    services[serviceId].error(error);
   }
 }
 
-export async function findHubTool(env: Bindings, namespacedName: string): Promise<HubToolDescriptor> {
+export async function findHubTool(_env: Bindings, namespacedName: string): Promise<HubToolDescriptor> {
   const parsed = parseHubToolName(namespacedName);
   if (!parsed) throw new ApiError(404, "TOOL_NOT_FOUND", "ツールが見つかりません。");
-  const tools = await cachedServiceCatalog(env, parsed.serviceId);
-  const descriptor = tools.find((tool) => tool.name === parsed.localName);
+  if (!serviceCatalogs.has(parsed.serviceId)) await serviceCatalog(parsed.serviceId);
+  const descriptor = toolsByName.get(namespacedName);
   if (!descriptor) throw new ApiError(404, "TOOL_NOT_FOUND", "ツールが見つかりません。");
   return descriptor;
 }

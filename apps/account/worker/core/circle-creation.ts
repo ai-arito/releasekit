@@ -1,3 +1,4 @@
+import { auditStatements, type AuditInput } from "./db";
 import { now } from "./crypto";
 import { DEFAULT_MEMBER_PERMISSIONS } from "./permissions";
 import { consumeCircleCreationQuota } from "./sending-limits";
@@ -33,6 +34,7 @@ export async function createCircle(
   db: D1Database,
   userId: string,
   input: { name: string; allowedEmailDomains: readonly string[] },
+  metadata?: AuditInput["metadata"],
 ): Promise<string> {
   await consumeCircleCreationQuota(db, userId);
   const current = now();
@@ -45,6 +47,9 @@ export async function createCircle(
         .bind(circleId, allowedDomain),
     );
   }
+  statements.push(...auditStatements(db, [{
+    actorUserId: userId, circleId, action: "circle.created", targetType: "circle", targetId: circleId, metadata,
+  }]));
   await db.batch(statements);
   return circleId;
 }

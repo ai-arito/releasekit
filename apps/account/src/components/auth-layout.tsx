@@ -1,13 +1,13 @@
+import "../styles/auth.css";
 import { Heading } from '@astryxdesign/core/Heading';
 import { WarningCircle } from "@phosphor-icons/react";
 import type { ReactNode } from "react";
-import { Link } from "react-router-dom";
 import { useFeedback } from "./feedback-button";
 import { OutsideLayout } from "@service-arito/ui";
 
 export function AuthLayout({ children, form = false, state = false }: { children: ReactNode; form?: boolean; state?: boolean }) {
   const feedback = useFeedback(null);
-  return <><OutsideLayout service="account" termsHref="/terms" privacyHref="/privacy" supportHref="/app/support?from=account" onFeedback={feedback.show} legalExtra={<Link to="/tokushoho">特定商取引法に基づく表記</Link>}>
+  return <><OutsideLayout service="account" termsHref="/terms" privacyHref="/privacy" supportHref="/app/support?from=account" onFeedback={feedback.show}>
     <div className={`outside__card${form ? "" : " auth-card"}${state ? " outside__card--state" : ""}`}>{children}</div>
   </OutsideLayout>{feedback.dialog}</>;
 }

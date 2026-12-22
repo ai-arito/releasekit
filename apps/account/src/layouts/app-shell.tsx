@@ -1,3 +1,8 @@
+import { cachedData } from "../lib/api-cache";
+import "../styles/admin.css";
+import { preloadRoute } from "../lib/routes";
+import { prefetchFeature } from "../features/shared/prefetch";
+import { EXPLICIT_OVERVIEW_PATH } from "../../shared/account-types";
 import { ActionLink } from '../components/ui';
 import { Bug, CaretUpDown, ChatCircleText, GlobeHemisphereWest, Lifebuoy, Sparkle, SquaresFour, UserPlus, UsersThree } from "@phosphor-icons/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
@@ -8,7 +13,6 @@ import {
   AppShell as SharedAppShell,
   Button,
   LogoutDialog,
-  MOBILE_SHELL_QUERY,
   OnboardingTour,
   PageBack,
   SearchButton,
@@ -26,7 +30,7 @@ import {
 } from "@service-arito/ui";
 import { useAuthorizedWorkContext } from "../lib/work-context";
 import { createAccountNavigation } from "../lib/account-navigation";
-import { AccountNavigationContext, CircleNavigationContext, PaletteContext } from "../context/navigation-context";
+import { AccountNavigationContext, CircleNavigationContext } from "../context/navigation-context";
 import { LoadingScreen, Notice } from "../components/ui";
 import { AccountShellSkeleton } from "../components/account-shell-skeleton";
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
@@ -119,9 +123,7 @@ const accountPages: Record<string, string> = {
   "/app/changelogs": "更新履歴",
   "/app/clip": "エラー監視",
   "/app/circles": "サークル",
-  "/app/account/profile": "プロフィール",
-  "/app/account/security": "ログインとセキュリティ",
-  "/app/account/integrations": "許可したアプリ",
+  ...Object.fromEntries(accountTabs.map(({ path, label }) => [path, label])),
   "/app/support": "サポート",
 };
 const ACCOUNT_DOCS: readonly SidebarDocItem[] = [
@@ -129,31 +131,17 @@ const ACCOUNT_DOCS: readonly SidebarDocItem[] = [
   { id: "integrations", label: "API 連携ガイド", href: "/docs/integrations/setup.md", external: true, audience: "developer" },
 ];
 
-function documentTitle(pathname: string, circleName: string | null, workName: string | null) {
-  const normalized = pathname.replace(/(.)\/$/u, "$1");
-  if (normalized === "/app/links") {
-    return workName ? `${workName} · リンク` : circleName ? `リンク · ${circleName}` : "リンク";
-  }
-  if (normalized === "/app/banners") {
-    return workName ? `${workName} · バナー` : circleName ? `バナー · ${circleName}` : "バナー";
-  }
-  if (normalized === "/app/changelogs") {
-    return workName ? `${workName} · 更新履歴` : circleName ? `更新履歴 · ${circleName}` : "更新履歴";
-  }
-  if (normalized === "/app/clip" || normalized.startsWith("/app/clip/")) {
-    const clipPage = /^\/app\/clip\/projects\/[^/]+\/feedback\/[^/]+/u.test(normalized)
-      ? "フィードバック詳細"
-      : /^\/app\/clip\/projects\/[^/]+\/feedback/u.test(normalized)
-        ? "フィードバック"
-        : /^\/app\/clip\/projects\/[^/]+\/issues\/[^/]+/u.test(normalized)
-          ? "エラー詳細"
-          : /^\/app\/clip\/projects\/[^/]+\/issues/u.test(normalized)
-            ? "エラー"
-            : /^\/app\/clip\/projects\/[^/]+\/setup/u.test(normalized)
-              ? "セットアップ"
-              : "エラー監視";
-    return workName ? `${workName} · ${clipPage}` : circleName ? `${clipPage} · ${circleName}` : clipPage;
-  }
+function clipTitle(path: string) {
+  if (/^\/app\/clip\/projects\/[^/]+\/feedback\/[^/]+/u.test(path)) return "フィードバック詳細";
+  if (/^\/app\/clip\/projects\/[^/]+\/feedback/u.test(path)) return "フィードバック";
+  if (/^\/app\/clip\/projects\/[^/]+\/issues\/[^/]+/u.test(path)) return "エラー詳細";
+  if (/^\/app\/clip\/projects\/[^/]+\/issues/u.test(path)) return "エラー";
+  if (/^\/app\/clip\/projects\/[^/]+\/setup/u.test(path)) return "セットアップ";
+  return "エラー監視";
+}
+
+function documentTitle(normalized: string, service: string | undefined, circleName?: string, workName?: string) {
+  if (service) return workName ? `${workName} · ${service}` : circleName ? `${service} · ${circleName}` : service;
   const route = /^\/app\/circles\/[^/]+(?:\/([a-z]+)(\/[^/]+)?)?$/.exec(normalized);
   if (!route) {
     if (normalized === "/app" && circleName) return `概要 · ${circleName}`;
@@ -163,11 +151,31 @@ function documentTitle(pathname: string, circleName: string | null, workName: st
   return page && circleName ? `${page} · ${circleName}` : page;
 }
 
+function prefetchPath(path: string, bootstrap: AccountBootstrap) {
+  const { pathname, search } = new URL(path, window.location.href);
+  preloadRoute(pathname);
+  void prefetchFeature(pathname, search, bootstrap.workContext?.context);
+  const circle = /^\/app\/circles\/([^/]+)(\/works)?$/.exec(pathname);
+  if (circle) {
+    const key = circle[2] ? `/circles/${circle[1]}/works?offset=0` : `/circles/${circle[1]}`;
+    if (!cachedData(key)) void api(key).catch(() => {});
+  }
+}
+
+function cachedWorkspacePage(circleId: string, offset: number) {
+  const page = cachedData<ListPage<Work>>(`/circles/${circleId}/works?offset=${offset}`);
+  return page && workspacePage(circleId, page);
+}
+
 async function loadWorkspacePage(circleId: string, offset: number, signal: AbortSignal) {
   const page = await api<ListPage<Work>>(`/circles/${circleId}/works?offset=${offset}`, { signal }).catch(error => {
     if (error instanceof ApiClientError && error.status === 403) throw new Error("作品の閲覧権限なし");
     throw error;
   });
+  return workspacePage(circleId, page);
+}
+
+function workspacePage(circleId: string, page: ListPage<Work>) {
   return { items: page.items.map(work => ({ ...work, circleId })), total: page.total, pageSize: PAGE_SIZE };
 }
 
@@ -216,6 +224,12 @@ function useSelectedCircle(bootstrap: AccountBootstrap, selectionId: string | un
   return { knownCircle: current ? state.detail : null, permissionsError: current ? state.error : null, prepared };
 }
 
+function shellRouteKey({ pathname, search, hash }: Pick<Location, "pathname" | "search" | "hash">) {
+  if (pathname !== "/app/banners" && pathname !== "/app/changelogs") return pathname + search + hash;
+  const params = new URLSearchParams(search);
+  return JSON.stringify([pathname, params.getAll("circle"), params.getAll("work"), params.getAll("from"), hash]);
+}
+
 export function AppShell() {
   const { snapshot, bootstrap, refresh, patchUser, logout } = useAccount();
   const navigate = useNavigate();
@@ -225,17 +239,6 @@ export function AppShell() {
   const { confirm } = useNavigationGuard();
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [isMobile, setIsMobile] = useState(() =>
-    typeof window !== "undefined" && window.matchMedia(MOBILE_SHELL_QUERY).matches,
-  );
-  useEffect(() => {
-    const media = window.matchMedia(MOBILE_SHELL_QUERY);
-    const update = () => setIsMobile(media.matches);
-    media.addEventListener("change", update);
-    update();
-    return () => media.removeEventListener("change", update);
-  }, []);
-
   const selection = useAuthorizedWorkContext(bootstrap);
   const selectedCircleId = selection && !selection.error && snapshot.circles.some(item => item.id === selection.context.circleId) ? selection.context.circleId : undefined;
   const changelog = useChangelog();
@@ -279,17 +282,11 @@ export function AppShell() {
     if (!shown) throw new Error("作業対象を確認しています。");
     await new Promise<void>((resolve, reject) => confirm(resolve, () => reject(new Error("変更を保持しました。"))));
     let checked: CircleDetail | null = null;
-    let path = isLinks
-      ? "/app/links"
-      : isBanners
-        ? "/app/banners"
-        : isChangelogs
-          ? "/app/changelogs"
-          : isClip
-            ? next.workId
-              ? `/app/clip/projects/${next.workId}/${clipSection === "setup" ? "setup" : clipSection === "feedback" ? "feedback" : "issues"}`
-              : "/app/clip"
-            : `/app/circles/${next.circleId}`;
+    let path = isIntegratedService ? normalizedPath : `/app/circles/${next.circleId}`;
+    if (isClip) {
+      const section = clipSection === "setup" || clipSection === "feedback" ? clipSection : "issues";
+      path = next.workId ? `/app/clip/projects/${next.workId}/${section}` : "/app/clip";
+    }
     if (!isIntegratedService && next.workId) path += `/works/${next.workId}`;
     else if (!isIntegratedService) {
       const pageKey = /^\/app\/circles\/[^/]+\/([a-z]+)\/?$/.exec(location.pathname)?.[1];
@@ -306,7 +303,7 @@ export function AppShell() {
     const target = { circleId: next.circleId, workId: next.workId ?? undefined };
     navigate(isIntegratedService ? path + contextSearch(target, "account") : createAccountNavigation(location, target).href(path));
   }
-  const switcher = <WorkspaceSwitcher circles={snapshot.circles.map(item => ({ id: item.id, name: item.name, iconUrl: item.iconUrl, roleLabel: item.role !== "member" ? roleLabel(item.role) : undefined, workCount: item.workCount ?? undefined }))} works={switcherWorks} value={value} noneLabel="サークル全体" loadPage={loadWorkspacePage} onSelect={selectWorkspace} managementHref="/app/circles" />;
+  const switcher = <WorkspaceSwitcher circles={snapshot.circles.map(item => ({ id: item.id, name: item.name, iconUrl: item.iconUrl, roleLabel: item.role !== "member" ? roleLabel(item.role) : undefined, workCount: item.workCount ?? undefined }))} works={switcherWorks} value={value} noneLabel="サークル全体" cachedPage={cachedWorkspacePage} loadPage={loadWorkspacePage} onSelect={selectWorkspace} managementHref="/app/circles" />;
 
   const developerMode = snapshot.user.developerMode;
 
@@ -402,8 +399,11 @@ export function AppShell() {
   })();
 
   const hasActiveSub = (!isIntegratedService && Boolean(workHomeItem?.active)) || subNavItems.some(item => item.active);
+  const prefetch = (path: string) => prefetchPath(path, bootstrap);
   const renderSidebarLink = (item: SidebarNavItem, { href: linkHref, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => (
-    <Link {...props} to={linkHref ?? item.href} />
+    <Link {...props} to={linkHref ?? item.href}
+      onPointerEnter={event => { props.onPointerEnter?.(event); prefetch(linkHref ?? item.href); }}
+      onFocus={event => { props.onFocus?.(event); prefetch(linkHref ?? item.href); }} />
   );
   const inlineWorkHome = !isIntegratedService ? workHomeItem : null;
   const subNavigation = (inlineWorkHome || subNavItems.length > 0) ? (
@@ -429,24 +429,11 @@ export function AppShell() {
     </div>
   ) : null;
 
-  const pageTitleText = documentTitle(location.pathname, currentCircle?.name ?? null, currentWork?.name ?? null);
+  const serviceTitle = isClip ? clipTitle(normalizedPath) : isIntegratedService ? accountPages[normalizedPath] : undefined;
+  const pageTitleText = documentTitle(normalizedPath, serviceTitle, currentCircle?.name, currentWork?.name);
   const breadcrumb = (() => {
     if (support) return <span className="topbar__title" aria-current="page">サポート</span>;
-    const normalizedCrumb = location.pathname.replace(/(.)\/$/u, "$1");
-    if (normalizedCrumb === "/app/links") {
-      return (
-        <>
-          {currentCircle && base && (
-            <span><Link to={href(base)}>{currentCircle.name}</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          )}
-          {currentWork && base && (
-            <span><Link to={href(`${base}/works/${currentWork.id}`)}>{currentWork.name}</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          )}
-          <span className="topbar__title" aria-current="page">リンク</span>
-        </>
-      );
-    }
-    if (normalizedCrumb === "/app/banners") {
+    if (serviceTitle) {
       return (
         <>
           {currentCircle && base && (
@@ -454,61 +441,24 @@ export function AppShell() {
           )}
           {currentWork && base ? (
             <span><Link to={href(`${base}/works/${currentWork.id}`)}>{currentWork.name}</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          ) : currentCircle ? (
+          ) : isBanners && currentCircle ? (
             <span>サークル共通<span className="topbar__sep" aria-hidden="true"> / </span></span>
           ) : null}
-          <span className="topbar__title" aria-current="page">バナー</span>
+          <span className="topbar__title" aria-current="page">{serviceTitle}</span>
         </>
       );
     }
-    if (normalizedCrumb === "/app/changelogs") {
-      return (
-        <>
-          {currentCircle && base && (
-            <span><Link to={href(base)}>{currentCircle.name}</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          )}
-          {currentWork && base && (
-            <span><Link to={href(`${base}/works/${currentWork.id}`)}>{currentWork.name}</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          )}
-          <span className="topbar__title" aria-current="page">更新履歴</span>
-        </>
-      );
-    }
-    if (normalizedCrumb === "/app/clip" || normalizedCrumb.startsWith("/app/clip/")) {
-      const clipLeaf = /^\/app\/clip\/projects\/[^/]+\/feedback\/[^/]+/u.test(normalizedCrumb)
-        ? "フィードバック詳細"
-        : /^\/app\/clip\/projects\/[^/]+\/feedback/u.test(normalizedCrumb)
-          ? "フィードバック"
-          : /^\/app\/clip\/projects\/[^/]+\/issues\/[^/]+/u.test(normalizedCrumb)
-            ? "エラー詳細"
-            : /^\/app\/clip\/projects\/[^/]+\/issues/u.test(normalizedCrumb)
-              ? "エラー"
-              : /^\/app\/clip\/projects\/[^/]+\/setup/u.test(normalizedCrumb)
-                ? "セットアップ"
-                : "エラー監視";
-      return (
-        <>
-          {currentCircle && base && (
-            <span><Link to={href(base)}>{currentCircle.name}</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          )}
-          {currentWork && base && (
-            <span><Link to={href(`${base}/works/${currentWork.id}`)}>{currentWork.name}</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          )}
-          <span className="topbar__title" aria-current="page">{clipLeaf}</span>
-        </>
-      );
-    }
-    if (/^\/app\/account\/(profile|security|integrations)$/.test(normalizedCrumb)) {
+    if (accountSection) {
       return (
         <>
           <span>アカウント<span className="topbar__sep" aria-hidden="true"> / </span></span>
-          <span className="topbar__title" aria-current="page">{accountPages[normalizedCrumb] ?? "プロフィール"}</span>
+          <span className="topbar__title" aria-current="page">{accountPages[normalizedPath] ?? "プロフィール"}</span>
         </>
       );
     }
-    const route = /^\/app\/circles\/[^/]+(?:\/([a-z]+)(\/[^/]+)?)?$/.exec(normalizedCrumb);
+    const route = /^\/app\/circles\/[^/]+(?:\/([a-z]+)(\/[^/]+)?)?$/.exec(normalizedPath);
     if (!route) {
-      return <span className="topbar__title" aria-current="page">{accountPages[normalizedCrumb] ?? "概要"}</span>;
+      return <span className="topbar__title" aria-current="page">{accountPages[normalizedPath] ?? "概要"}</span>;
     }
     if (route[2] && currentCircle && base) {
       return (
@@ -533,11 +483,12 @@ export function AppShell() {
     );
   })();
 
+  const brandHref = context ? href("/app") : EXPLICIT_OVERVIEW_PATH;
   const handleBrandClick = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
     event.preventDefault();
-    navigate(href("/app"));
-  }, [href, navigate]);
+    navigate(brandHref);
+  }, [brandHref, navigate]);
 
   const accountMenu = (variant: "sidebar" | "header") => <AccountMenu
     variant={variant}
@@ -555,7 +506,6 @@ export function AppShell() {
     integrationsHref={href("/app/account/integrations")}
     termsHref="/terms"
     privacyHref="/privacy"
-    legalExtra={<Link to="/tokushoho">特定商取引法に基づく表記</Link>}
     onLogout={() => confirm(() => setLogoutOpen(true))}
     onThemeChange={async theme => {
       const previous = snapshot.user.theme;
@@ -573,27 +523,35 @@ export function AppShell() {
     }}
   />;
 
+  const tabProps = {
+    onPrefetch: prefetch,
+    current: isChangelogs ? "logset" : isBanners ? "banner" : isLinks ? "li1" : isClip ? "clip" : "account",
+    context: context ?? {},
+    unavailable,
+    onUnavailableSelect: (_, reason) => showToast(reason, "info"),
+  } satisfies Omit<React.ComponentProps<typeof WorkTabs>, "variant">;
   const workspaceSwitchAction = bootstrap.workspaceSwitch
     ? <SidebarSwitchButton {...bootstrap.workspaceSwitch} />
     : undefined;
 
   if (!shown && !support) return <><AccountShellSkeleton label="作業対象を確認しています" />{feedback.dialog}</>;
-  return <AccountNavigationContext.Provider value={navigation}><CircleNavigationContext.Provider value={circleNavigation}><PaletteContext.Provider value={palette.show}>
+  return <AccountNavigationContext.Provider value={navigation}><CircleNavigationContext.Provider value={circleNavigation}>
     <SharedAppShell
       service="account"
-      brandHref={href("/app")}
+      brandHref={brandHref}
       onBrandClick={handleBrandClick}
-      routeKey={location.pathname + location.search + location.hash}
+      routeKey={shellRouteKey(location)}
       title={pageTitleText}
       breadcrumb={breadcrumb}
       contentWidth={isBanners || isLinks || isChangelogs || (isClip && clipSection !== "setup") ? "wide" : "narrow"}
-      navigation={isMobile ? ((subNavigation || persistentScopeNav) ? <>{subNavigation}{persistentScopeNav}</> : null) : persistentScopeNav}
+      navigation={persistentScopeNav}
+      mobileNavigation={subNavigation || persistentScopeNav ? <>{subNavigation}{persistentScopeNav}</> : null}
       mobileEnd={<><SearchButton variant="mobile" onClick={palette.show} />{accountMenu("header")}</>}
       onSearch={palette.show}
       footer={<SidebarFooter accountMenu={accountMenu("sidebar")} switchAction={workspaceSwitchAction} />}
       workspace={support ? <span className="support-context"><Lifebuoy size={20} aria-hidden="true" />サポート</span> : switcher}
-      tabs={isMobile ? undefined : <WorkTabs current={isChangelogs ? "logset" : isBanners ? "banner" : isLinks ? "li1" : isClip ? "clip" : "account"} variant="sidebar" context={context ?? {}} unavailable={unavailable} onUnavailableSelect={(_, reason) => showToast(reason, "info")} subNavigation={subNavigation} hasActiveChild={hasActiveSub} />}
-      mobileTabs={<WorkTabs current={isChangelogs ? "logset" : isBanners ? "banner" : isLinks ? "li1" : isClip ? "clip" : "account"} variant="mobile" context={context ?? {}} unavailable={unavailable} onUnavailableSelect={(_, reason) => showToast(reason, "info")} />}
+      tabs={<WorkTabs {...tabProps} variant="sidebar" subNavigation={subNavigation} hasActiveChild={hasActiveSub} />}
+      mobileTabs={<WorkTabs {...tabProps} variant="mobile" />}
     >
       {returnTo ? (
         <PageBack href={returnTo.href} label={returnTo.name} />
@@ -613,5 +571,5 @@ export function AppShell() {
       autoOpen={!support && ready && !selection.error}
     />
     {feedback.dialog}{changelog.dialog}
-  </PaletteContext.Provider></CircleNavigationContext.Provider></AccountNavigationContext.Provider>;
+  </CircleNavigationContext.Provider></AccountNavigationContext.Provider>;
 }

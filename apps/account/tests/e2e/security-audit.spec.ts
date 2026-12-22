@@ -1,14 +1,17 @@
+import { readBuiltVars, sha256Base64Url } from './support/account-worker';
+import { workerModules } from './support/worker-modules';
 import { scopeFilteredServicePermissions } from '../../worker/core/hub-authorization';
 import { isAccountMcpScope } from '../../shared/mcp-scopes';
 import { buildSync } from 'esbuild';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { setImmediate as yieldToIO } from 'node:timers/promises';
 import path from 'node:path';
-import { inflateRawSync, inflateSync } from 'node:zlib';
+import { parseSentryEnvelope, decodeReplayRecordingEvents } from './support/telemetry';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
-import { expect, test } from './support/fixtures';
+import { expect, openTestDatabase, test } from './support/fixtures';
 import {
   redactSensitivePath,
   redactSensitiveText,
@@ -18,27 +21,6 @@ import {
   sanitizeSentryBreadcrumb,
   sanitizeSentryEvent,
 } from '../../shared/tracking';
-
-function openLocalDb(): DatabaseSync {
-  const directory = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results', 'state/v3/d1/miniflare-D1DatabaseObject');
-  const files = readdirSync(directory).filter((file) => file.endsWith('.sqlite') && file !== 'metadata.sqlite');
-  const accountFiles = files.filter((file) => {
-    const probe = new DatabaseSync(path.join(directory, file));
-    try {
-      return Boolean(probe.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").get());
-    } finally {
-      probe.close();
-    }
-  });
-  if (accountFiles.length !== 1) throw new Error(`account D1 ファイル数が不正 (${directory}): ${accountFiles.length}`);
-  const db = new DatabaseSync(path.join(directory, accountFiles[0]!));
-  db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  return db;
-}
-
-function base64UrlSha256(value: string): string {
-  return createHash('sha256').update(value).digest('base64url');
-}
 
 async function parseMcpFetchResponse(response: { headers: { get(name: string): string | null }; text(): Promise<string> }): Promise<Record<string, unknown>> {
   const contentType = response.headers.get('content-type') ?? '';
@@ -57,7 +39,7 @@ async function callMcpToolViaMiniflare(
   mf: Miniflare,
   accessToken: string,
   name: string,
-  circleId: string,
+  input: Record<string, string>,
   id: number,
 ) {
   const response = await mf.dispatchFetch('https://releasekit.app/mcp', {
@@ -76,7 +58,7 @@ async function callMcpToolViaMiniflare(
       method: 'tools/call',
       params: {
         name,
-        arguments: { circleId },
+        arguments: input,
         _meta: {
           'io.modelcontextprotocol/protocolVersion': '2026-07-28',
           'io.modelcontextprotocol/clientCapabilities': {},
@@ -97,21 +79,12 @@ async function callMcpToolViaMiniflare(
   };
 }
 
-test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes', async () => {
-  const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
-  const { mf, accountDb } = await createInProcessAccountMiniflare(path.join(outputDir, 'mcp-audit-state'));
-  try {
+test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes', () =>
+  withAccountWorker('mcp-audit-state', async ({ mf, accountDb }) => {
     const userId = randomUUID();
-    const sessionId = randomUUID();
     const circleId = randomUUID();
-    const rawSessionToken = randomBytes(32).toString('base64url');
     const now = Date.now();
-    await accountDb.prepare(
-      "INSERT INTO users(id, email, email_verified_at, display_name, theme, status, webauthn_user_id, created_at, updated_at) VALUES(?, ?, ?, 'MCP 検証ユーザー', 'dark', 'active', ?, ?, ?)",
-    ).bind(userId, `${userId}@example.com`, now, userId, now, now).run();
-    await accountDb.prepare(
-      "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
-    ).bind(sessionId, userId, base64UrlSha256(rawSessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
+    const rawSessionToken = await seedSession(accountDb, now, userId, 'MCP 検証ユーザー');
     await accountDb.prepare(
       "INSERT INTO circles(id, name, status, created_at, updated_at) VALUES(?, 'MCP 検証サークル', 'active', ?, ?)",
     ).bind(circleId, now, now).run();
@@ -123,7 +96,6 @@ test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes',
     ).bind(circleId, userId, now).run();
 
 
-    const origin = 'https://releasekit.app';
     const ipHeader = { 'CF-Connecting-IP': '198.51.100.42' };
     const redirectUri = `${origin}/oauth/e2e-callback`;
 
@@ -142,7 +114,7 @@ test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes',
     const registered = await regRes.json() as { client_id: string };
 
     const codeVerifier = randomBytes(32).toString('base64url');
-    const codeChallenge = base64UrlSha256(codeVerifier);
+    const codeChallenge = sha256Base64Url(codeVerifier);
     const requestedScopes = ['account.read', 'clip.read', 'clip.raw.read', 'links.read'];
     const authParams = new URLSearchParams({
       client_id: registered.client_id,
@@ -224,16 +196,16 @@ test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes',
 
     const permissions = (service: 'clip' | 'li1', scope: string) =>
       scopeFilteredServicePermissions(service, new Set(scope.split(' ').filter(isAccountMcpScope))).sort();
-    const clipReadOnly = await callMcpToolViaMiniflare(mf, token1.access_token, 'clip_list_projects', circleId, 1);
+    const clipReadOnly = await callMcpToolViaMiniflare(mf, token1.access_token, 'clip_list_projects', { circleId }, 1);
     expect(clipReadOnly.isError).toBe(false);
     expect(clipReadOnly.payload).toMatchObject({ circleId, projects: [] });
     expect(permissions('clip', token1.scope)).toEqual(['clip.view']);
 
-    const deniedLi1 = await callMcpToolViaMiniflare(mf, token1.access_token, 'li1_list_links', circleId, 2);
+    const deniedLi1 = await callMcpToolViaMiniflare(mf, token1.access_token, 'li1_list_links', { circleId }, 2);
     expect(deniedLi1.isError).toBe(true);
     expect(deniedLi1.payload.code).toBe('OAUTH_SCOPE_REQUIRED');
 
-    const deniedClipWrite = await callMcpToolViaMiniflare(mf, token1.access_token, 'clip_update_project_settings', circleId, 3);
+    const deniedClipWrite = await callMcpToolViaMiniflare(mf, token1.access_token, 'clip_update_project_settings', { circleId }, 3);
     expect(deniedClipWrite.isError).toBe(true);
     expect(deniedClipWrite.payload.code).toBe('OAUTH_SCOPE_REQUIRED');
 
@@ -253,7 +225,7 @@ test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes',
     const token2 = await tokenRes2.json() as { access_token: string; refresh_token: string; scope: string };
     expect(token2.scope.split(' ').sort()).toEqual(['clip.raw.read', 'clip.read']);
 
-    const clipWithRaw = await callMcpToolViaMiniflare(mf, token2.access_token, 'clip_list_projects', circleId, 4);
+    const clipWithRaw = await callMcpToolViaMiniflare(mf, token2.access_token, 'clip_list_projects', { circleId }, 4);
     expect(clipWithRaw.isError).toBe(false);
     expect(clipWithRaw.payload).toMatchObject({ circleId, projects: [] });
     expect(permissions('clip', token2.scope)).toEqual(['clip.raw.view', 'clip.view']);
@@ -273,16 +245,13 @@ test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes',
     const token3 = await tokenRes3.json() as { access_token: string; scope: string };
     expect(token3.scope).toBe('links.read');
 
-    const li1ReadOnly = await callMcpToolViaMiniflare(mf, token3.access_token, 'li1_list_links', circleId, 5);
+    const li1ReadOnly = await callMcpToolViaMiniflare(mf, token3.access_token, 'li1_list_links', { circleId }, 5);
     expect(li1ReadOnly.isError).toBe(false);
     expect(li1ReadOnly.payload).toEqual([]);
     expect(permissions('li1', token3.scope)).toEqual(['link.view']);
-    const deniedCreate = await callMcpToolViaMiniflare(mf, token3.access_token, 'li1_create_link', circleId, 6);
+    const deniedCreate = await callMcpToolViaMiniflare(mf, token3.access_token, 'li1_create_link', { circleId }, 6);
     expect(deniedCreate.payload.code).toBe('OAUTH_SCOPE_REQUIRED');
-  } finally {
-    await mf.dispose();
-  }
-});
+  }));
 
 test('POST /oauth/token enforces per-IP rate limit via SSO_TOKEN_IP_LIMITER with security headers', async ({ request }) => {
   const headers = {
@@ -441,62 +410,8 @@ test('GA4 and Sentry redaction helpers mask invitation tokens and OAuth query se
   });
 });
 
-type ParsedSentryEnvelopeItem = {
-  header: { type?: string; length?: number };
-  payload: Buffer;
-};
-
-function parseSentryEnvelope(envelope: Buffer): ParsedSentryEnvelopeItem[] {
-  const firstLineEnd = envelope.indexOf(0x0a);
-  if (firstLineEnd === -1) return [];
-  let offset = firstLineEnd + 1;
-  const items: ParsedSentryEnvelopeItem[] = [];
-  while (offset < envelope.length) {
-    const headerEnd = envelope.indexOf(0x0a, offset);
-    if (headerEnd === -1) break;
-    const headerLine = envelope.subarray(offset, headerEnd).toString('utf8').trim();
-    offset = headerEnd + 1;
-    if (!headerLine) continue;
-    const header = JSON.parse(headerLine) as { type?: string; length?: number };
-    let payload: Buffer;
-    if (typeof header.length === 'number') {
-      payload = envelope.subarray(offset, offset + header.length);
-      offset += header.length;
-      if (envelope[offset] === 0x0a) offset += 1;
-    } else {
-      const payloadEnd = envelope.indexOf(0x0a, offset);
-      if (payloadEnd === -1) {
-        payload = envelope.subarray(offset);
-        offset = envelope.length;
-      } else {
-        payload = envelope.subarray(offset, payloadEnd);
-        offset = payloadEnd + 1;
-      }
-    }
-    items.push({ header, payload });
-  }
-  return items;
-}
-
-function decodeReplayRecordingEvents(payload: Buffer): Array<Record<string, unknown>> {
-  const newlineIndex = payload.indexOf(0x0a);
-  const body = newlineIndex === -1 ? payload : payload.subarray(newlineIndex + 1);
-  if (body.length === 0) return [];
-  let jsonText: string;
-  if (body[0] === 0x5b) {
-    jsonText = body.toString('utf8');
-  } else {
-    try {
-      jsonText = inflateSync(body).toString('utf8');
-    } catch {
-      jsonText = inflateRawSync(body).toString('utf8');
-    }
-  }
-  return JSON.parse(jsonText) as Array<Record<string, unknown>>;
-}
-
 test('Production telemetry redacts GA4 page_referrer and Sentry feedback, replay_event, and recording events', async ({ browser, account }) => {
-  const db = openLocalDb();
+  const db = openTestDatabase('users');
   const now = Date.now();
   const ownerRow = db.prepare('SELECT user_id FROM circle_members WHERE circle_id = ? LIMIT 1')
     .get(account.circleId) as { user_id: string };
@@ -505,7 +420,7 @@ test('Production telemetry redacts GA4 page_referrer and Sentry feedback, replay
     `INSERT INTO invitations
       (id, circle_id, token_hash, target_email, role, permission_group_id, max_uses, use_count, expires_at, revoked_at, created_by, created_at)
      VALUES (?, ?, ?, NULL, 'member', NULL, 1, 0, ?, ?, ?, ?)`,
-  ).run(randomUUID(), account.circleId, base64UrlSha256(revokedToken), now + 86_400_000, now - 1_000, ownerRow.user_id, now - 10_000);
+  ).run(randomUUID(), account.circleId, sha256Base64Url(revokedToken), now + 86_400_000, now - 1_000, ownerRow.user_id, now - 10_000);
   db.close();
 
   const sentryEnvelopes: Buffer[] = [];
@@ -627,7 +542,7 @@ test('Production telemetry redacts GA4 page_referrer and Sentry feedback, replay
 });
 
 test('Closed invitations redact circle details for non-members and render safely in public UI', async ({ page, browser, request, account }) => {
-  const db = openLocalDb();
+  const db = openTestDatabase('users');
   const groupId = randomUUID();
   const now = Date.now();
   const ownerRow = db.prepare('SELECT user_id FROM circle_members WHERE circle_id = ? LIMIT 1')
@@ -648,10 +563,10 @@ test('Closed invitations redact circle details for non-members and render safely
       (id, circle_id, token_hash, target_email, role, permission_group_id, max_uses, use_count, expires_at, revoked_at, created_by, created_at)
      VALUES (?, ?, ?, ?, 'member', ?, ?, ?, ?, ?, ?, ?)`,
   );
-  insertInv.run(randomUUID(), account.circleId, base64UrlSha256(revokedToken), 'hidden@secret-domain.example', groupId, 1, 0, now + 86_400_000, now - 1_000, ownerRow.user_id, now - 10_000);
-  insertInv.run(randomUUID(), account.circleId, base64UrlSha256(expiredToken), 'hidden2@secret-domain.example', groupId, 1, 0, now - 1_000, null, ownerRow.user_id, now - 10_000);
-  insertInv.run(randomUUID(), account.circleId, base64UrlSha256(usedToken), null, groupId, 1, 1, now + 86_400_000, null, ownerRow.user_id, now - 10_000);
-  insertInv.run(randomUUID(), account.circleId, base64UrlSha256(limitReachedToken), null, groupId, 2, 2, now + 86_400_000, null, ownerRow.user_id, now - 10_000);
+  insertInv.run(randomUUID(), account.circleId, sha256Base64Url(revokedToken), 'hidden@secret-domain.example', groupId, 1, 0, now + 86_400_000, now - 1_000, ownerRow.user_id, now - 10_000);
+  insertInv.run(randomUUID(), account.circleId, sha256Base64Url(expiredToken), 'hidden2@secret-domain.example', groupId, 1, 0, now - 1_000, null, ownerRow.user_id, now - 10_000);
+  insertInv.run(randomUUID(), account.circleId, sha256Base64Url(usedToken), null, groupId, 1, 1, now + 86_400_000, null, ownerRow.user_id, now - 10_000);
+  insertInv.run(randomUUID(), account.circleId, sha256Base64Url(limitReachedToken), null, groupId, 2, 2, now + 86_400_000, null, ownerRow.user_id, now - 10_000);
   db.close();
 
   for (const [token, expectedReason] of [
@@ -740,11 +655,8 @@ test('Closed invitations redact circle details for non-members and render safely
   await anonContext.close();
 });
 
-test('Circle integration management prevents privilege escalation and limits links and banners to granted works', async () => {
-  const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
-  const persistenceDir = path.join(outputDir, 'circle-integration-audit-state');
-  const { mf, accountDb: db, li1Db } = await createInProcessAccountMiniflare(persistenceDir);
-  try {
+test('Circle integration management prevents privilege escalation and limits links and banners to granted works', () =>
+  withAccountWorker('circle-integration-audit-state', async ({ mf, accountDb: db, li1Db }) => {
     const now = Date.now();
     const circleId = randomUUID();
     const workA = randomUUID();
@@ -753,23 +665,9 @@ test('Circle integration management prevents privilege escalation and limits lin
     const adminId = randomUUID();
     const memberId = randomUUID();
     const groupId = randomUUID();
-    const ownerSessionToken = randomBytes(32).toString('base64url');
-    const adminSessionToken = randomBytes(32).toString('base64url');
-    const memberSessionToken = randomBytes(32).toString('base64url');
-
-    const insertUser = db.prepare(
-      "INSERT INTO users(id, email, email_verified_at, display_name, theme, status, webauthn_user_id, created_at, updated_at) VALUES(?, ?, ?, ?, 'dark', 'active', ?, ?, ?)",
-    );
-    await insertUser.bind(ownerId, `${ownerId}@example.com`, now, 'Circle Owner', ownerId, now, now).run();
-    await insertUser.bind(adminId, `${adminId}@example.com`, now, 'Circle Admin', adminId, now, now).run();
-    await insertUser.bind(memberId, `${memberId}@example.com`, now, 'Scoped Member', memberId, now, now).run();
-
-    const insertSession = db.prepare(
-      "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
-    );
-    await insertSession.bind(randomUUID(), ownerId, base64UrlSha256(ownerSessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
-    await insertSession.bind(randomUUID(), adminId, base64UrlSha256(adminSessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
-    await insertSession.bind(randomUUID(), memberId, base64UrlSha256(memberSessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
+    const ownerSessionToken = await seedSession(db, now, ownerId, 'Circle Owner');
+    const adminSessionToken = await seedSession(db, now, adminId, 'Circle Admin');
+    const memberSessionToken = await seedSession(db, now, memberId, 'Scoped Member');
 
     await db.prepare(
       "INSERT INTO circles(id, name, status, created_at, updated_at) VALUES(?, 'Integration Security Circle', 'active', ?, ?)",
@@ -803,7 +701,6 @@ test('Circle integration management prevents privilege escalation and limits lin
       ).bind(randomUUID(), circleId, work, code, ownerId, now, now).run();
     }
 
-    const origin = 'https://releasekit.app';
 
     async function httpCall(sessionToken: string, method: string, pathname: string, body?: unknown) {
       const response = await mf.dispatchFetch(`${origin}${pathname}`, {
@@ -1124,10 +1021,7 @@ test('Circle integration management prevents privilege escalation and limits lin
         }
       }
     }
-  } finally {
-    await mf.dispose();
-  }
-});
+  }));
 
 async function seedAllFiveD1Schemas(
   d1Map: Record<'account' | 'banner' | 'li1' | 'logset' | 'clip', Awaited<ReturnType<Miniflare['getD1Database']>>>,
@@ -1161,15 +1055,47 @@ async function seedAllFiveD1Schemas(
     } finally {
       sqlite.close();
     }
+    await yieldToIO();
   }
 }
 
-async function createInProcessAccountMiniflare(stateDir: string, aiPrompts?: string[]) {
+const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
+const origin = 'https://releasekit.app';
+
+type AccountWorker = Awaited<ReturnType<typeof createInProcessAccountMiniflare>>;
+
+async function seedSession(
+  db: AccountWorker['accountDb'],
+  now: number,
+  id: string,
+  name: string,
+  email = `${id}@example.com`,
+  developerMode = 0,
+) {
+  const token = randomBytes(32).toString('base64url');
+  const expires = now + 86_400_000;
+  await db.prepare(
+    "INSERT INTO users(id, email, email_verified_at, display_name, theme, developer_mode, status, webauthn_user_id, created_at, updated_at) VALUES(?, ?, ?, ?, 'dark', ?, 'active', ?, ?, ?)",
+  ).bind(id, email, now, name, developerMode, id, now, now).run();
+  await db.prepare(
+    "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
+  ).bind(randomUUID(), id, sha256Base64Url(token), now, now, expires, expires).run();
+  return token;
+}
+
+async function withAccountWorker(state: string, run: (worker: AccountWorker) => Promise<void>) {
+  const worker = await createInProcessAccountMiniflare(path.join(outputDir, state));
+  try {
+    await run(worker);
+  } finally {
+    await worker.mf.dispose();
+  }
+}
+
+async function createInProcessAccountMiniflare(stateDir: string) {
   rmSync(stateDir, { recursive: true, force: true });
   mkdirSync(stateDir, { recursive: true });
-  const builtConfig = JSON.parse(
-    readFileSync(path.resolve('dist/releasekit_account/wrangler.json'), 'utf8'),
-  ) as { vars: Record<string, string> };
+  const vars = readBuiltVars();
 
   const mf = new Miniflare(convertV4MiniflareOptions({
     resourcePersistencePath: stateDir,
@@ -1177,12 +1103,11 @@ async function createInProcessAccountMiniflare(stateDir: string, aiPrompts?: str
     workers: [
       {
         name: 'releasekit-account',
-        scriptPath: path.resolve('dist/releasekit_account/index.js'),
-        modules: true,
-        compatibilityDate: '2026-08-08',
+        ...workerModules(),
+        compatibilityDate: '2026-12-01',
         compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
         bindings: {
-          ...builtConfig.vars,
+          ...vars,
           INTENT_NAVIGATION_ENABLED: 'false',
           LI1_AI_SEARCH_ENABLED: 'true',
         },
@@ -1217,7 +1142,7 @@ async function createInProcessAccountMiniflare(stateDir: string, aiPrompts?: str
       {
         name: 'ai-spy',
         modules: true,
-        compatibilityDate: '2026-08-08',
+        compatibilityDate: '2026-12-01',
         script: `
           const prompts = [];
           export default function () {
@@ -1246,7 +1171,6 @@ async function createInProcessAccountMiniflare(stateDir: string, aiPrompts?: str
     ],
   }));
 
-  const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
   const [accountDb, bannerDb, li1Db, logsetDb, clipDb] = await Promise.all([
     mf.getD1Database('DB'),
     mf.getD1Database('BANNER_DB'),
@@ -1259,37 +1183,37 @@ async function createInProcessAccountMiniflare(stateDir: string, aiPrompts?: str
     stateDir,
     outputDir,
   );
-  void aiPrompts;
   return { mf, accountDb, bannerDb, li1Db, logsetDb, clipDb };
 }
 
-test('[PR2-1] user_authorized circle integration redacts unconsented account PII and revokes tokens on member departure', async () => {
-  const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
-  const { mf, accountDb } = await createInProcessAccountMiniflare(path.join(outputDir, 'pr2-1-state'));
-  const origin = 'https://releasekit.app';
+test('local logout rejects replay of the original session cookie', () =>
+  withAccountWorker('logout-state', async ({ mf, accountDb }) => {
+    const now = Date.now();
+    const user = randomUUID();
+    const token = randomBytes(32).toString('base64url');
+    await accountDb.prepare("INSERT INTO users(id,email,email_verified_at,display_name,status,webauthn_user_id,created_at,updated_at) VALUES(?,'logout@example.com',?,'Logout','active',?,?,?)")
+      .bind(user, now, user, now, now).run();
+    await accountDb.prepare("INSERT INTO sessions(id,user_id,token_hash,device_name,user_agent,created_at,last_used_at,expires_at,absolute_expires_at) VALUES(?,?,?,'test','test',?,?,?,?)")
+      .bind(randomUUID(), user, sha256Base64Url(token), now, now, now + 600_000, now + 600_000).run();
+    const headers = { Origin: origin, Cookie: '__Host-account_session=' + token, 'Content-Type': 'application/json' };
+    const me = () => mf.dispatchFetch(origin + '/api/v1/account/me', { headers });
+    expect((await me()).status).toBe(200);
+    expect((await mf.dispatchFetch(origin + '/api/v1/auth/logout', {
+      method: 'POST', headers, body: JSON.stringify({ scope: 'local' }),
+    })).status).toBe(200);
+    expect((await me()).status).toBe(401);
+  }));
 
-  try {
+test('[PR2-1] user_authorized circle integration redacts unconsented account PII and revokes tokens on member departure', () =>
+  withAccountWorker('pr2-1-state', async ({ mf, accountDb }) => {
     const now = Date.now();
     const circleId = randomUUID();
     const ownerId = randomUUID();
     const targetId = randomUUID();
     const leaverId = randomUUID();
-    const ownerSession = randomBytes(32).toString('base64url');
-    const targetSession = randomBytes(32).toString('base64url');
-    const leaverSession = randomBytes(32).toString('base64url');
-
-    for (const [uid, email, display, devMode, tok] of [
-      [ownerId, 'owner@circle.example', 'Owner Name', 0, ownerSession],
-      [targetId, 'private-target@secret-pii.example', 'Target Private Name', 1, targetSession],
-      [leaverId, 'private-leaver@secret-pii.example', 'Leaver Private Name', 0, leaverSession],
-    ] as const) {
-      await accountDb.prepare(
-        "INSERT INTO users(id, email, email_verified_at, display_name, theme, developer_mode, status, webauthn_user_id, created_at, updated_at) VALUES(?, ?, ?, ?, 'dark', ?, 'active', ?, ?, ?)",
-      ).bind(uid, email, now, display, devMode, uid, now, now).run();
-      await accountDb.prepare(
-        "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
-      ).bind(randomUUID(), uid, base64UrlSha256(tok), now, now, now + 86_400_000, now + 86_400_000).run();
-    }
+    const ownerSession = await seedSession(accountDb, now, ownerId, 'Owner Name', 'owner@circle.example');
+    const targetSession = await seedSession(accountDb, now, targetId, 'Target Private Name', 'private-target@secret-pii.example', 1);
+    const leaverSession = await seedSession(accountDb, now, leaverId, 'Leaver Private Name', 'private-leaver@secret-pii.example');
 
     await accountDb.prepare(
       "INSERT INTO circles(id, name, status, created_at, updated_at) VALUES(?, 'Consent Circle', 'active', ?, ?)",
@@ -1326,7 +1250,7 @@ test('[PR2-1] user_authorized circle integration redacts unconsented account PII
 
     async function authorizeUserToken(sessionTok: string, ipOctet: number) {
       const verifier = randomBytes(32).toString('base64url');
-      const challenge = base64UrlSha256(verifier);
+      const challenge = sha256Base64Url(verifier);
       const state = randomBytes(16).toString('hex');
       const authQuery = `?response_type=code&client_id=${encodeURIComponent(created.clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}&code_challenge=${challenge}&code_challenge_method=S256`;
 
@@ -1372,10 +1296,22 @@ test('[PR2-1] user_authorized circle integration redacts unconsented account PII
       return await tokRes.json() as { access_token: string; refresh_token: string };
     }
 
+    const catalog = await mf.dispatchFetch(origin + '/integration/v1/tools/list');
+    expect(catalog.status).toBe(200);
+    const { data } = await catalog.json() as { data: { tools: Array<{ name: string }> } };
+    expect(data.tools.find(tool => tool.name === 'get_account')).toMatchObject({
+      requiredScope: 'circles.read', requiredPermissions: { allOf: ['circle.view'] },
+    });
+    for (const name of ['clip_get_dsn_setup', 'clip_get_plugin_bundle']) {
+      expect(data.tools.find(tool => tool.name === name)).toMatchObject({
+        requiredScope: 'clip.write', requiredPermissions: { allOf: ['clip.view', 'clip.manage'] },
+      });
+    }
+
     const targetTokens = await authorizeUserToken(targetSession, 10);
     const leaverTokens = await authorizeUserToken(leaverSession, 11);
 
-    const getAccRes = await mf.dispatchFetch(`${origin}/integration/v1/tools/call`, {
+    const getAccount = () => mf.dispatchFetch(`${origin}/integration/v1/tools/call`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${targetTokens.access_token}`,
@@ -1383,6 +1319,14 @@ test('[PR2-1] user_authorized circle integration redacts unconsented account PII
       },
       body: JSON.stringify({ name: 'get_account', input: {} }),
     });
+    expect((await getAccount()).status).toBe(403);
+    const groupId = randomUUID();
+    await accountDb.batch([
+      accountDb.prepare("INSERT INTO permission_groups(id,circle_id,name,description,is_default,is_system,created_at,updated_at) VALUES(?,?,'Viewer','',0,0,?,?)").bind(groupId, circleId, now, now),
+      accountDb.prepare("INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,'circle.view')").bind(groupId),
+      accountDb.prepare("INSERT INTO member_permission_groups(circle_id,user_id,group_id,assigned_at) VALUES(?,?,?,?)").bind(circleId, targetId, groupId, now),
+    ]);
+    const getAccRes = await getAccount();
     expect(getAccRes.status).toBe(200);
     const getAccRaw = await getAccRes.text();
     const getAccJson = JSON.parse(getAccRaw) as { data: Record<string, unknown> };
@@ -1448,29 +1392,16 @@ test('[PR2-1] user_authorized circle integration redacts unconsented account PII
       }).toString(),
     });
     expect(postLeaveRefresh.status).toBe(400);
-  } finally {
-    await mf.dispose();
-  }
-});
+  }));
 
-test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent and live tool execution without breaking WebMCP', async () => {
-  const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
-  const { mf, accountDb, li1Db } = await createInProcessAccountMiniflare(path.join(outputDir, 'pr2-2-state'));
-  const origin = 'https://releasekit.app';
-
-  try {
+test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent and live tool execution without breaking WebMCP', () =>
+  withAccountWorker('pr2-2-state', async ({ mf, accountDb, li1Db }) => {
     const now = Date.now();
     const userId = randomUUID();
-    const sessionToken = randomBytes(32).toString('base64url');
     const enabledCircleId = randomUUID();
     const disabledCircleId = randomUUID();
 
-    await accountDb.prepare(
-      "INSERT INTO users(id, email, email_verified_at, display_name, theme, status, webauthn_user_id, created_at, updated_at) VALUES(?, 'mcp-owner@example.com', ?, 'MCP Owner', 'dark', 'active', ?, ?, ?)",
-    ).bind(userId, now, userId, now, now).run();
-    await accountDb.prepare(
-      "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
-    ).bind(randomUUID(), userId, base64UrlSha256(sessionToken), now, now, now + 86_400_000, now + 86_400_000).run();
+    const sessionToken = await seedSession(accountDb, now, userId, 'MCP Owner', 'mcp-owner@example.com');
 
     for (const [cid, cname, extEnabled] of [
       [enabledCircleId, 'Enabled Circle', 1],
@@ -1511,9 +1442,9 @@ test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent a
       response_type: 'code',
       client_id: clientId,
       redirect_uri: redirectUri,
-      scope: 'account.read circles.read links.read',
+      scope: 'account.read account.write circles.read links.read',
       state: randomBytes(16).toString('hex'),
-      code_challenge: base64UrlSha256(verifier),
+      code_challenge: sha256Base64Url(verifier),
       code_challenge_method: 'S256',
       resource: `${origin}/mcp`,
     });
@@ -1535,12 +1466,17 @@ test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent a
       body: JSON.stringify({
         authorizationQuery: `?${authParams.toString()}`,
         approved: true,
-        scopes: ['account.read', 'circles.read', 'links.read'],
+        scopes: ['account.read', 'account.write', 'circles.read', 'links.read'],
         circleIds: [disabledCircleId],
       }),
     });
     expect(deniedDisabledSelect.status).toBe(422);
 
+    const authorization = randomBytes(32).toString('base64url');
+    await accountDb.prepare(`INSERT INTO sensitive_action_authorizations
+      (token_hash,user_id,session_id,action,method,created_at,expires_at)
+      SELECT ?,user_id,id,'mcp_authorize','passkey',?,? FROM sessions WHERE token_hash=?`)
+      .bind(sha256Base64Url(authorization), now, now + 120_000, sha256Base64Url(sessionToken)).run();
     const approveRes = await mf.dispatchFetch(`${origin}/api/v1/integrations/authorization-request`, {
       method: 'POST',
       headers: {
@@ -1551,8 +1487,9 @@ test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent a
       body: JSON.stringify({
         authorizationQuery: `?${authParams.toString()}`,
         approved: true,
-        scopes: ['account.read', 'circles.read', 'links.read'],
+        scopes: ['account.read', 'account.write', 'circles.read', 'links.read'],
         circleIds: [enabledCircleId],
+        authorization,
       }),
     });
     expect(approveRes.status).toBe(200);
@@ -1573,7 +1510,12 @@ test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent a
     expect(tokRes.status).toBe(200);
     const { access_token: mcpToken } = await tokRes.json() as { access_token: string };
 
-    const beforeDisableLinks = await callMcpToolViaMiniflare(mf, mcpToken, 'li1_list_links', enabledCircleId, 1);
+    const home = await callMcpToolViaMiniflare(mf, mcpToken, 'update_account', { defaultHomeService: 'clip' }, 10);
+    expect(home.payload).toMatchObject({ updated: true, defaultHomeService: 'clip' });
+    const profile = await callMcpToolViaMiniflare(mf, mcpToken, 'get_account', {}, 11);
+    expect(profile.payload.defaultHomeService).toBe('clip');
+
+    const beforeDisableLinks = await callMcpToolViaMiniflare(mf, mcpToken, 'li1_list_links', { circleId: enabledCircleId }, 1);
     expect(beforeDisableLinks.isError).toBe(false);
 
     await accountDb.prepare(
@@ -1610,10 +1552,10 @@ test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent a
     };
     expect(JSON.parse(listCirclesRpc.result?.content?.[0]?.text ?? '[]')).toEqual([]);
 
-    const afterDisableCircle = await callMcpToolViaMiniflare(mf, mcpToken, 'get_circle', enabledCircleId, 3);
+    const afterDisableCircle = await callMcpToolViaMiniflare(mf, mcpToken, 'get_circle', { circleId: enabledCircleId }, 3);
     expect(afterDisableCircle.isError).toBe(true);
 
-    const afterDisableLinks = await callMcpToolViaMiniflare(mf, mcpToken, 'li1_list_links', enabledCircleId, 4);
+    const afterDisableLinks = await callMcpToolViaMiniflare(mf, mcpToken, 'li1_list_links', { circleId: enabledCircleId }, 4);
     expect(afterDisableLinks.isError).toBe(true);
     expect(JSON.stringify(afterDisableLinks.payload)).not.toContain('https://secret.example/after-disable');
 
@@ -1629,17 +1571,10 @@ test('[PR2-2] Remote MCP enforces external_integrations_enabled = 1 on consent a
     expect(webMcpRes.status).toBe(200);
     const webMcpCircles = (await webMcpRes.json() as { data: Array<{ id: string }> }).data;
     expect(webMcpCircles.map((c) => c.id).sort()).toEqual([disabledCircleId, enabledCircleId].sort());
-  } finally {
-    await mf.dispose();
-  }
-});
+  }));
 
-test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot leak out-of-scope integrations, guides, member usage PII, or mutate circle settings', async () => {
-  const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
-  const { mf, accountDb } = await createInProcessAccountMiniflare(path.join(outputDir, 'pr2-3-state'));
-  const origin = 'https://releasekit.app';
-
-  try {
+test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot leak out-of-scope integrations, guides, member usage PII, or mutate circle settings', () =>
+  withAccountWorker('pr2-3-state', async ({ mf, accountDb }) => {
     const now = Date.now();
     const circleId = randomUUID();
     const workA = randomUUID();
@@ -1647,20 +1582,8 @@ test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot 
     const ownerId = randomUUID();
     const limitedMemberId = randomUUID();
     const groupId = randomUUID();
-    const ownerSession = randomBytes(32).toString('base64url');
-    const limitedSession = randomBytes(32).toString('base64url');
-
-    for (const [uid, email, display, tok] of [
-      [ownerId, 'owner-secret@circle.example', 'Confidential Owner Name', ownerSession],
-      [limitedMemberId, 'limited@circle.example', 'Limited Integration Manager', limitedSession],
-    ] as const) {
-      await accountDb.prepare(
-        "INSERT INTO users(id, email, email_verified_at, display_name, theme, status, webauthn_user_id, created_at, updated_at) VALUES(?, ?, ?, ?, 'dark', 'active', ?, ?, ?)",
-      ).bind(uid, email, now, display, uid, now, now).run();
-      await accountDb.prepare(
-        "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
-      ).bind(randomUUID(), uid, base64UrlSha256(tok), now, now, now + 86_400_000, now + 86_400_000).run();
-    }
+    const ownerSession = await seedSession(accountDb, now, ownerId, 'Confidential Owner Name', 'owner-secret@circle.example');
+    const limitedSession = await seedSession(accountDb, now, limitedMemberId, 'Limited Integration Manager', 'limited@circle.example');
 
     await accountDb.prepare(
       "INSERT INTO circles(id, name, status, created_at, updated_at) VALUES(?, 'Scope Circle', 'active', ?, ?)",
@@ -1811,17 +1734,10 @@ test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot 
       expect(blocked.status, `${toolName} work-scoped`).toBe(403);
       expect(blocked.json.error?.code).toBe('WORK_SCOPE_RESTRICTED');
     }
-  } finally {
-    await mf.dispose();
-  }
-});
+  }));
 
-test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 assistLinkSearch enforces workScoped', async () => {
-  const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
-  const { mf, accountDb, bannerDb, li1Db } = await createInProcessAccountMiniflare(path.join(outputDir, 'pr2-4-state'));
-  const origin = 'https://releasekit.app';
-
-  try {
+test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 assistLinkSearch enforces workScoped', () =>
+  withAccountWorker('pr2-4-state', async ({ mf, accountDb, bannerDb, li1Db }) => {
     const now = Date.now();
     const circleId = randomUUID();
     const workA = randomUUID();
@@ -1829,20 +1745,8 @@ test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 
     const ownerId = randomUUID();
     const noWorkViewUserId = randomUUID();
     const groupId = randomUUID();
-    const ownerSession = randomBytes(32).toString('base64url');
-    const noWorkViewSession = randomBytes(32).toString('base64url');
-
-    for (const [uid, email, tok] of [
-      [ownerId, 'owner-hub@example.com', ownerSession],
-      [noWorkViewUserId, 'noworkview@example.com', noWorkViewSession],
-    ] as const) {
-      await accountDb.prepare(
-        "INSERT INTO users(id, email, email_verified_at, display_name, theme, status, webauthn_user_id, created_at, updated_at) VALUES(?, ?, ?, 'Hub User', 'dark', 'active', ?, ?, ?)",
-      ).bind(uid, email, now, uid, now, now).run();
-      await accountDb.prepare(
-        "INSERT INTO sessions(id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at, absolute_expires_at, revoked_at, authentication_method) VALUES(?, ?, ?, 'E2E', 'Playwright', NULL, ?, ?, ?, ?, NULL, 'passkey')",
-      ).bind(randomUUID(), uid, base64UrlSha256(tok), now, now, now + 86_400_000, now + 86_400_000).run();
-    }
+    const ownerSession = await seedSession(accountDb, now, ownerId, 'Hub User', 'owner-hub@example.com');
+    const noWorkViewSession = await seedSession(accountDb, now, noWorkViewUserId, 'Hub User', 'noworkview@example.com');
 
     await accountDb.prepare("INSERT INTO circles(id, name, status, created_at, updated_at) VALUES(?, 'Hub Circle', 'active', ?, ?)").bind(circleId, now, now).run();
     await accountDb.prepare("INSERT INTO circle_entitlements(circle_id, external_integrations_enabled, updated_at) VALUES(?, 1, ?)").bind(circleId, now).run();
@@ -1877,30 +1781,35 @@ test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 
       "INSERT INTO links(id, circle_id, work_id, code, destination_url, forward_query, memo, source, created_by_user_id, created_at, updated_at) VALUES(?, ?, ?, 'workb01', 'https://ungranted-b.example/secret', 0, 'SecretUngrantedWorkBMemo999', 'manual', ?, ?, ?)",
     ).bind(randomUUID(), circleId, workB, ownerId, now, now).run();
 
-    const noWorkViewIntRes = await mf.dispatchFetch(`${origin}/api/v1/integrations/circles/${circleId}/clients`, {
-      method: 'POST',
-      headers: { Origin: origin, Cookie: `__Host-account_session=${ownerSession}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Banner No WorkView',
-        description: '',
-        mode: 'service_account',
-        memberOnly: false,
-        permissions: ['banner.view'],
-        workIds: [],
-        redirectUris: [],
-      }),
-    });
-    expect(noWorkViewIntRes.status).toBe(201);
-    const noWorkViewInt = (await noWorkViewIntRes.json() as { data: { clientId: string; clientSecret: string } }).data;
-    const noWorkViewTok = (await (await mf.dispatchFetch(`${origin}/integration/v1/token`, {
-      method: 'POST',
-      headers: { 'CF-Connecting-IP': '198.51.100.40', 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: noWorkViewInt.clientId,
-        client_secret: noWorkViewInt.clientSecret,
-      }).toString(),
-    })).json() as { access_token: string }).access_token;
+    async function serviceToken(name: string, permissions: string[], workIds: string[], ip: string) {
+      const registration = await mf.dispatchFetch(`${origin}/api/v1/integrations/circles/${circleId}/clients`, {
+        method: 'POST',
+        headers: { Origin: origin, Cookie: `__Host-account_session=${ownerSession}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          description: '',
+          mode: 'service_account',
+          memberOnly: false,
+          permissions,
+          workIds,
+          redirectUris: [],
+        }),
+      });
+      expect(registration.status).toBe(201);
+      const client = (await registration.json() as { data: { clientId: string; clientSecret: string } }).data;
+      const issued = await mf.dispatchFetch(`${origin}/integration/v1/token`, {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': ip, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'client_credentials',
+          client_id: client.clientId,
+          client_secret: client.clientSecret,
+        }).toString(),
+      });
+      expect(issued.status).toBe(200);
+      return (await issued.json() as { access_token: string }).access_token;
+    }
+    const noWorkViewTok = await serviceToken('Banner No WorkView', ['banner.view'], [], '198.51.100.40');
 
     for (const toolName of ['banner_get_note', 'banner_list_circle_banners', 'banner_list_banners']) {
       const res = await mf.dispatchFetch(`${origin}/integration/v1/tools/call`, {
@@ -1934,30 +1843,7 @@ test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 
     expect(navSearchJson.data.services.banner).toBe('forbidden');
     expect(navSearchRaw).not.toContain('SecretCircleBannerName999');
 
-    const workALi1IntRes = await mf.dispatchFetch(`${origin}/api/v1/integrations/circles/${circleId}/clients`, {
-      method: 'POST',
-      headers: { Origin: origin, Cookie: `__Host-account_session=${ownerSession}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Work A LI1 Assist',
-        description: '',
-        mode: 'service_account',
-        memberOnly: false,
-        permissions: ['work.view', 'link.view'],
-        workIds: [workA],
-        redirectUris: [],
-      }),
-    });
-    expect(workALi1IntRes.status).toBe(201);
-    const workALi1Int = (await workALi1IntRes.json() as { data: { clientId: string; clientSecret: string } }).data;
-    const workALi1Tok = (await (await mf.dispatchFetch(`${origin}/integration/v1/token`, {
-      method: 'POST',
-      headers: { 'CF-Connecting-IP': '198.51.100.41', 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: workALi1Int.clientId,
-        client_secret: workALi1Int.clientSecret,
-      }).toString(),
-    })).json() as { access_token: string }).access_token;
+    const workALi1Tok = await serviceToken('Work A LI1 Assist', ['work.view', 'link.view'], [workA], '198.51.100.41');
 
     const ungrantedListRes = await mf.dispatchFetch(`${origin}/integration/v1/tools/call`, {
       method: 'POST',
@@ -2090,7 +1976,206 @@ test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 
     expect(allowedAssist.links.map((item: { code: string }) => item.code)).toEqual(['worka01']);
     expect(aiPrompts.length).toBe(1);
     expect(aiPrompts[0]).not.toContain('SecretUngrantedWorkBMemo999');
-  } finally {
-    await mf.dispose();
-  }
-});
+  }));
+
+test('integration media and tools enforce bearer identity, permissions and work boundaries', () =>
+  withAccountWorker('integration-media', async ({ mf, accountDb: db }) => {
+    const now = Date.now();
+    const user = randomUUID(), circle = randomUUID(), work = randomUUID(), other = randomUUID();
+    const client = randomUUID(), service = randomUUID(), grant = randomUUID();
+    const token = randomBytes(32).toString('base64url');
+    const serviceToken = randomBytes(32).toString('base64url');
+    const sql = (query: string, ...args: (string | number | null)[]) => db.prepare(query).bind(...args).run();
+    await sql("INSERT INTO users(id,email,email_verified_at,display_name,status,webauthn_user_id,created_at,updated_at) VALUES(?,'media@example.com',?,'Media','active',?,?,?)", user, now, user, now, now);
+    await sql("INSERT INTO circles(id,name,status,created_at,updated_at) VALUES(?,'Media','active',?,?)", circle, now, now);
+    await sql("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'owner',?)", circle, user, now);
+    await sql('INSERT INTO circle_entitlements(circle_id,external_integrations_enabled,updated_at) VALUES(?,1,?)', circle, now);
+    for (const id of [work, other]) {
+      await sql("INSERT INTO works(id,circle_id,name,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)", id, circle, id, now, now);
+    }
+    await sql(`INSERT INTO circle_integrations(id,circle_id,name,description,mode,member_only,client_id,redirect_uris_json,status,created_by,created_at,updated_at)
+      VALUES(?,?,'App','','user_authorized',0,?,'["https://example.com/cb"]','active',?,?,?),
+            (?,?,'Service','','service_account',0,?,'[]','active',?,?,?)`,
+      client, circle, randomUUID(), user, now, now, service, circle, randomUUID(), user, now, now);
+    await sql('INSERT INTO circle_integration_user_grants(id,integration_id,user_id,created_at,member_only,all_works) VALUES(?,?,?,?,0,0)', grant, client, user, now);
+    await sql('INSERT INTO circle_integration_user_grant_works(grant_id,work_id) VALUES(?,?)', grant, work);
+    for (const permission of ['circle.view', 'work.view']) {
+      await sql('INSERT INTO circle_integration_permissions(integration_id,permission) VALUES(?,?),(?,?)', client, permission, service, permission);
+      await sql('INSERT INTO circle_integration_user_grant_permissions(grant_id,permission) VALUES(?,?)', grant, permission);
+    }
+    await sql(`INSERT INTO circle_integration_tokens(token_hash,integration_id,grant_id,user_id,created_at,expires_at)
+      VALUES(?,?,?,?,?,?),(?,?,NULL,NULL,?,?)`, sha256Base64Url(token), client, grant, user, now, now + 600_000,
+      sha256Base64Url(serviceToken), service, now, now + 600_000);
+
+    const get = (path: string, bearer = token) => mf.dispatchFetch(origin + '/integration/v1' + path, {
+      headers: bearer ? { Authorization: 'Bearer ' + bearer } : {},
+    });
+    const avatar = '/account/me/avatar';
+    const icon = '/circles/' + circle + '/icon';
+    const workIcon = (id: string) => '/circles/' + circle + '/works/' + id + '/icon';
+    const paths = [avatar, icon, workIcon(work)];
+    const png = readFileSync('public/favicon.png');
+    const { MEDIA: media } = await mf.getBindings<Pick<import('../../worker/types').Bindings, 'MEDIA'>>();
+    for (const path of paths) {
+      expect((await get(path, '')).status).toBe(401);
+      expect((await get(path, randomBytes(32).toString('base64url'))).status).toBe(401);
+      expect((await get(path)).status).toBe(404);
+      const sessionOnly = await mf.dispatchFetch(origin + '/api/v1' + path, { headers: { Authorization: 'Bearer ' + token } });
+      expect(sessionOnly.status).toBe(401);
+    }
+    await sql('UPDATE users SET avatar_key=? WHERE id=?', avatar, user);
+    await sql('UPDATE circles SET icon_key=? WHERE id=?', icon, circle);
+    await sql('UPDATE works SET icon_key=? WHERE circle_id=?', workIcon(work), circle);
+    for (const path of paths) {
+      expect((await get(path)).status).toBe(404);
+      await media.put(path, png, { httpMetadata: { contentType: 'image/png' } });
+      const response = await get(path);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('Content-Type')).toBe('image/png');
+      expect(response.headers.get('Cache-Control')).toBe('private, max-age=300');
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(png);
+    }
+    expect((await get(avatar, serviceToken)).status).toBe(403);
+    expect((await get(icon, serviceToken)).status).toBe(200);
+    expect((await get('/circles/' + randomUUID() + '/icon')).status).toBe(403);
+    expect((await get(workIcon(other))).status).toBe(403);
+    expect((await get(workIcon(work).replace(circle, randomUUID()))).status).toBe(403);
+    expect((await get(workIcon(other), serviceToken)).status).toBe(200);
+    await sql("UPDATE works SET status='deleted' WHERE id=?", work);
+    expect((await get(workIcon(work))).status).toBe(403);
+    await sql('DELETE FROM circle_integration_user_grant_permissions WHERE grant_id=?', grant);
+    expect((await get(icon)).status).toBe(403);
+    const call = (name: string, input: Record<string, string> = {}) => mf.dispatchFetch(origin + '/integration/v1/tools/call', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, input }),
+    });
+    await sql("INSERT INTO circle_integration_permissions(integration_id,permission) VALUES(?,'banner.view')", client);
+    await sql("INSERT INTO circle_integration_user_grant_permissions(grant_id,permission) VALUES(?,'banner.view')", grant);
+    expect((await call('get_account')).status).toBe(403);
+    expect((await call('list_circles')).status).toBe(403);
+    expect((await get(avatar)).status).toBe(403);
+    expect((await call('banner_list_banners', { circleId: circle })).status).toBe(403);
+    await sql("INSERT INTO circle_integration_user_grant_permissions(grant_id,permission) VALUES(?,'work.view')", grant);
+    expect((await call('get_account')).status).toBe(403);
+    expect((await call('list_circles')).status).toBe(200);
+    expect((await call('banner_list_banners', { circleId: circle })).status).toBe(200);
+    await sql("DELETE FROM circle_integration_user_grant_permissions WHERE grant_id=? AND permission='work.view'", grant);
+    await sql("INSERT INTO circle_integration_permissions(integration_id,permission) VALUES(?,'integration.manage')", client);
+    await sql("INSERT INTO circle_integration_user_grant_permissions(grant_id,permission) VALUES(?,'integration.manage')", grant);
+    expect((await call('list_circles')).status).toBe(200);
+    expect((await call('get_account')).status).toBe(403);
+    await sql('UPDATE circle_integration_tokens SET expires_at=? WHERE integration_id=?', now - 1, service);
+    expect((await get(icon, serviceToken)).status).toBe(401);
+    await sql('UPDATE circle_integration_user_grants SET revoked_at=? WHERE id=?', now, grant);
+    expect((await get(avatar)).status).toBe(401);
+  }));
+
+test('li1 hides other circles’ links but reports missing permissions to members', () =>
+  withAccountWorker('li1-access', async ({ mf, accountDb, li1Db }) => {
+    const now = Date.now();
+    const member = randomUUID();
+    const token = randomBytes(32).toString('base64url');
+    await accountDb.prepare("INSERT INTO users(id,email,email_verified_at,display_name,status,webauthn_user_id,created_at,updated_at) VALUES(?,'member@example.com',?,'Member','active',?,?,?)")
+      .bind(member, now, member, now, now).run();
+    await accountDb.prepare("INSERT INTO sessions(id,user_id,token_hash,device_name,user_agent,created_at,last_used_at,expires_at,absolute_expires_at) VALUES(?,?,?,'test','test',?,?,?,?)")
+      .bind(randomUUID(), member, sha256Base64Url(token), now, now, now + 600_000, now + 600_000).run();
+
+    const ownCircle = randomUUID();
+    const ownLink = randomUUID();
+    const foreignLink = randomUUID();
+    for (const [circle, link, code] of [[ownCircle, ownLink, 'member1'], [randomUUID(), foreignLink, 'foreign']]) {
+      await accountDb.prepare("INSERT INTO circles(id,name,status,created_at,updated_at) VALUES(?,?,'active',?,?)")
+        .bind(circle, code, now, now).run();
+      await li1Db.prepare("INSERT INTO links(id,circle_id,code,destination_url,forward_query,memo,source,created_by_user_id,created_at,updated_at) VALUES(?,?,?,'https://example.com',0,'','manual',?,?,?)")
+        .bind(link, circle, code, randomUUID(), now, now).run();
+    }
+    await accountDb.prepare("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'member',?)")
+      .bind(ownCircle, member, now).run();
+
+    const headers = { Origin: origin, Cookie: '__Host-account_session=' + token, 'Content-Type': 'application/json' };
+    const missing = randomUUID();
+    for (const [method, suffix, data] of [
+      ['GET', '/history', undefined],
+      ['PATCH', '', { forwardQuery: true }],
+      ['PATCH', '/memo', { memo: 'updated' }],
+      ['PATCH', '/work', { workId: null }],
+      ['PATCH', '/pause', { paused: true }],
+      ['PUT', '/schedule', { destinationUrl: 'https://example.org', switchAt: now + 600_000, revertAt: null }],
+      ['DELETE', '/schedule', undefined],
+      ['DELETE', '', undefined],
+    ] as const) {
+      await test.step(method + ' /links/:id' + suffix, async () => {
+        const request = async (id: string) => {
+          const response = await mf.dispatchFetch(origin + '/api/v1/li1/links/' + id + suffix, {
+            method, headers, body: JSON.stringify(data),
+          });
+          const { error } = await response.json() as { error: { code: string; message: string } };
+          return { status: response.status, code: error.code, message: error.message };
+        };
+        const absent = await request(missing);
+        expect(absent).toEqual({ status: 404, code: 'LINK_NOT_FOUND', message: 'リンクが見つかりません。' });
+        expect(await request(foreignLink)).toEqual(absent);
+        expect(await request(ownLink)).toMatchObject({ status: 403, code: 'PERMISSION_DENIED' });
+      });
+    }
+  }));
+
+test('OAuth redirect URIs are checked before KV registration and on both consent decisions', () =>
+  withAccountWorker('oauth-redirect', async ({ mf, accountDb }) => {
+    const { OAUTH_KV: kv } = await mf.getBindings<Pick<import('../../worker/types').Bindings, 'OAUTH_KV'>>();
+    const register = (redirect_uris: string[]) => mf.dispatchFetch(origin + '/oauth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.42' },
+      body: JSON.stringify({ client_name: 'Redirect test', redirect_uris, token_endpoint_auth_method: 'none' }),
+    });
+    const https = 'https://client.example/callback';
+    const legacy = 'http://169.254.169.254/';
+    const rejected = [
+      legacy, 'http://example.com/callback', 'http://127.0.0.2/cb', 'http://0.0.0.0/cb', 'http://10.0.0.1/cb',
+      'http://[::ffff:127.0.0.1]/cb', 'http://localhost.evil.example/cb', 'http://localhost./cb',
+      'http://127.0.0.1./cb', 'http://user:pass@localhost/cb', 'https://client.example/cb#frag',
+    ];
+    for (const uris of [...rejected.map(uri => [uri]), [https, legacy]]) {
+      const response = await register(uris);
+      expect(response.status, uris.join(', ')).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_client_metadata' });
+    }
+    expect((await kv.list({ prefix: 'client:' })).keys).toHaveLength(0);
+
+    for (const uri of [
+      'http://localhost:8787/callback', 'http://127.0.0.1:18881/callback',
+      'http://[::1]:8787/callback', 'cursor://anysphere.cursor-mcp/oauth/callback',
+    ]) {
+      const response = await register([uri]);
+      expect(response.status, uri).toBe(201);
+      expect(await response.json()).toMatchObject({ redirect_uris: [uri] });
+    }
+    const registration = await register([https]);
+    expect(registration.status).toBe(201);
+    const { client_id } = await registration.json() as { client_id: string };
+    const key = 'client:' + client_id;
+    const client = await kv.get<Record<string, unknown>>(key, 'json');
+    expect(client).toMatchObject({ redirectUris: [https] });
+    await kv.put(key, JSON.stringify({ ...client, redirectUris: [legacy] }));
+
+    const token = await seedSession(accountDb, Date.now(), randomUUID(), 'Redirect test');
+    const headers = { Origin: origin, Cookie: '__Host-account_session=' + token, 'Content-Type': 'application/json' };
+    const endpoint = origin + '/api/v1/integrations/authorization-request';
+    const query = '?' + new URLSearchParams({
+      client_id, redirect_uri: legacy, response_type: 'code', scope: 'account.read', state: 'test',
+      code_challenge: sha256Base64Url(randomBytes(32).toString('base64url')), code_challenge_method: 'S256',
+      resource: origin + '/mcp',
+    });
+    for (const approved of [undefined, false, true]) {
+      const response = approved === undefined
+        ? await mf.dispatchFetch(endpoint + query, { headers })
+        : await mf.dispatchFetch(endpoint, {
+          method: 'POST', headers,
+          body: JSON.stringify({ authorizationQuery: query, approved, scopes: ['account.read'], circleIds: [] }),
+        });
+      expect(response.status).toBe(422);
+      expect(await response.json()).toMatchObject({
+        error: { code: 'INVALID_AUTHORIZATION_REQUEST', message: 'このリダイレクト先URLは使用できません。' },
+      });
+    }
+  }));

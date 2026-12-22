@@ -10,6 +10,9 @@ import {
   applySymbolUploadLimiter,
   buildTyranoArchive,
   bulkUpdateIssues,
+  mergeIssues,
+  bulkUpdateFeedbackReports,
+  bulkDeleteFeedbackReports,
   deleteFeedbackReport,
   deleteIssue,
   buildIssuesReport,
@@ -40,38 +43,26 @@ import {
 } from "@service-arito/clip-core/worker";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { requireAuth } from "../core/auth";
+import { requireServiceAuth, sessionIdentity } from "../core/auth";
 import { createAccountClipEnv, createAccountClipIngestBridge } from "../core/clip-runtime";
 import { ApiError, jsonData } from "../core/http";
+import { resourceId } from "../core/resource-id";
 import { authorizeClipSession } from "../core/internal-sso";
 import type { AppEnv } from "../types";
 
 const clip = new Hono<AppEnv>();
-clip.use("*", requireAuth);
+clip.use("*", requireServiceAuth);
 
-function sessionIdentity(c: Context<AppEnv>) {
-  return {
-    userId: c.get("user").id,
-    accountSessionId: c.get("session").id,
-  };
-}
-
-type AuthorizedClipSession = Awaited<ReturnType<typeof authorizeClipSession>>;
-
-function findAuthorizedWork(
-  auth: AuthorizedClipSession,
-  projectId: string,
-  requiredPermission: "clip.view" | "clip.manage",
-) {
-  const parsedId = z.uuid().safeParse(projectId);
-  if (!parsedId.success) throw new ApiError(404, "PROJECT_NOT_FOUND", "作品が見つかりません。");
+async function authorizeProject(c: Context<AppEnv>, requiredPermission: "clip.view" | "clip.manage") {
+  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
+  const projectId = resourceId("project", c.req.param("projectId"));
   for (const circle of auth.circles) {
-    const work = circle.works.find((entry) => entry.id === parsedId.data);
+    const work = circle.works.find((entry) => entry.id === projectId);
     if (work) {
       if (!circle.permissions.includes("clip.view") || !circle.permissions.includes(requiredPermission)) {
         throw new ApiError(403, "PERMISSION_REQUIRED", "この作品でこの操作を行う権限がありません。");
       }
-      return { circle, work };
+      return { scope: { circleId: circle.id, projectId: work.id }, work };
     }
   }
   throw new ApiError(403, "PERMISSION_REQUIRED", "この作品を表示する権限がありません。");
@@ -132,19 +123,26 @@ clip.get("/projects", async (c) => {
   });
 });
 
-clip.get("/projects/:projectId/setup", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const setup = await createAccountClipIngestBridge(c.env).getProjectSetup({
-    circleId: circle.id,
-    projectId: work.id,
-  });
-  return jsonData(c, setup);
-});
+type ProjectAccess = Awaited<ReturnType<typeof authorizeProject>>;
 
-clip.patch("/projects/:projectId/setup", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
+function projectRoute(
+  permission: "clip.view" | "clip.manage",
+  handle: (c: Context<AppEnv>, access: ProjectAccess) => Promise<Response>,
+) {
+  return async (c: Context<AppEnv>) => handle(c, await authorizeProject(c, permission));
+}
+
+function eventIdFrom(value: string) {
+  const parsed = EVENT_ID_SCHEMA.safeParse(value);
+  if (!parsed.success) throw new ApiError(404, "EVENT_NOT_FOUND", "イベントが見つかりません。");
+  return parsed.data;
+}
+
+clip.get("/projects/:projectId/setup", projectRoute("clip.view", async (c, { scope }) => {
+  return jsonData(c, await createAccountClipIngestBridge(c.env).getProjectSetup(scope));
+}));
+
+clip.patch("/projects/:projectId/setup", projectRoute("clip.manage", async (c, { scope }) => {
   const body = await readJsonBody(
     c.req.raw,
     z.object({
@@ -163,61 +161,36 @@ clip.patch("/projects/:projectId/setup", async (c) => {
     ),
   );
   const setup = await createAccountClipIngestBridge(c.env).updateProjectSettings(
-    { circleId: circle.id, projectId: work.id },
+    scope,
     body,
   );
   return jsonData(c, setup);
-});
+}));
 
-clip.post("/projects/:projectId/token/rotate", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  const setup = await createAccountClipIngestBridge(c.env).rotateIngestToken({
-    circleId: circle.id,
-    projectId: work.id,
-  });
-  return jsonData(c, setup);
-});
+clip.post("/projects/:projectId/token/rotate", projectRoute("clip.manage", async (c, { scope }) => {
+  return jsonData(c, await createAccountClipIngestBridge(c.env).rotateIngestToken(scope));
+}));
 
-clip.get("/projects/:projectId/dsn", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const dsnInfo = await createAccountClipIngestBridge(c.env).getProjectDsnSetup({
-    circleId: circle.id,
-    projectId: work.id,
-  });
-  return jsonData(c, dsnInfo);
-});
+clip.get("/projects/:projectId/dsn", projectRoute("clip.manage", async (c, { scope }) => {
+  return jsonData(c, await createAccountClipIngestBridge(c.env).getProjectDsnSetup(scope));
+}));
 
-clip.post("/projects/:projectId/dsn/rotate", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  const { dsn, setup } = await createAccountClipIngestBridge(c.env).rotateProjectDsnKey({
-    circleId: circle.id,
-    projectId: work.id,
-  });
+clip.post("/projects/:projectId/dsn/rotate", projectRoute("clip.manage", async (c, { scope }) => {
+  const { dsn, setup } = await createAccountClipIngestBridge(c.env).rotateProjectDsnKey(scope);
   return jsonData(c, { ...dsn, setup });
-});
+}));
 
-clip.get("/projects/:projectId/releases", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
+clip.get("/projects/:projectId/releases", projectRoute("clip.view", async (c, { scope }) => {
   const environment = c.req.query("environment")?.trim() || undefined;
   const limitRaw = Number(c.req.query("limit") ?? 20);
-  const [releases, hourlyTrend] = await Promise.all([
-    listReleaseHealth(
-      c.env.CLIP_DB,
-      { circleId: circle.id, projectId: work.id },
-      { environment, limit: Number.isFinite(limitRaw) ? limitRaw : 20 },
-    ),
-    readProjectHourlyTrend(c.env.CLIP_DB, work.id, 24),
-  ]);
+  const releases = await listReleaseHealth(c.env.CLIP_DB, scope, {
+    environment, limit: Number.isFinite(limitRaw) ? limitRaw : 20,
+  });
+  const hourlyTrend = releases[0]?.hourlyTrend ?? await readProjectHourlyTrend(c.env.CLIP_DB, scope.projectId, 24);
   return jsonData(c, { releases, hourlyTrend });
-});
+}));
 
-clip.put("/projects/:projectId/releases/:version/logset", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
+clip.put("/projects/:projectId/releases/:version/logset", projectRoute("clip.manage", async (c, { scope }) => {
   let version = "";
   try {
     version = decodeURIComponent(c.req.param("version") ?? "").trim();
@@ -237,31 +210,24 @@ clip.put("/projects/:projectId/releases/:version/logset", async (c) => {
     }).strict(),
     16 * 1024,
   );
-  const data = await linkReleaseChangelog(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, {
+  return jsonData(c, await linkReleaseChangelog(c.env.CLIP_DB, scope, {
     version,
     environment: body.environment,
     logsetEntryId: body.logsetEntryId,
     logsetUrl: body.logsetUrl,
     logsetTitle: body.logsetTitle,
-  });
-  return jsonData(c, data);
-});
+  }));
+}));
 
 clip.post("/projects/:projectId/symbols/upload-token", async (c) => {
   rejectPublicDsnAuthOnSymbolRoutes(c.req.raw);
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  const data = await createAccountClipIngestBridge(c.env).issueSymbolUploadToken({
-    circleId: circle.id,
-    projectId: work.id,
-  });
+  const { scope } = await authorizeProject(c, "clip.manage");
+  const data = await createAccountClipIngestBridge(c.env).issueSymbolUploadToken(scope);
   return jsonData(c, data, 201);
 });
 
-clip.post("/projects/:projectId/symbols/sourcemap", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  await applySymbolUploadLimiter(c.env.CLIP_SYMBOL_UPLOAD_LIMITER, work.id);
+clip.post("/projects/:projectId/symbols/sourcemap", projectRoute("clip.manage", async (c, { scope }) => {
+  await applySymbolUploadLimiter(c.env.CLIP_SYMBOL_UPLOAD_LIMITER, scope.projectId);
   const rawText = await readBoundedText(c.req.raw, SOURCEMAP_MAX_BYTES, c.req.raw.signal);
   const queryRelease = c.req.query("release")?.trim() ?? "";
   const queryObjectName = c.req.query("objectName")?.trim() ?? c.req.query("name")?.trim() ?? "";
@@ -284,20 +250,19 @@ clip.post("/projects/:projectId/symbols/sourcemap", async (c) => {
     throw new ApiError(422, "INVALID_JSON", "Source Map の JSON を確認してください。");
   }
 
-  const uploaded = await uploadSourceMap(createAccountClipEnv(c.env), { circleId: circle.id, projectId: work.id }, {
+  const uploaded = await uploadSourceMap(createAccountClipEnv(c.env), scope, {
     rawText: mapText,
     release,
     objectName,
     debugId,
   });
   return jsonData(c, uploaded, 201);
-});
+}));
 
 clip.post("/projects/:projectId/symbols/dif", async (c) => {
   rejectPublicDsnAuthOnSymbolRoutes(c.req.raw);
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  await applySymbolUploadLimiter(c.env.CLIP_SYMBOL_UPLOAD_LIMITER, work.id);
+  const { scope } = await authorizeProject(c, "clip.manage");
+  await applySymbolUploadLimiter(c.env.CLIP_SYMBOL_UPLOAD_LIMITER, scope.projectId);
 
   const rawCt = c.req.header("Content-Type") ?? "";
   const ct = rawCt.toLowerCase();
@@ -334,7 +299,7 @@ clip.post("/projects/:projectId/symbols/dif", async (c) => {
     bytes = rawBodyBytes;
   }
 
-  const uploaded = await storeDebugFileBinary(createAccountClipEnv(c.env), { circleId: circle.id, projectId: work.id }, {
+  const uploaded = await storeDebugFileBinary(createAccountClipEnv(c.env), scope, {
     bytes,
     name,
     fileType,
@@ -348,36 +313,28 @@ clip.post("/projects/:projectId/symbols/dif", async (c) => {
 
 clip.get("/projects/:projectId/symbols", async (c) => {
   rejectPublicDsnAuthOnSymbolRoutes(c.req.raw);
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const files = await listDebugFiles(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id });
+  const { scope } = await authorizeProject(c, "clip.view");
+  const files = await listDebugFiles(c.env.CLIP_DB, scope);
   return jsonData(c, { files });
 });
 
-clip.post("/projects/:projectId/test-error", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
+clip.post("/projects/:projectId/test-error", projectRoute("clip.manage", async (c, { scope }) => {
   const body = await readJsonBody(c.req.raw, z.object({ engine: z.enum(ENGINES).optional() }).strict());
   const result = await createAccountClipIngestBridge(c.env).sendTestError(
-    { circleId: circle.id, projectId: work.id },
+    scope,
     body.engine ?? "rpgmaker",
   );
   return jsonData(c, result);
-});
+}));
 
-clip.get("/projects/:projectId/plugins/:target", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
+clip.get("/projects/:projectId/plugins/:target", projectRoute("clip.manage", async (c, { scope }) => {
   const target = c.req.param("target");
   const versionParam = c.req.query("version")?.trim() ?? "";
   if (versionParam && !SAFE_PLUGIN_GAME_VERSION_RE.test(versionParam)) {
     throw new ApiError(422, "INVALID_GAME_VERSION", "version パラメータは半角英数字と . _ + - のみ（1〜100文字）で指定してください。");
   }
   const gameVersion = versionParam || "1.0.0";
-  const config = await createAccountClipIngestBridge(c.env).getProjectPluginConfig({
-    circleId: circle.id,
-    projectId: work.id,
-  });
+  const config = await createAccountClipIngestBridge(c.env).getProjectPluginConfig(scope);
 
   const commonHeaders = {
     "Cache-Control": "private, no-store",
@@ -395,28 +352,23 @@ clip.get("/projects/:projectId/plugins/:target", async (c) => {
       },
     });
   }
-  if (target === "tyrano-zip") {
-    const archive = buildTyranoArchive({ ...config, gameVersion });
-    return new Response(archive, {
+  if (target === "tyrano-zip" || target === "tyrano-tbp") {
+    const zip = target === "tyrano-zip";
+    return new Response(buildTyranoArchive({ ...config, gameVersion }), {
       headers: {
         ...commonHeaders,
-        "Content-Type": "application/zip",
-        "Content-Disposition": 'attachment; filename="clip_error.zip"',
-      },
-    });
-  }
-  if (target === "tyrano-tbp") {
-    const archive = buildTyranoArchive({ ...config, gameVersion });
-    return new Response(archive, {
-      headers: {
-        ...commonHeaders,
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": 'attachment; filename="clip_error.tbp"',
+        "Content-Type": zip ? "application/zip" : "application/octet-stream",
+        "Content-Disposition": zip ? 'attachment; filename="clip_error.zip"' : 'attachment; filename="clip_error.tbp"',
       },
     });
   }
   throw new ApiError(404, "PLUGIN_TARGET_NOT_FOUND", "指定されたプラグイン形式が見つかりません。");
-});
+}));
+
+const triageSchema = z.strictObject({
+  status: z.enum(ISSUE_STATUSES).optional(),
+  note: z.string().max(4000).optional(),
+}).refine(v => v.status !== undefined || v.note !== undefined, "変更項目を指定してください。");
 
 const listIssuesQuerySchema = z.object({
   status: z.enum([...ISSUE_STATUSES, "all"] as const).optional(),
@@ -433,28 +385,30 @@ const listIssuesQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).max(10_000).optional(),
 }).strict();
 
-clip.get("/projects/:projectId/issues", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
+clip.get("/projects/:projectId/issues", projectRoute("clip.view", async (c, { scope }) => {
   const rawQuery = Object.fromEntries(Object.entries(c.req.query()).filter(([, value]) => value !== ""));
   const parsed = listIssuesQuerySchema.safeParse(rawQuery);
   if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "検索条件を確認してください。");
-  const data = await listIssues(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, parsed.data);
-  return jsonData(c, data);
-});
+  return jsonData(c, await listIssues(c.env.CLIP_DB, scope, parsed.data));
+}));
 
 const issueIdsSchema = z.array(z.uuid()).min(1).max(50);
 
-clip.post("/projects/:projectId/issues/bulk", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
+clip.post("/projects/:projectId/issues/merge", projectRoute("clip.manage", async (c, { scope }) => {
+  const input = await readJsonBody(c.req.raw, z.strictObject({
+    targetIssueId: z.uuid(),
+    sourceIssueIds: z.array(z.uuid()).min(1).max(49),
+  }));
+  return jsonData(c, await mergeIssues(c.env.CLIP_DB, scope, input));
+}));
+
+clip.post("/projects/:projectId/issues/bulk", projectRoute("clip.manage", async (c, { scope }) => {
   const { issueIds, status } = await readJsonBody(c.req.raw, z.strictObject({
     issueIds: issueIdsSchema,
     status: z.enum(ISSUE_STATUSES),
   }));
-  const data = await bulkUpdateIssues(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, issueIds, { status });
-  return jsonData(c, data);
-});
+  return jsonData(c, await bulkUpdateIssues(c.env.CLIP_DB, scope, issueIds, { status }));
+}));
 
 const exportQuerySchema = listIssuesQuerySchema.omit({ offset: true }).extend({
   limit: z.coerce.number().int().min(1).max(50).optional(),
@@ -463,115 +417,78 @@ const exportQuerySchema = listIssuesQuerySchema.omit({ offset: true }).extend({
   format: z.enum(["markdown", "json"]).optional(),
 }).strict();
 
-clip.get("/projects/:projectId/issues/export", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
+clip.get("/projects/:projectId/issues/export", projectRoute("clip.view", async (c, { scope, work }) => {
   const rawQuery = Object.fromEntries(Object.entries(c.req.query()).filter(([key, value]) => key === "issueIds" || value !== ""));
   const parsed = exportQuerySchema.safeParse(rawQuery);
   if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "条件を確認してください。");
   const { format = "markdown", limit = 20, sort = "occurrences", includeIssueIds, issueIds, ...filters } = parsed.data;
-  const scope = { circleId: circle.id, projectId: work.id };
   const items = issueIds
     ? await getIssuesByIds(c.env.CLIP_DB, scope, issueIds)
     : (await listIssues(c.env.CLIP_DB, scope, { ...filters, sort, limit })).items;
-  const report = await buildIssuesReport(c.env.CLIP_DB, work.id, work.name, items, format);
+  const report = await buildIssuesReport(c.env.CLIP_DB, scope.projectId, work.name, items, format);
   if (includeIssueIds !== "true") return jsonData(c, report);
   return jsonData(c, { ...report, issueIds: items.map((issue) => issue.id) });
-});
+}));
 
-clip.get("/projects/:projectId/issues/:issueId", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const issueId = z.uuid().safeParse(c.req.param("issueId"));
-  if (!issueId.success) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
-  const data = await getIssueDetail(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, issueId.data, 20, c.env.CLIP_EVENTS);
-  return jsonData(c, data);
-});
+clip.get("/projects/:projectId/issues/:issueId", projectRoute("clip.view", async (c, { scope }) => {
+  const issueId = resourceId("issue", c.req.param("issueId"));
+  return jsonData(c, await getIssueDetail(c.env.CLIP_DB, scope, issueId, 20, c.env.CLIP_EVENTS));
+}));
 
-clip.patch("/projects/:projectId/issues/:issueId", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  const issueId = z.uuid().safeParse(c.req.param("issueId"));
-  if (!issueId.success) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
-  const body = await readJsonBody(
-    c.req.raw,
-    z.object({
-      status: z.enum(ISSUE_STATUSES).optional(),
-      note: z.string().max(4000).optional(),
-    }).strict().refine((v) => v.status !== undefined || v.note !== undefined, "変更項目を指定してください。"),
-  );
-  const data = await updateIssue(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, issueId.data, body);
-  return jsonData(c, data);
-});
+clip.patch("/projects/:projectId/issues/:issueId", projectRoute("clip.manage", async (c, { scope }) => {
+  const issueId = resourceId("issue", c.req.param("issueId"));
+  const body = await readJsonBody(c.req.raw, triageSchema);
+  return jsonData(c, await updateIssue(c.env.CLIP_DB, scope, issueId, body));
+}));
 
-clip.delete("/projects/:projectId/issues/:issueId", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  const issueId = z.uuid().safeParse(c.req.param("issueId"));
-  if (!issueId.success) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
-  const data = await deleteIssue(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, issueId.data);
-  return jsonData(c, data);
-});
+clip.delete("/projects/:projectId/issues/:issueId", projectRoute("clip.manage", async (c, { scope }) => {
+  const issueId = resourceId("issue", c.req.param("issueId"));
+  return jsonData(c, await deleteIssue(c.env.CLIP_DB, scope, issueId));
+}));
 
-clip.post("/projects/:projectId/issues/:issueId/resymbolicate", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  const issueId = z.uuid().safeParse(c.req.param("issueId"));
-  if (!issueId.success) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
-  const data = await createAccountClipIngestBridge(c.env).resymbolicateIssue(
-    { circleId: circle.id, projectId: work.id },
-    issueId.data,
-  );
-  return jsonData(c, data);
-});
+clip.post("/projects/:projectId/issues/:issueId/resymbolicate", projectRoute("clip.manage", async (c, { scope }) => {
+  const issueId = resourceId("issue", c.req.param("issueId"));
+  return jsonData(c, await createAccountClipIngestBridge(c.env).resymbolicateIssue(
+    scope,
+    issueId,
+  ));
+}));
 
-clip.get("/projects/:projectId/issues/:issueId/events", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const issueId = z.uuid().safeParse(c.req.param("issueId"));
-  if (!issueId.success) throw new ApiError(404, "ISSUE_NOT_FOUND", "エラーが見つかりません。");
+clip.get("/projects/:projectId/issues/:issueId/events", projectRoute("clip.view", async (c, { scope }) => {
+  const issueId = resourceId("issue", c.req.param("issueId"));
   const limit = Number(c.req.query("limit") ?? 20);
   const offset = Number(c.req.query("offset") ?? 0);
-  const data = await listIssueEvents(
+  return jsonData(c, await listIssueEvents(
     c.env.CLIP_DB,
-    { circleId: circle.id, projectId: work.id },
-    issueId.data,
+    scope,
+    issueId,
     Number.isFinite(limit) ? limit : 20,
     Number.isFinite(offset) ? offset : 0,
-  );
-  return jsonData(c, data);
-});
+  ));
+}));
 
 const EVENT_ID_SCHEMA = z.string().regex(
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu,
 );
 
 clip.get("/projects/:projectId/events/:eventId", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const eventId = EVENT_ID_SCHEMA.safeParse(c.req.param("eventId"));
-  if (!eventId.success) throw new ApiError(404, "EVENT_NOT_FOUND", "イベントが見つかりません。");
-  const data = await getEventDetail(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, eventId.data, c.env.CLIP_EVENTS);
-  return jsonData(c, data);
+  const { scope } = await authorizeProject(c, "clip.view");
+  const eventId = eventIdFrom(c.req.param("eventId"));
+  return jsonData(c, await getEventDetail(c.env.CLIP_DB, scope, eventId, c.env.CLIP_EVENTS));
 });
 
 clip.get("/projects/:projectId/events/:eventId/attachments/:filename/preview", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const eventId = EVENT_ID_SCHEMA.safeParse(c.req.param("eventId"));
-  if (!eventId.success) throw new ApiError(404, "EVENT_NOT_FOUND", "イベントが見つかりません。");
+  const { scope } = await authorizeProject(c, "clip.view");
+  const eventId = eventIdFrom(c.req.param("eventId"));
   const filename = c.req.param("filename");
-  const data = await getEventAttachmentPreview(createAccountClipEnv(c.env), { circleId: circle.id, projectId: work.id }, eventId.data, filename);
-  return jsonData(c, data);
+  return jsonData(c, await getEventAttachmentPreview(createAccountClipEnv(c.env), scope, eventId, filename));
 });
 
 clip.get("/projects/:projectId/events/:eventId/attachments/:filename", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const eventId = EVENT_ID_SCHEMA.safeParse(c.req.param("eventId"));
-  if (!eventId.success) throw new ApiError(404, "EVENT_NOT_FOUND", "イベントが見つかりません。");
+  const { scope } = await authorizeProject(c, "clip.view");
+  const eventId = eventIdFrom(c.req.param("eventId"));
   const filename = c.req.param("filename");
-  const att = await getEventAttachment(createAccountClipEnv(c.env), { circleId: circle.id, projectId: work.id }, eventId.data, filename);
+  const att = await getEventAttachment(createAccountClipEnv(c.env), scope, eventId, filename);
   const safeContentType = att.contentType === "text/plain" && att.sanitized
     ? "text/plain; charset=utf-8"
     : "application/octet-stream";
@@ -586,56 +503,45 @@ clip.get("/projects/:projectId/events/:eventId/attachments/:filename", async (c)
   });
 });
 
-const listFeedbackQuerySchema = z.object({
-  status: z.enum([...ISSUE_STATUSES, "all"] as const).optional(),
-  environment: z.string().min(1).max(64).optional(),
-  query: z.string().max(200).optional(),
-  limit: z.coerce.number().int().min(1).max(100).optional(),
-  offset: z.coerce.number().int().min(0).max(10_000).optional(),
-}).strict();
+const listFeedbackQuerySchema = listIssuesQuerySchema.pick({
+  status: true, environment: true, query: true, limit: true, offset: true,
+});
 
-clip.get("/projects/:projectId/feedback", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
+clip.get("/projects/:projectId/feedback", projectRoute("clip.view", async (c, { scope }) => {
   const rawQuery = Object.fromEntries(Object.entries(c.req.query()).filter(([, value]) => value !== ""));
   const parsed = listFeedbackQuerySchema.safeParse(rawQuery);
   if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "検索条件を確認してください。");
-  const data = await listFeedbackReports(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, parsed.data);
-  return jsonData(c, data);
-});
+  return jsonData(c, await listFeedbackReports(c.env.CLIP_DB, scope, parsed.data));
+}));
 
-clip.get("/projects/:projectId/feedback/:feedbackId", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.view");
-  const feedbackId = z.uuid().safeParse(c.req.param("feedbackId"));
-  if (!feedbackId.success) throw new ApiError(404, "FEEDBACK_NOT_FOUND", "フィードバックが見つかりません。");
-  const data = await getFeedbackDetail(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, feedbackId.data);
-  return jsonData(c, data);
-});
+const feedbackIds = z.array(z.uuid()).min(1).max(50);
+const feedbackBulkSchema = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("status"), feedbackIds, status: z.enum(ISSUE_STATUSES) }),
+  z.strictObject({ action: z.literal("delete"), feedbackIds }),
+]);
 
-clip.patch("/projects/:projectId/feedback/:feedbackId", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  const feedbackId = z.uuid().safeParse(c.req.param("feedbackId"));
-  if (!feedbackId.success) throw new ApiError(404, "FEEDBACK_NOT_FOUND", "フィードバックが見つかりません。");
-  const body = await readJsonBody(
-    c.req.raw,
-    z.object({
-      status: z.enum(ISSUE_STATUSES).optional(),
-      note: z.string().max(4000).optional(),
-    }).strict().refine((v) => v.status !== undefined || v.note !== undefined, "変更項目を指定してください。"),
-  );
-  const data = await updateFeedbackReport(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, feedbackId.data, body);
+clip.post("/projects/:projectId/feedback/bulk", projectRoute("clip.manage", async (c, { scope }) => {
+  const body = await readJsonBody(c.req.raw, feedbackBulkSchema);
+  const data = body.action === "delete"
+    ? await bulkDeleteFeedbackReports(c.env.CLIP_DB, scope, body.feedbackIds)
+    : await bulkUpdateFeedbackReports(c.env.CLIP_DB, scope, body.feedbackIds, { status: body.status });
   return jsonData(c, data);
-});
+}));
 
-clip.delete("/projects/:projectId/feedback/:feedbackId", async (c) => {
-  const auth = await authorizeClipSession(c.env, sessionIdentity(c));
-  const { circle, work } = findAuthorizedWork(auth, c.req.param("projectId"), "clip.manage");
-  const feedbackId = z.uuid().safeParse(c.req.param("feedbackId"));
-  if (!feedbackId.success) throw new ApiError(404, "FEEDBACK_NOT_FOUND", "フィードバックが見つかりません。");
-  const data = await deleteFeedbackReport(c.env.CLIP_DB, { circleId: circle.id, projectId: work.id }, feedbackId.data);
-  return jsonData(c, data);
-});
+clip.get("/projects/:projectId/feedback/:feedbackId", projectRoute("clip.view", async (c, { scope }) => {
+  const feedbackId = resourceId("feedback", c.req.param("feedbackId"));
+  return jsonData(c, await getFeedbackDetail(c.env.CLIP_DB, scope, feedbackId));
+}));
+
+clip.patch("/projects/:projectId/feedback/:feedbackId", projectRoute("clip.manage", async (c, { scope }) => {
+  const feedbackId = resourceId("feedback", c.req.param("feedbackId"));
+  const body = await readJsonBody(c.req.raw, triageSchema);
+  return jsonData(c, await updateFeedbackReport(c.env.CLIP_DB, scope, feedbackId, body));
+}));
+
+clip.delete("/projects/:projectId/feedback/:feedbackId", projectRoute("clip.manage", async (c, { scope }) => {
+  const feedbackId = resourceId("feedback", c.req.param("feedbackId"));
+  return jsonData(c, await deleteFeedbackReport(c.env.CLIP_DB, scope, feedbackId));
+}));
 
 export default clip;

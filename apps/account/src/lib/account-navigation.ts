@@ -1,11 +1,11 @@
 import { contextSearch, getService, readWorkContext, safeReturnUrl, SERVICE_IDS, type ServiceId, type WorkContext } from "@service-arito/brand";
 
-export type AccountLocation = { pathname: string; search: string };
-export type AccountReturn = { href: string; service: ServiceId; name: string; productName: string };
+type AccountLocation = { pathname: string; search: string };
+type AccountReturn = { href: string; service: ServiceId; name: string; productName: string };
 export type AccountNavigation = { href: (path: string) => string; returnTo: AccountReturn | null; context: WorkContext | null };
 const origin = new URL(getService("account").href).origin;
 
-export function readAccountReturnTo(search: string): AccountReturn | null {
+function readAccountReturnTo(search: string): AccountReturn | null {
   const values = new URLSearchParams(search).getAll("returnTo");
   const value = values[0];
   if (values.length !== 1 || value === undefined) return null;

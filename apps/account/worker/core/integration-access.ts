@@ -42,6 +42,7 @@ type CredentialRow = CircleIntegrationAccessRow & {
 };
 
 type AccessTokenRow = CircleIntegrationAccessRow & {
+  is_member: number;
   grant_id: string | null;
   grant_member_only: number | null;
   grant_all_works: number | null;
@@ -72,22 +73,25 @@ export function parseRedirectUris(value: string): string[] {
   return parsed;
 }
 
+const integrationColumns = `integration.id, integration.circle_id, circle.name AS circle_name,
+            integration.name, integration.description, integration.mode, integration.member_only,
+            integration.client_id, integration.redirect_uris_json,
+            integration.privacy_policy_url, integration.terms_of_service_url, integration.status,
+            integration.updated_at,
+            entitlement.external_integrations_enabled,
+            entitlement.monthly_api_mcp_request_limit`;
+const activeCircleJoins = `JOIN circles circle ON circle.id = integration.circle_id AND circle.status = 'active'
+     JOIN circle_entitlements entitlement ON entitlement.circle_id = integration.circle_id`;
+
 export async function verifyIntegrationClient(
   db: D1Database,
   clientId: string,
   clientSecret: string,
 ): Promise<CredentialRow> {
   const integration = await db.prepare(
-    `SELECT integration.id, integration.circle_id, circle.name AS circle_name,
-            integration.name, integration.description, integration.mode, integration.member_only,
-            integration.client_id, integration.redirect_uris_json,
-            integration.privacy_policy_url, integration.terms_of_service_url, integration.status,
-            integration.updated_at,
-            entitlement.external_integrations_enabled,
-            entitlement.monthly_api_mcp_request_limit, credential.secret_hash
+    `SELECT ${integrationColumns}, credential.secret_hash
      FROM circle_integrations integration
-     JOIN circles circle ON circle.id = integration.circle_id AND circle.status = 'active'
-     JOIN circle_entitlements entitlement ON entitlement.circle_id = integration.circle_id
+     ${activeCircleJoins}
      JOIN circle_integration_credentials credential ON credential.integration_id = integration.id
      WHERE integration.client_id = ?`,
   ).bind(clientId).first<CredentialRow>();
@@ -105,16 +109,9 @@ export async function integrationByClientId(
   clientId: string,
 ): Promise<CircleIntegrationAccessRow> {
   const integration = await db.prepare(
-    `SELECT integration.id, integration.circle_id, circle.name AS circle_name,
-            integration.name, integration.description, integration.mode, integration.member_only,
-            integration.client_id, integration.redirect_uris_json,
-            integration.privacy_policy_url, integration.terms_of_service_url, integration.status,
-            integration.updated_at,
-            entitlement.external_integrations_enabled,
-            entitlement.monthly_api_mcp_request_limit
+    `SELECT ${integrationColumns}
      FROM circle_integrations integration
-     JOIN circles circle ON circle.id = integration.circle_id AND circle.status = 'active'
-     JOIN circle_entitlements entitlement ON entitlement.circle_id = integration.circle_id
+     ${activeCircleJoins}
      WHERE integration.client_id = ?`,
   ).bind(clientId).first<CircleIntegrationAccessRow>();
   if (!integration) throw new ApiError(404, "INTEGRATION_NOT_FOUND", "外部連携が見つかりません。");
@@ -160,43 +157,16 @@ export async function worksForIntegration(
   return rows.results.length > 0 ? rows.results.map((row) => row.work_id) : null;
 }
 
-export async function permissionsForUserGrant(db: D1Database, grantId: string): Promise<Permission[]> {
-  const rows = await db.prepare(
-    `SELECT permission FROM circle_integration_user_grant_permissions
-     WHERE grant_id = ? ORDER BY permission`,
-  ).bind(grantId).all<{ permission: Permission }>();
-  return rows.results.map((row) => row.permission);
-}
-
-export async function worksForUserGrant(
-  db: D1Database,
-  grantId: string,
-  allWorks: boolean,
-): Promise<string[] | null> {
-  if (allWorks) return null;
-  const rows = await db.prepare(
-    "SELECT work_id FROM circle_integration_user_grant_works WHERE grant_id = ? ORDER BY work_id",
-  ).bind(grantId).all<{ work_id: string }>();
-  return rows.results.map((row) => row.work_id);
-}
-
-function intersectWorkScopes(
-  grantedWorkIds: readonly string[] | null,
-  configuredWorkIds: readonly string[] | null,
-): string[] | null {
-  if (grantedWorkIds === null) return configuredWorkIds === null ? null : [...configuredWorkIds];
-  if (configuredWorkIds === null) return [...grantedWorkIds];
-  const configured = new Set(configuredWorkIds);
-  return grantedWorkIds.filter((workId) => configured.has(workId));
-}
-
 export function integrationScopesForPermissions(permissions: readonly Permission[]): Set<AccountMcpScope> {
-  const scopes = new Set<AccountMcpScope>(["account.read", "circles.read"]);
+  const scopes = new Set<AccountMcpScope>();
   const writePermissions = new Set<Permission>([
     "circle.manage", "circle.delete", "member.invite", "member.manage", "permission.manage",
     "work.create", "work.update", "work.delete", "integration.manage",
   ]);
   if (permissions.some((permission) => writePermissions.has(permission))) scopes.add("circles.write");
+  if (scopes.has("circles.write") || permissions.includes("circle.view") || permissions.includes("member.view") || permissions.includes("work.view")) {
+    scopes.add("circles.read");
+  }
   if (permissions.includes("integration.manage")) {
     scopes.add("integrations.read");
     scopes.add("integrations.write");
@@ -250,17 +220,14 @@ export async function issueIntegrationAccessToken(
 export async function authenticateIntegrationAccessToken(
   env: Bindings,
   rawToken: string,
-): Promise<Extract<AccountToolActor, { kind: "integration" }>> {
+): Promise<Extract<AccountToolActor, { kind: "integration" }> & { mode: CircleIntegrationMode }> {
   const db = env.DB;
   const current = now();
-  const token = await db.prepare(
-    `SELECT integration.id, integration.circle_id, circle.name AS circle_name,
-            integration.name, integration.description, integration.mode, integration.member_only,
-            integration.client_id, integration.redirect_uris_json,
-            integration.privacy_policy_url, integration.terms_of_service_url, integration.status,
-            integration.updated_at,
-            entitlement.external_integrations_enabled,
-            entitlement.monthly_api_mcp_request_limit,
+  const hash = await sha256(rawToken);
+  const tokenStatement = db.prepare(
+    `SELECT ${integrationColumns},
+            EXISTS (SELECT 1 FROM circle_members m
+                    WHERE m.user_id = token.user_id AND m.circle_id = integration.circle_id) AS is_member,
             token.grant_id, token.user_id, token.expires_at AS token_expires_at,
             token.revoked_at AS token_revoked_at, user_grant.revoked_at AS grant_revoked_at,
             user_grant.member_only AS grant_member_only,
@@ -270,13 +237,29 @@ export async function authenticateIntegrationAccessToken(
             refresh_family.revoked_at AS refresh_family_revoked_at
      FROM circle_integration_tokens token
      JOIN circle_integrations integration ON integration.id = token.integration_id
-     JOIN circles circle ON circle.id = integration.circle_id AND circle.status = 'active'
-     JOIN circle_entitlements entitlement ON entitlement.circle_id = integration.circle_id
+     ${activeCircleJoins}
      LEFT JOIN circle_integration_user_grants user_grant ON user_grant.id = token.grant_id
+       AND user_grant.integration_id = token.integration_id AND user_grant.user_id = token.user_id
      LEFT JOIN users token_user ON token_user.id = token.user_id
      LEFT JOIN circle_integration_refresh_families refresh_family ON refresh_family.id = token.refresh_family_id
      WHERE token.token_hash = ?`,
-  ).bind(await sha256(rawToken)).first<AccessTokenRow>();
+  ).bind(hash);
+  const [tokens, configured, works, granted, grantWorks] = await db.batch([
+    tokenStatement,
+    db.prepare(`SELECT permission FROM circle_integration_permissions
+                WHERE integration_id = (SELECT integration_id FROM circle_integration_tokens WHERE token_hash = ?)
+                ORDER BY permission`).bind(hash),
+    db.prepare(`SELECT work_id FROM circle_integration_works
+                WHERE integration_id = (SELECT integration_id FROM circle_integration_tokens WHERE token_hash = ?)
+                ORDER BY work_id`).bind(hash),
+    db.prepare(`SELECT permission FROM circle_integration_user_grant_permissions
+                WHERE grant_id = (SELECT grant_id FROM circle_integration_tokens WHERE token_hash = ?)
+                ORDER BY permission`).bind(hash),
+    db.prepare(`SELECT work_id FROM circle_integration_user_grant_works
+                WHERE grant_id = (SELECT grant_id FROM circle_integration_tokens WHERE token_hash = ?)
+                ORDER BY work_id`).bind(hash),
+  ]);
+  const token = (tokens!.results as AccessTokenRow[])[0];
   if (!token || token.token_revoked_at !== null || token.token_expires_at <= current
     || (token.grant_id !== null && token.grant_revoked_at !== null)
     || (token.grant_id !== null && (token.grant_member_only === null || token.grant_all_works === null))
@@ -286,32 +269,28 @@ export async function authenticateIntegrationAccessToken(
     throw new ApiError(401, "INVALID_ACCESS_TOKEN", "アクセストークンを確認してください。");
   }
   assertAvailable(token);
-  const [configuredPermissions, configuredWorkIds] = await Promise.all([
-    permissionsForIntegration(db, token.id),
-    worksForIntegration(db, token.id),
-  ]);
-  let permissions = configuredPermissions;
-  let allowedWorkIds = configuredWorkIds;
-  let requireUserPermissions = token.user_id !== null;
-  if (token.grant_id !== null) {
-    const [grantedPermissions, grantedWorkIds] = await Promise.all([
-      permissionsForUserGrant(db, token.grant_id),
-      worksForUserGrant(db, token.grant_id, Boolean(token.grant_all_works)),
-    ]);
-    const configured = new Set(configuredPermissions);
-    permissions = grantedPermissions.filter((permission) => configured.has(permission));
-    allowedWorkIds = intersectWorkScopes(grantedWorkIds, configuredWorkIds);
+  if (token.user_id && (token.member_only || token.grant_member_only) && !token.is_member) {
+    throw new ApiError(403, "INTEGRATION_MEMBERS_ONLY", "この外部連携は同じサークルのメンバーだけが利用できます。");
   }
-  if (token.user_id) {
-    await requireIntegrationMember(db, token, token.user_id, Boolean(token.member_only || token.grant_member_only));
+  const configuredPermissions = new Set((configured!.results as { permission: Permission }[]).map(row => row.permission));
+  const configuredWorkIds = works!.results.length ? (works!.results as { work_id: string }[]).map(row => row.work_id) : null;
+  const permissions = token.grant_id === null
+    ? [...configuredPermissions]
+    : (granted!.results as { permission: Permission }[]).map(row => row.permission).filter(value => configuredPermissions.has(value));
+  let allowedWorkIds = configuredWorkIds;
+  if (token.grant_id !== null && !token.grant_all_works) {
+    const grantedWorkIds = (grantWorks!.results as { work_id: string }[]).map(row => row.work_id);
+    const configuredIds = new Set(configuredWorkIds);
+    allowedWorkIds = configuredWorkIds === null ? grantedWorkIds : grantedWorkIds.filter(id => configuredIds.has(id));
   }
   return {
     kind: "integration",
     env,
     userId: token.user_id,
     integrationId: token.id,
+    mode: token.mode,
     grantClientId: token.grant_id !== null ? token.client_id : null,
-    requireUserPermissions,
+    requireUserPermissions: token.user_id !== null,
     scopes: integrationScopesForPermissions(permissions),
     allowedCircleIds: [token.circle_id],
     allowedWorkIds,

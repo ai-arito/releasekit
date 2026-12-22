@@ -1,3 +1,4 @@
+import { workerModules } from './support/worker-modules';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
@@ -220,7 +221,9 @@ test('作品切替は閉じたまま取得せず、読み込み行を制限し�
     await expect(panel).toHaveCount(0);
     expect(offsets).toEqual(['0']);
   } finally {
+    const firstPage = page.waitForResponse(url);
     resume();
+    await (await firstPage).finished();
   }
 
   for (const reopen of [false, true]) {
@@ -374,8 +377,7 @@ test('ReleaseKit の認可画面と MCP の接続先を確認する', async () =
   const mf = new Miniflare(convertV4MiniflareOptions({
     workers: [{
       name: 'releasekit-account',
-      modules: true,
-      scriptPath: path.resolve('dist/releasekit_account/index.js'),
+      ...workerModules(),
       compatibilityDate: config.compatibility_date,
       compatibilityFlags: config.compatibility_flags,
       bindings: config.vars,
@@ -404,5 +406,35 @@ test('ReleaseKit の認可画面と MCP の接続先を確認する', async () =
     expect((await mf.dispatchFetch(origin + '/mcp', { redirect: 'manual' })).status).toBe(401);
   } finally {
     await mf.dispose();
+  }
+});
+
+test('公開資料は静的配信し、拡張子なしのガイドはテーマ付きHTMLを返す', async ({ request }) => {
+  const files = [
+    '/docs/banners/public-json.md', '/docs/links/mcp-setup.md',
+    '/docs/integrations/banner-public-json.md', '/docs/integrations/codex-mcp.md',
+    '/docs/integrations/li1-mcp.md', '/docs/integrations/setup.md',
+    '/docs/integrations/openapi.json', '/security.txt', '/robots.txt', '/llms.txt',
+  ];
+  for (const file of files) {
+    const response = await request.get(file);
+    expect(response.status(), file).toBe(200);
+    const headers = response.headers();
+    const mime = file.endsWith('.md') ? 'text/markdown' : file.endsWith('.json') ? 'application/json' : 'text/plain';
+    expect(headers['content-type'], file).toBe(mime + '; charset=utf-8');
+    expect(headers['cache-control'], file).toBe('public, max-age=3600');
+    expect(headers['content-security-policy'], file).toContain("default-src 'none'");
+    expect(headers['x-request-id'], file).toBeUndefined();
+    expect(await response.body()).toEqual(readFileSync('public' + file));
+  }
+  const index = await request.get('/index.html', { maxRedirects: 0 });
+  expect(index.status()).toBe(307);
+  expect(index.headers().location).toBe('/');
+  for (const route of ['/', '/docs/ai-search', '/docs/links/embed-guide', '/docs/changelogs/guide']) {
+    const response = await request.get(route, { headers: { Cookie: '__Host-account_theme=dark' } });
+    expect(response.status(), route).toBe(200);
+    expect(response.headers()['cache-control'], route).toContain('private');
+    expect(response.headers()['content-security-policy'], route).toContain("default-src 'self'");
+    expect(await response.text(), route).toContain('data-theme-source="server"');
   }
 });

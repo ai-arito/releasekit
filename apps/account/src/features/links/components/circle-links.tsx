@@ -1,4 +1,9 @@
-import { WorkSelect } from "./work-select";
+import { useMediaQuery } from "../../shared/hooks";
+import { DetailRow } from "../../shared/controls";
+import { useRowSelection } from "../../shared/selection";
+import { displayUrl } from "../lib/display-url";
+import { trackFunnelEvent } from "../../../lib/analytics";
+import { LinkFields, useLinkDraft } from "./link-fields";
 import { SUPPORT_EMAIL } from "@service-arito/brand/contracts";
 import { contextSearch, getService, MOBILE_SHELL_QUERY } from "@service-arito/brand";
 import { forwardedLocation } from "@service-arito/li1-core/browser";
@@ -6,7 +11,8 @@ import { Button, Checkbox, ConfirmDialog, EmptyState, IconButton, Input, Modal, 
 import { ArrowCounterClockwise, ArrowRight, ArrowSquareOut, Books, CalendarBlank, Check, CheckCircle, ClockCounterClockwise, Copy, DotsThree, LinkBreak, MagnifyingGlass, Pause, PencilSimple, Play, Plus, QrCode, Trash, X } from "@phosphor-icons/react";
 import { Link, useBlocker } from "react-router-dom";
 import { cloneElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactElement, type ReactNode } from "react";
-import { api, errorMessage, jsonBody } from "../lib/api";
+import { api } from "../lib/api";
+import { errorMessage, jsonBody } from "../../../lib/api";
 import { confirmBlockedEditorNavigation, shouldBlockDirtyEditPop } from "../lib/editor-navigation";
 import type { ListView } from "../lib/list-view";
 import { absoluteTime, relativeTime } from "../lib/time";
@@ -14,9 +20,9 @@ import { fromTokyoInput, toTokyoInput, tokyoDateTime } from "../lib/tokyo-time";
 import type { CirclePage, LinkHistory, LinkHistoryEntry, LinkSchedule, ManagedLink, Session, UpdatedLink } from "../lib/types";
 import { LinkAssist } from "./link-assist";
 import { LinkInspector, type LinkInspectorTab } from "./link-inspector";
-import { ManualCopy } from "./manual-copy";
+import { ManualCopy, useCopy } from "./manual-copy";
 import { Notice } from "./notice";
-import { QrCodeDialog } from "./qr-code";
+import { QrCodeDialog } from "./lazy-qr";
 
 type Circle = Session["circles"][number];
 type Work = Circle["works"][number];
@@ -52,24 +58,6 @@ function useMutation(onAuthenticationFailed: Props["onAuthenticationFailed"]) {
   }
   return { busy, error, run, clear: () => setError(null) };
 }
-
-function useCopy(text: string) {
-  const [copied, setCopied] = useState(false);
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1_600);
-    return () => clearTimeout(timer);
-  }, [copied]);
-  async function copy() {
-    setFailed(false);
-    try { await navigator.clipboard.writeText(text); setCopied(true); }
-    catch { setFailed(true); }
-  }
-  return { copied, failed, copy };
-}
-
-const displayUrl = (url: string) => url.replace(/^https?:\/\//u, "");
 
 const URL_TAIL = 40;
 const NAME_TAIL = 6;
@@ -114,41 +102,24 @@ export function CircleLinks({
   const [pausing, setPausing] = useState<ManagedLink | null>(null);
   const [inspectedId, setInspectedId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<LinkInspectorTab>("edit");
-  const isMobile = useIsMobileShell();
+  const isMobile = useMediaQuery(MOBILE_SHELL_QUERY, false);
   const can = (permission: string) => circle.permissions.some(value => value === permission);
   const viewable = can("link.view");
   const workIds = useMemo(() => new Set(circle.works.map(item => item.id)), [circle.works]);
   const selectable = viewable && (can("link.update") || can("link.delete"));
-  const [checked, setChecked] = useState(new Set<string>());
-  const anchor = useRef<string | null>(null);
   const [bulkDialog, setBulkDialog] = useState<"delete" | "work" | null>(null);
   const [bulkWork, setBulkWork] = useState("");
   const [pending, setPending] = useState<Map<string, ManagedLink | null> | null>(null);
   const ready = pageReady && !pending;
   const currentLinks = (links ?? []).filter(link => link.circle.id === circle.id);
   const visibleLinks = currentLinks.flatMap(link => pending?.has(link.id) ? pending.get(link.id) ?? [] : link);
+  const { checked, clear, allCheckbox, toggle } = useRowSelection(visibleLinks);
   const selected = selectable ? currentLinks.filter(link => checked.has(link.id)) : [];
-  const all = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => {
-    if (all.current) all.current.indeterminate = selected.length > 0 && selected.length < currentLinks.length;
-  });
   function clearSelection() {
-    setChecked(new Set());
-    anchor.current = null;
+    clear();
     setBulkDialog(null);
   }
   useLayoutEffect(clearSelection, [selectionKey, selectable]);
-  function toggle(index: number, shift: boolean, value: boolean) {
-    const from = shift ? visibleLinks.findIndex(item => item.id === anchor.current) : -1;
-    const start = from < 0 ? index : from;
-    const next = new Set(checked);
-    for (const item of visibleLinks.slice(Math.min(start, index), Math.max(start, index) + 1)) {
-      if (value) next.add(item.id);
-      else next.delete(item.id);
-    }
-    anchor.current = visibleLinks[index]!.id;
-    setChecked(next);
-  }
   function checkboxKey(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key !== "Escape") return;
     shortcuts.clearActive();
@@ -211,10 +182,17 @@ export function CircleLinks({
       .then(updated => { replaceLink(updated); showToast("転送を再開しました。"); onChanged(); })
       .catch(caught => { replaceLink(before); showToast(errorMessage(caught), "danger"); onAuthenticationFailed(caught); });
   }
-  useEffect(() => { if (!can("link.create")) setCreating(false); }, [circle]);
-  useEffect(() => { if (!can("link.delete")) setDeleting(null); }, [circle]);
-  useEffect(() => { if (!can("link.update")) { setEditing(null); setUndoable(null); setScheduling(null); setPausing(null); } }, [circle]);
-  useEffect(() => { if (!viewable) setHistory(null); }, [circle]);
+  useEffect(() => {
+    if (!can("link.create")) setCreating(false);
+    if (!can("link.delete")) setDeleting(null);
+    if (!can("link.update")) {
+      setEditing(null);
+      setUndoable(null);
+      setScheduling(null);
+      setPausing(null);
+    }
+    if (!viewable) setHistory(null);
+  }, [circle]);
 
   function replaceLink(updated: ManagedLink) {
     onPatchSnapshot(current => ({
@@ -298,11 +276,7 @@ export function CircleLinks({
       {!isTrueEmpty && <>
         <div className="link-toolbar link-toolbar--single">
           {selectable && visibleLinks.length > 0 && <label className="links-select-all">
-            <input type="checkbox" ref={all} checked={selected.length === visibleLinks.length} disabled={!ready}
-              onKeyDown={checkboxKey} onChange={event => {
-                anchor.current = null;
-                setChecked(new Set(event.target.checked ? visibleLinks.map(link => link.id) : []));
-              }} />
+            <input type="checkbox" disabled={!ready} onKeyDown={checkboxKey} {...allCheckbox(selected.length, currentLinks.length)} />
             すべて選択
           </label>}
           {search}{filters}{count}</div>
@@ -369,6 +343,7 @@ export function CircleLinks({
     </section>}
     {creating && can("link.create") && <CreateDialog circle={circle} work={work} ready={ready} onClose={closeCreate} onAuthenticationFailed={onAuthenticationFailed}
       onCreated={link => {
+        trackFunnelEvent("link_created", { is_first: isTrueEmpty && !work });
         setCreating(false);
         setCreated(link);
         setInspectedId(link.id);
@@ -390,11 +365,14 @@ export function CircleLinks({
       onClose={() => setDeleting(null)} onConfirm={async () => {
         if (!deleting || !ready) throw new Error("一覧を更新してから再試行してください");
         const target = deleting;
-        onPatchSnapshot(current => ({
-          ...current,
-          links: current.links.filter(item => item.id !== target.id),
-          total: Math.max(0, current.total - 1),
-        }));
+        const index = links?.findIndex(item => item.id === target.id) ?? -1;
+        if (index >= 0) {
+          onPatchSnapshot(current => ({
+            ...current,
+            links: current.links.filter(item => item.id !== target.id),
+            total: Math.max(0, current.total - 1),
+          }));
+        }
         try {
           await api(`/links/${target.id}`, { method: "DELETE" });
           if (created?.id === target.id) setCreated(null);
@@ -402,6 +380,14 @@ export function CircleLinks({
           if (qr?.id === target.id) setQr(null);
           showToast("リンクを削除しました。"); onChanged();
         } catch (caught) {
+          if (index >= 0) {
+            onPatchSnapshot(current => {
+              if (current.links.some(item => item.id === target.id)) return current;
+              const restored = [...current.links];
+              restored.splice(index, 0, target);
+              return { ...current, links: restored, total: current.total + 1 };
+            });
+          }
           onChanged();
           onAuthenticationFailed(caught);
           throw caught;
@@ -429,7 +415,7 @@ function CreatedNotice({ link, onQr, onDismiss }: { link: ManagedLink; onQr: () 
       {failed && <><small className="copy-error">コピーできませんでした。</small><ManualCopy url={link.fixedUrl} /></>}
     </div>
     <div className="result-panel__actions">
-      <Button variant="secondary" size="sm" aria-label="QR コードを表示" title="QR コードを表示" onClick={onQr}><QrCode size={16} aria-hidden="true" />QR</Button>
+      <Button variant="secondary" size="sm" aria-label="QR コードを表示" title="QR コードを表示" {...QrCodeDialog.intent} onClick={onQr}><QrCode size={16} aria-hidden="true" />QR</Button>
       <Button size="sm" aria-label={copied ? "固定 URL をコピー済" : "固定 URL をコピー"} title={copied ? "コピー済" : "固定 URL をコピー"} onClick={() => void copy()}>
         {copied ? <><Check size={16} aria-hidden="true" />コピー済</> : <><Copy size={16} aria-hidden="true" />コピー</>}
       </Button>
@@ -452,6 +438,13 @@ function SkeletonRows() {
   </li>)}</ul>;
 }
 
+function linkStatus(link: ManagedLink) {
+  if (link.suspended) return { kind: "danger", title: "運営者が停止中" };
+  if (link.paused) return { kind: "paused", title: `一時停止中（${PAUSED_EFFECT}）` };
+  if (link.schedule) return { kind: "scheduled", title: `${scheduleSummary(link.schedule)}（日本時間）` };
+  return { kind: "active", title: "転送中" };
+}
+
 function LinkRow({ checkbox, mobile, link, ready, showWork, selected, highlighted, undoable, editable, deletable, onSelect, onEdit, onDelete, onQr, onSelectWork, onHistory, onSchedule, onPause, onOptimisticPatch, onResumed, onUndone, onUndoDismissed, onAuthenticationFailed }: {
   checkbox: ReactNode; mobile: boolean; link: ManagedLink; ready: boolean; showWork: boolean; selected: boolean; highlighted: boolean; undoable: Undoable | null; editable: boolean; deletable: boolean;
   onSelect: () => void; onEdit: () => void; onDelete: () => void; onQr: () => void; onSelectWork: (() => void) | null;
@@ -464,46 +457,23 @@ function LinkRow({ checkbox, mobile, link, ready, showWork, selected, highlighte
   const mutation = useMutation(onAuthenticationFailed);
   const row = useRef<HTMLLIElement>(null);
   useEffect(() => { if (highlighted) row.current?.scrollIntoView({ block: "nearest" }); }, [highlighted]);
-  function undo(previous: string) {
+  function optimisticPatch<T extends ManagedLink>(suffix: string, patch: Partial<ManagedLink>, apply: (result: T) => void) {
     if (!ready) return;
-    const before = link;
-    onOptimisticPatch({ ...link, destinationUrl: previous });
-    void mutation.run(
-      async () => {
-        try { return await api<UpdatedLink>(`/links/${link.id}`, { method: "PATCH", ...jsonBody({ destinationUrl: previous }) }); }
-        catch (caught) { onOptimisticPatch(before); throw caught; }
-      },
-      onUndone,
-    );
+    onOptimisticPatch({ ...link, ...patch });
+    void mutation.run(async () => {
+      try {
+        return await api<T>(`/links/${link.id}${suffix}`, { method: "PATCH", ...jsonBody(patch) });
+      } catch (caught) {
+        onOptimisticPatch(link);
+        throw caught;
+      }
+    }, apply);
   }
-  function resume() {
-    if (!ready) return;
-    const before = link;
-    onOptimisticPatch({ ...link, paused: false });
-    void mutation.run(
-      async () => {
-        try { return await api<ManagedLink>(`/links/${link.id}/pause`, { method: "PATCH", ...jsonBody({ paused: false }) }); }
-        catch (caught) { onOptimisticPatch(before); throw caught; }
-      },
-      onResumed,
-    );
-  }
+  const undo = (destinationUrl: string) => optimisticPatch("", { destinationUrl }, onUndone);
+  const resume = () => optimisticPatch("/pause", { paused: false }, onResumed);
   const error = mutation.error ?? (copyFailed ? "固定 URL をコピーできませんでした。" : null);
   const workName = link.work ? link.work.name ?? "閲覧できない作品" : null;
-  const statusKind = link.suspended
-    ? "danger"
-    : link.paused
-      ? "paused"
-      : link.schedule
-        ? "scheduled"
-        : "active";
-  const statusTitle = link.suspended
-    ? "運営者が停止中"
-    : link.paused
-      ? `一時停止中（${PAUSED_EFFECT}）`
-      : link.schedule
-        ? `${scheduleSummary(link.schedule)}（日本時間）`
-        : "転送中";
+  const status = linkStatus(link);
   const hasMeta = Boolean(
     link.memo ||
     link.source !== "manual" ||
@@ -511,15 +481,15 @@ function LinkRow({ checkbox, mobile, link, ready, showWork, selected, highlighte
     (showWork && workName),
   );
   const shortLabel = displayUrl(link.fixedUrl);
-  return <li tabIndex={-1} ref={row} className={`link-row${selected ? " is-selected" : ""}${highlighted ? " link-row--new" : ""}${mutation.busy ? " is-optimistic" : ""}`} data-link-status={statusKind}
+  return <li tabIndex={-1} ref={row} className={`link-row${selected ? " is-selected" : ""}${highlighted ? " link-row--new" : ""}${mutation.busy ? " is-optimistic" : ""}`} data-link-status={status.kind}
     onClick={(event) => {
       if ((event.target as HTMLElement).closest("a, button, input, [role='menuitem'], [role='menu']")) return;
       onSelect();
     }}>
     {checkbox}
-    <span className="link-row__status" title={statusTitle}>
-      <span className={`vdot vdot--${statusKind}`} aria-hidden="true" />
-      <span className="vh">{statusTitle}</span>
+    <span className="link-row__status" title={status.title}>
+      <span className={`vdot vdot--${status.kind}`} aria-hidden="true" />
+      <span className="vh">{status.title}</span>
     </span>
     <div className="link-row__main">
       <div className="link-row__route">
@@ -585,7 +555,7 @@ function LinkRow({ checkbox, mobile, link, ready, showWork, selected, highlighte
       >
         {copied ? <Check size={18} className="is-copied" aria-hidden="true" /> : <Copy size={18} aria-hidden="true" />}
       </IconButton>
-      <IconButton label="QR コード" title="QR コード" onClick={onQr}>
+      <IconButton label="QR コード" title="QR コード" {...QrCodeDialog.intent} onClick={onQr}>
         <QrCode size={18} aria-hidden="true" />
       </IconButton>
       {editable && (
@@ -594,7 +564,7 @@ function LinkRow({ checkbox, mobile, link, ready, showWork, selected, highlighte
         </IconButton>
       )}
       <RowMenu mobile={mobile} label={`${shortLabel} の操作`} title={shortLabel} items={[
-        { key: "open", label: "開く", icon: <ArrowSquareOut size={18} aria-hidden="true" />, href: link.fixedUrl, external: true },
+        { key: "open", label: "開く", icon: <ArrowSquareOut size={18} aria-hidden="true" />, href: link.fixedUrl },
         ...(editable ? [
           { key: "schedule", label: link.schedule ? "予約を確認" : "切替予約", icon: <CalendarBlank size={18} aria-hidden="true" />, disabled: !ready, onSelect: onSchedule },
         ] : []),
@@ -623,41 +593,7 @@ function WorkName({ name }: { name: string }) {
 const POPOVER_GAP = 4;
 const VIEWPORT_MARGIN = 8;
 
-function useIsMobileShell(): boolean {
-  const [mobile, setMobile] = useState(() => typeof window !== "undefined" && window.matchMedia(MOBILE_SHELL_QUERY).matches);
-  useEffect(() => {
-    const media = window.matchMedia(MOBILE_SHELL_QUERY);
-    const update = () => setMobile(media.matches);
-    media.addEventListener("change", update);
-    update();
-    return () => media.removeEventListener("change", update);
-  }, []);
-  return mobile;
-}
-
-function useDismissOnOutside(open: boolean, inside: Array<{ current: HTMLElement | null }>, dismiss: () => void, closeOnScroll = true) {
-  useEffect(() => {
-    if (!open) return;
-    function pointerDown(event: PointerEvent) {
-      const target = event.target as Node;
-      if (!inside.some(element => element.current?.contains(target))) dismiss();
-    }
-    document.addEventListener("pointerdown", pointerDown);
-    if (closeOnScroll) {
-      window.addEventListener("scroll", dismiss, true);
-      window.addEventListener("resize", dismiss);
-    }
-    return () => {
-      document.removeEventListener("pointerdown", pointerDown);
-      if (closeOnScroll) {
-        window.removeEventListener("scroll", dismiss, true);
-        window.removeEventListener("resize", dismiss);
-      }
-    };
-  }, [open, closeOnScroll]);
-}
-
-type MenuItem = { key: string; label: string; icon: ReactNode; href?: string; external?: boolean; danger?: boolean; separator?: boolean; disabled?: boolean; onSelect?: () => void };
+type MenuItem = { key: string; label: string; icon: ReactNode; href?: string; danger?: boolean; separator?: boolean; disabled?: boolean; onSelect?: () => void };
 
 function RowMenu({ mobile, label, title, items }: { mobile: boolean; label: string; title: string; items: MenuItem[] }) {
   const sheetTitleId = useId();
@@ -666,12 +602,25 @@ function RowMenu({ mobile, label, title, items }: { mobile: boolean; label: stri
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const isOpen = Boolean(anchor);
-  useDismissOnOutside(isOpen && !mobile, [trigger, menu], () => setAnchor(null), true);
   useEffect(() => {
-    if (!isOpen || !mobile) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => { document.body.style.overflow = prevOverflow; };
+    if (!isOpen) return;
+    if (mobile) {
+      const prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+      return () => { document.body.style.overflow = prevOverflow; };
+    }
+    const dismiss = () => setAnchor(null);
+    function pointerDown({ target }: PointerEvent) {
+      if (!trigger.current?.contains(target as Node) && !menu.current?.contains(target as Node)) dismiss();
+    }
+    document.addEventListener("pointerdown", pointerDown);
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", pointerDown);
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+    };
   }, [isOpen, mobile]);
   useLayoutEffect(() => {
     if (!anchor || mobile || !menu.current) { setPosition(null); return; }
@@ -714,7 +663,7 @@ function RowMenu({ mobile, label, title, items }: { mobile: boolean; label: stri
   }
   const menuItems = isOpen && items.map(item => <div key={item.key} className={item.separator ? "row-menu__group-sep" : undefined}>
     {item.href
-      ? <a className="menu__item" role="menuitem" href={item.href} target={item.external ? "_blank" : undefined} rel={item.external ? "noopener noreferrer" : undefined} onClick={() => setOpen(false)}>{item.icon}{item.label}</a>
+      ? <a className="menu__item" role="menuitem" href={item.href} target="_blank" rel="noopener noreferrer" onClick={() => setOpen(false)}>{item.icon}{item.label}</a>
       : <button type="button" className={`menu__item${item.danger ? " menu__item--danger" : ""}`} role="menuitem"
         aria-disabled={item.disabled || undefined} onClick={() => { if (item.disabled) return; setOpen(false); item.onSelect?.(); }}>{item.icon}{item.label}</button>}
   </div>);
@@ -740,8 +689,6 @@ function RowMenu({ mobile, label, title, items }: { mobile: boolean; label: stri
   </>;
 }
 
-const memoPlaceholder = (workName: string | undefined) => `例: ${workName ?? "作品名"}：Steam ストアページ`;
-
 function Field({ label, children }: { label: ReactNode; children: ReactElement<{ id?: string }> }) {
   const id = useId();
   return <div className="field"><label className="field__label" htmlFor={id}>{label}</label>{cloneElement(children, { id })}</div>;
@@ -761,21 +708,35 @@ function ForwardQueryField({ checked, disabled, onChange }: { checked: boolean; 
   </div>;
 }
 
+function DialogFields({ draft, works, link, disabled }: {
+  draft: ReturnType<typeof useLinkDraft>; works: Work[]; link?: ManagedLink; disabled: boolean;
+}) {
+  return <>
+    <LinkFields draft={draft} works={works} link={link} disabled={disabled} />
+    <details className="advanced-details" open={link?.forwardQuery || undefined}>
+      <summary className="advanced-details__summary">詳細設定</summary>
+      <div className="advanced-details__body">
+        <ForwardQueryField checked={draft.value.forwardQuery} disabled={disabled}
+          onChange={forwardQuery => draft.change({ forwardQuery })} />
+        {link && draft.value.forwardQuery && <ForwardPreview fixedUrl={link.fixedUrl} destination={draft.value.destinationUrl} />}
+      </div>
+    </details>
+  </>;
+}
+
 function CreateDialog({ circle, work, ready, onClose, onCreated, onAuthenticationFailed }: {
   circle: Circle; work: Work | null; ready: boolean; onClose: () => void; onCreated: (link: ManagedLink) => void; onAuthenticationFailed: Props["onAuthenticationFailed"];
 }) {
   const formId = useId();
-  const [destination, setDestination] = useState("");
-  const [memo, setMemo] = useState("");
-  const [workId, setWorkId] = useState(work?.id ?? "");
-  const [forwardQuery, setForwardQuery] = useState(false);
   const mutation = useMutation(onAuthenticationFailed);
-  useUnsavedChanges(Boolean(destination || memo || forwardQuery || workId !== (work?.id ?? "")));
+  const draft = useLinkDraft(mutation.clear, undefined, work);
+  const { destinationUrl, memo, workId, forwardQuery } = draft.value;
+  useUnsavedChanges(draft.dirty);
   function submit(event: FormEvent) {
     event.preventDefault();
     if (!ready) return;
     void mutation.run(() => api<ManagedLink>("/links", { method: "POST", ...jsonBody({
-      circleId: circle.id, destinationUrl: destination, memo: memo.trim(), forwardQuery, ...(workId ? { workId } : {}),
+      circleId: circle.id, destinationUrl, memo: memo.trim(), forwardQuery, ...(workId ? { workId } : {}),
     }) }), onCreated);
   }
   return <Modal open title="リンクを作成" onClose={onClose} footer={<>
@@ -783,26 +744,7 @@ function CreateDialog({ circle, work, ready, onClose, onCreated, onAuthenticatio
     <Button type="submit" form={formId} disabled={!ready} busy={mutation.busy}>作成</Button>
   </>}>
     <form id={formId} className="dialog-form" onSubmit={submit}>
-      <Field label="リンク先 URL">
-        <Input className="input" name="destinationUrl" type="text" inputMode="url" autoCapitalize="none" spellCheck={false} autoFocus required maxLength={2_048}
-          placeholder="https://" value={destination} disabled={mutation.busy} onChange={event => { setDestination(event.target.value); mutation.clear(); }} />
-      </Field>
-      <Field label={<>メモ <span className="field__opt">任意</span></>}>
-        <Input className="input" name="memo" maxLength={200} value={memo} disabled={mutation.busy} placeholder={memoPlaceholder(circle.works.find(item => item.id === workId)?.name)}
-          onChange={event => { setMemo(event.target.value); mutation.clear(); }} />
-      </Field>
-      {circle.works.length > 0 && <div className="field">
-        <span className="field__label" aria-hidden="true">作品</span>
-        <WorkSelect works={circle.works} name="workId" value={workId} disabled={mutation.busy}
-          onChange={value => { setWorkId(value); mutation.clear(); }} />
-      </div>}
-      <details className="advanced-details">
-        <summary className="advanced-details__summary">詳細設定</summary>
-        <div className="advanced-details__body">
-          <ForwardQueryField checked={forwardQuery} disabled={mutation.busy}
-            onChange={checked => { setForwardQuery(checked); mutation.clear(); }} />
-        </div>
-      </details>
+      <DialogFields draft={draft} works={circle.works} disabled={mutation.busy} />
       {mutation.error && <Notice>{mutation.error}</Notice>}
     </form>
   </Modal>;
@@ -814,12 +756,9 @@ function EditDialog({ link, works, ready, onClose, onOpenSchedule, onSaved, onUn
   onUnchanged: () => void; onAuthenticationFailed: Props["onAuthenticationFailed"];
 }) {
   const formId = useId();
-  const [destination, setDestination] = useState(link.destinationUrl);
-  const [memo, setMemo] = useState(link.memo);
-  const [workId, setWorkId] = useState(link.work?.id ?? "");
-  const [forwardQuery, setForwardQuery] = useState(link.forwardQuery);
   const mutation = useMutation(onAuthenticationFailed);
-  const dirty = memo !== link.memo || workId !== (link.work?.id ?? "") || destination !== link.destinationUrl || forwardQuery !== link.forwardQuery;
+  const draft = useLinkDraft(mutation.clear, link);
+  const { dirty, payload, redirectChanged } = draft;
   const confirm = useUnsavedChanges(dirty);
   const blocker = useBlocker(({ historyAction }) => shouldBlockDirtyEditPop(dirty, historyAction));
   useEffect(() => {
@@ -833,22 +772,12 @@ function EditDialog({ link, works, ready, onClose, onOpenSchedule, onSaved, onUn
   function submit(event: FormEvent) {
     event.preventDefault();
     if (!ready) return;
-    const nextMemo = memo.trim();
-    const nextDestination = destination.trim();
-    const payload = {
-      ...(nextDestination !== link.destinationUrl ? { destinationUrl: nextDestination } : {}),
-      ...(forwardQuery !== link.forwardQuery ? { forwardQuery } : {}),
-      ...(nextMemo !== link.memo ? { memo: nextMemo } : {}),
-      ...(workId !== (link.work?.id ?? "") ? { workId: workId || null } : {}),
-    };
     if (Object.keys(payload).length === 0) { onUnchanged(); return; }
-    const redirectChanged = "destinationUrl" in payload || "forwardQuery" in payload;
     void mutation.run(
       () => api<UpdatedLink>(`/links/${link.id}`, { method: "PATCH", ...jsonBody(payload) }),
       result => onSaved(result, redirectChanged),
     );
   }
-  const unknownWork = link.work && !works.some(item => item.id === link.work?.id);
   return <Modal open title="リンクを編集" onClose={onClose} footer={<>
     <div className="modal__foot-start">
       <Button variant="ghost" type="button" disabled={!ready || mutation.busy} onClick={onOpenSchedule}>
@@ -865,27 +794,7 @@ function EditDialog({ link, works, ready, onClose, onOpenSchedule, onSaved, onUn
         {link.paused && <Tag tone="outline"><Pause size={12} aria-hidden="true" />一時停止中</Tag>}
         {link.schedule && <ScheduleTag schedule={link.schedule} onClick={ready ? onOpenSchedule : undefined} />}
       </div>}
-      <Field label="リンク先 URL">
-        <Input className="input" name="destinationUrl" type="text" inputMode="url" autoCapitalize="none" spellCheck={false} autoFocus required maxLength={2_048}
-          value={destination} disabled={mutation.busy} onChange={event => { setDestination(event.target.value); mutation.clear(); }} />
-      </Field>
-      <Field label={<>メモ <span className="field__opt">任意</span></>}>
-        <Input className="input" name="memo" maxLength={200} value={memo} disabled={mutation.busy} placeholder={memoPlaceholder(works.find(item => item.id === workId)?.name)}
-          onChange={event => { setMemo(event.target.value); mutation.clear(); }} />
-      </Field>
-      {works.length > 0 && <div className="field">
-        <span className="field__label" aria-hidden="true">作品</span>
-        <WorkSelect works={works} unknownWork={unknownWork ? link.work!.id : undefined} name="workId" value={workId} disabled={mutation.busy}
-          onChange={value => { setWorkId(value); mutation.clear(); }} />
-      </div>}
-      <details className="advanced-details" open={link.forwardQuery || undefined}>
-        <summary className="advanced-details__summary">詳細設定</summary>
-        <div className="advanced-details__body">
-          <ForwardQueryField checked={forwardQuery} disabled={mutation.busy}
-            onChange={checked => { setForwardQuery(checked); mutation.clear(); }} />
-          {forwardQuery && <ForwardPreview fixedUrl={link.fixedUrl} destination={destination} />}
-        </div>
-      </details>
+      <DialogFields draft={draft} works={works} link={link} disabled={mutation.busy} />
       <PublishDelayNotice />
       {mutation.error && <Notice>{mutation.error}</Notice>}
     </form>
@@ -959,8 +868,8 @@ function ScheduleDialog({ link, ready, onClose, onSaved, onAuthenticationFailed 
   </>}>
     <form id={formId} className="dialog-form" onSubmit={submit}>
       <dl className="link-summary">
-        <div><dt>固定 URL</dt><dd className="link-summary__fixed">{displayUrl(link.fixedUrl)}</dd></div>
-        <div><dt>リンク先</dt><dd>{link.destinationUrl}</dd></div>
+        <DetailRow label="固定 URL" className="link-summary__fixed">{displayUrl(link.fixedUrl)}</DetailRow>
+        <DetailRow label="リンク先">{link.destinationUrl}</DetailRow>
       </dl>
       {link.suspended && <Notice>{SUSPENDED_EXPLANATION}</Notice>}
       {existing && <SharedNotice icon={<CalendarBlank size={20} aria-hidden="true" />}
@@ -997,9 +906,9 @@ function PauseDialog({ link, ready, onClose, onPaused, onAuthenticationFailed }:
     }}><Pause size={16} aria-hidden="true" />一時停止</Button>
   </>}>
     <dl className="link-summary">
-      <div><dt>固定 URL</dt><dd className="link-summary__fixed">{displayUrl(link.fixedUrl)}</dd></div>
-      {link.memo && <div><dt>メモ</dt><dd>{link.memo}</dd></div>}
-      <div><dt>リンク先</dt><dd>{link.destinationUrl}</dd></div>
+      <DetailRow label="固定 URL" className="link-summary__fixed">{displayUrl(link.fixedUrl)}</DetailRow>
+      {link.memo && <DetailRow label="メモ">{link.memo}</DetailRow>}
+      <DetailRow label="リンク先">{link.destinationUrl}</DetailRow>
     </dl>
     <SharedNotice icon={<Pause size={20} aria-hidden="true" />}>{`${PAUSED_EFFECT}。`}</SharedNotice>
     <PublishDelayNotice />

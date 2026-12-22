@@ -3,80 +3,30 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { readdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { build as esbuild } from "esbuild";
-import { CIRCLE_ID, USER_ID, clipRuntime, seedAccount } from "./account-fixture.mjs";
+import { rm } from "node:fs/promises";
+import { resolve } from "node:path";
+import { CIRCLE_ID, USER_ID } from "./account-fixture.mjs";
+import {
+  PROJECT_ID,
+  PROJECT_B_ID,
+  seedProjects,
+  repo,
+  clipWorker,
+  createImporter,
+  buildBinaryEnvelope,
+  startClip,
+  standardLimits,
+  loadMigrations,
+} from "./v3-harness.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, "..");
 const tmpDir = resolve(repo, "test-results/phase2-unit-bundles");
+const importTs = createImporter(tmpDir);
 
-function collectEsModules(rootDir, entryPath) {
-  const entry = resolve(entryPath);
-  const files = [];
-  const walk = (dir) => {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const full = resolve(dir, d.name);
-      if (d.isDirectory()) walk(full);
-      else if (d.isFile() && full.endsWith(".js") && full !== entry) files.push(full);
-    }
-  };
-  walk(rootDir);
-  files.sort();
-  return [entry, ...files].map((path) => ({ type: "ESModule", path }));
-}
-
-const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
-const PROJECT_B_ID = "33333333-3333-4333-8333-333333333333";
 const SESSION_TOKEN = "phase2-session-token-value-1234567890";
 const TOKEN_ENCRYPTION_KEY = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 
 function sha1Hex(buf) {
   return createHash("sha1").update(buf).digest("hex");
-}
-
-async function importTs(relPath) {
-  await mkdir(tmpDir, { recursive: true });
-  const outFile = resolve(tmpDir, `${relPath.replace(/[^a-zA-Z0-9]/g, "_")}.mjs`);
-  await esbuild({
-    entryPoints: [resolve(repo, relPath)],
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node20",
-    outfile: outFile,
-  });
-  return import(`${pathToFileURL(outFile).href}?t=${Date.now()}`);
-}
-
-function buildBinaryEnvelope(headerObj, items) {
-  const parts = [Buffer.from(`${JSON.stringify(headerObj)}\n`, "utf8")];
-  for (const item of items) {
-    const payloadBuf = Buffer.isBuffer(item.payload)
-      ? item.payload
-      : Buffer.from(typeof item.payload === "string" ? item.payload : JSON.stringify(item.payload), "utf8");
-    const itemHeader = { ...item.header, length: payloadBuf.byteLength };
-    parts.push(Buffer.from(`${JSON.stringify(itemHeader)}\n`, "utf8"));
-    parts.push(payloadBuf);
-    parts.push(Buffer.from("\n", "utf8"));
-  }
-  return Buffer.concat(parts);
-}
-
-async function runMigrationSql(db, sqlText) {
-  const statements = sqlText
-    .split(/\r?\n/u)
-    .filter((line) => !line.trim().startsWith("--"))
-    .join("\n")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  for (const sql of statements) {
-    await db.prepare(sql).run();
-  }
 }
 
 function parseMultipartSimple(bodyBuf, contentType) {
@@ -381,7 +331,7 @@ async function startMockSymbolicator(getClipOrigin) {
 }
 
 test("Unit: Unity IL2CPP LineNumberMappings.json reverse mapping + anchor fallback + PII masking", async () => {
-  const { parseIl2CppLineMap, applyIl2CppReverseMapping } = await importTs("worker/core/il2cpp-map.ts");
+  const { parseIl2CppLineMap, applyIl2CppReverseMapping } = await importTs(clipWorker);
 
   const mappingJson = JSON.stringify({
     "C:\\Build\\Il2CppOutput\\Assembly-CSharp.cpp": {
@@ -415,7 +365,7 @@ test("Unit: Internal HMAC symbol proxy token lifecycle & path traversal validati
     issueSymbolProxyToken,
     verifySymbolProxyToken,
     parseNativeSymbolRequestPath,
-  } = await importTs("worker/core/symbol-proxy.ts");
+  } = await importTs(clipWorker);
 
   const env = { TOKEN_ENCRYPTION_KEY };
   const token = await issueSymbolProxyToken(env, PROJECT_ID, 120);
@@ -484,7 +434,7 @@ test("Unit: Internal HMAC symbol proxy token lifecycle & path traversal validati
 });
 
 test("Unit: Symbolicator 26.11.0 sources schema (unified layout, valid FileTypes) & non-transient error logging", async () => {
-  const { buildSymbolicatorSources, symbolicateEventWithContainer } = await importTs("worker/core/symbolicator.ts");
+  const { buildSymbolicatorSources, symbolicateEventWithContainer } = await importTs(clipWorker);
 
   const VALID_SYMBOLICATOR_26_FILETYPES = new Set([
     "pe",
@@ -634,8 +584,8 @@ test("Unit: Symbolicator 26.11.0 sources schema (unified layout, valid FileTypes
 });
 
 test("Unit: Queue consumer purges CLIP_INGEST_RAW rawKey on ack, 4xx, and final retry + minidumpPurged returns true", async () => {
-  const { handleIngestQueueBatch } = await importTs("worker/core/sentry-store.ts");
-  const { symbolicateEventWithContainer } = await importTs("worker/core/symbolicator.ts");
+  const { handleIngestQueueBatch } = await importTs(clipWorker);
+  const { symbolicateEventWithContainer } = await importTs(clipWorker);
 
   const deletedKeys = [];
   const storedObjects = new Map([
@@ -734,72 +684,35 @@ test("Unit: Queue consumer purges CLIP_INGEST_RAW rawKey on ack, 4xx, and final 
 });
 
 test("Integration (Miniflare): Phase 2 D1 0005, HMAC symbol proxy, sentry-cli chunk DIF upload, Symbolicator + IL2CPP + minidump auto-purge, resymbolicate & Fast-Path", { timeout: 180000 }, async () => {
-  const migrationsDir = resolve(repo, "database/migrations");
-  const migrationFiles = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
-  const migrationMap = new Map(
-    await Promise.all(migrationFiles.map(async (f) => [f, await readFile(resolve(migrationsDir, f), "utf8")])),
-  );
+  const migrate = await loadMigrations();
 
   let clipOrigin = "";
   const mockSym = await startMockSymbolicator(() => clipOrigin);
 
-  const mf = clipRuntime({
-    host: "127.0.0.1",
-    port: 0,
-    workers: [
-      {
-        name: "releasekit-clip",
-        modulesRoot: resolve(repo, "dist/clip_arito"),
-        modules: collectEsModules(resolve(repo, "dist/clip_arito"), resolve(repo, "dist/clip_arito/index.js")),
-        compatibilityDate: "2026-08-08",
-        compatibilityFlags: ["nodejs_compat"],
-        assets: {
-          directory: resolve(repo, "dist/client"),
-          binding: "ASSETS",
-          routerConfig: { has_user_worker: true },
-          assetConfig: { not_found_handling: "single-page-application" },
-        },
-        d1Databases: { DB: "clip-p2-db" },
-        r2Buckets: {
-          CLIP_INGEST_RAW: "clip-p2-raw",
-          CLIP_EVENTS: "clip-p2-events",
-          CLIP_SYMBOLS: "clip-p2-symbols",
-        },
-        ratelimits: {
-          SSO_IP_LIMITER: { namespace_id: "2001", simple: { limit: 1000, period: 60 } },
-          SSO_TOTAL_LIMITER: { namespace_id: "2002", simple: { limit: 1000, period: 60 } },
-          INGEST_IP_LIMITER: { namespace_id: "2003", simple: { limit: 1000, period: 60 } },
-          INGEST_CONNECTOR_LIMITER: { namespace_id: "2004", simple: { limit: 1000, period: 60 } },
-        },
-        bindings: {
-          APP_ORIGIN: "https://clip.releasekit.example.com",
-          ACCOUNT_ORIGIN: "https://releasekit.app",
-          SSO_CLIENT_ID: "clip",
-          SESSION_TTL_DAYS: "30",
-          TOKEN_ENCRYPTION_KEY,
-          SERVICE_EMERGENCY_STOP: "false",
-          SYMBOLICATOR_URL: mockSym.url,
-        },
-      },
-    ],
+  const mf = startClip({
+    name: "clip-p2",
+    token: TOKEN_ENCRYPTION_KEY,
+    namespace: 2001,
+    limits: standardLimits,
+    bindings: {
+      SYMBOLICATOR_URL: mockSym.url,
+    },
   });
 
   try {
     const mfUrl = await mf.ready;
-    const accountOrigin = await seedAccount(mf, SESSION_TOKEN, [PROJECT_ID, PROJECT_B_ID]);
+    const { accountOrigin, authHeaders } = await seedProjects(mf, SESSION_TOKEN);
     clipOrigin = `http://localhost:${mfUrl.port}`;
     const db = await mf.getD1Database("DB");
     const r2Raw = await mf.getR2Bucket("CLIP_INGEST_RAW");
 
-    for (const file of migrationFiles.filter((f) => f < "0005_")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file < "0005_");
     const nowMs = Date.now();
     await db.prepare(
       "INSERT INTO project_settings (project_id, circle_id, enabled, ingest_token_enc, ingest_token_digest, ingest_token_hint, token_rotated_at, created_at, updated_at) VALUES (?, ?, 1, 'e', 'd', '0000', ?, ?, ?)",
     ).bind(PROJECT_B_ID, CIRCLE_ID, nowMs, nowMs, nowMs).run();
 
-    await runMigrationSql(db, migrationMap.get("0005_clip_v3_symbolication.sql"));
+    await migrate(db, "0005_clip_v3_symbolication.sql");
 
     const migratedSettings = await db.prepare(
       "SELECT project_id, retain_raw_minidump, use_public_symbols FROM project_settings WHERE project_id = ?",
@@ -808,14 +721,8 @@ test("Integration (Miniflare): Phase 2 D1 0005, HMAC symbol proxy, sentry-cli ch
     assert.equal(migratedSettings.retain_raw_minidump, 0);
     assert.equal(migratedSettings.use_public_symbols, 1);
 
-    for (const file of migrationFiles.filter((f) => f > "0005_clip_v3_symbolication.sql")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file > "0005_clip_v3_symbolication.sql");
 
-    const authHeaders = {
-      Cookie: `__Host-account_session=${SESSION_TOKEN}`,
-      Origin: accountOrigin,
-    };
 
     const hubAuth = {
       account: { id: USER_ID, email: "creator@example.com", displayName: "Phase2 Creator", avatarUrl: null, theme: "dark" },
@@ -996,7 +903,7 @@ test("Integration (Miniflare): Phase 2 D1 0005, HMAC symbol proxy, sentry-cli ch
     const noTokenRes = await fetch(`${clipOrigin}/internal/symbols/${PROJECT_ID}/${proxyPath}`);
     assert.equal(noTokenRes.status, 401);
 
-    const { issueSymbolProxyToken } = await importTs("worker/core/symbol-proxy.ts");
+    const { issueSymbolProxyToken } = await importTs(clipWorker);
     const validTokenA = await issueSymbolProxyToken({ TOKEN_ENCRYPTION_KEY }, PROJECT_ID, 120);
     const wrongProjRes = await fetch(`${clipOrigin}/internal/symbols/${PROJECT_B_ID}/${proxyPath}`, {
       headers: { "X-Clip-Symbol-Token": validTokenA },
@@ -1282,7 +1189,7 @@ test("Integration (Miniflare): Phase 2 D1 0005, HMAC symbol proxy, sentry-cli ch
     assert.equal(nativeNoMetaRes.status, 200);
     assert.equal(mockSym.requests.length, symCallsBeforeJs, "Pending native event without minidump or debug_meta images must not invoke Container");
 
-    const budgetMod = await importTs("worker/core/budget-governor.ts");
+    const budgetMod = await importTs(clipWorker);
     assert.equal(budgetMod.DEFAULT_PROJECT_DAILY_CONTAINER_GIB_S_LIMIT, 720);
     const capProjA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const capProjB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";

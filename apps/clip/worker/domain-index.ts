@@ -1,9 +1,11 @@
+import {
+  handleIngestQueueBatch,
+} from "@service-arito/clip-core/worker";
 import * as Sentry from "@sentry/cloudflare";
 import { sanitizeSentryBreadcrumb, sanitizeSentryEvent, CLIP_TELEMETRY, TRACKING_ENABLED } from "../shared/tracking";
 import { runScheduledCleanup } from "./core/scheduled-cleanup";
-import { handleIngestQueueBatch } from "./core/sentry-store";
 import type { Bindings, IngestQueueMessage } from "./types";
-import { domainBrowser, domainHealth } from "./routes/browser";
+import { domainBrowser, healthResponse } from "./routes/browser";
 
 export { AccountHubInternalApi } from "./internal/account-hub";
 export { ClipIngestInternalApi } from "./internal/clip-ingest";
@@ -48,17 +50,14 @@ const ownEnvelopePath = CLIP_TELEMETRY.tunnel && new URL(CLIP_TELEMETRY.tunnel).
 export default {
   ...instrumentedHandler,
   fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
-    if ((request.method === "GET" || request.method === "HEAD") && new URL(request.url).pathname === "/api/v3/health") {
-      return domainHealth.fetch(request, env, ctx);
+    const pathname = new URL(request.url).pathname;
+    if ((request.method === "GET" || request.method === "HEAD") && pathname === "/api/v3/health") {
+      return healthResponse(request, env, ctx);
     }
     // Avoid reporting ingestion failures back to the same endpoint.
-    if (new URL(request.url).pathname === ownEnvelopePath) return handler.fetch(request, env, ctx);
+    if (pathname === ownEnvelopePath) return handler.fetch(request, env, ctx);
     return instrumentedHandler.fetch(request, env, ctx);
   },
-  queue(batch: MessageBatch<IngestQueueMessage>, env: Bindings, ctx: ExecutionContext) {
-    return handleIngestQueueBatch(batch, env, ctx);
-  },
-  scheduled(controller: ScheduledController, env: Bindings, ctx: ExecutionContext) {
-    ctx.waitUntil(runScheduledCleanup(env, controller.scheduledTime));
-  },
+  queue: handler.queue,
+  scheduled: handler.scheduled,
 } satisfies ExportedHandler<Bindings, IngestQueueMessage>;

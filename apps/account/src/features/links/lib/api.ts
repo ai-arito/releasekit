@@ -1,22 +1,16 @@
-export class ApiClientError extends Error {
-  constructor(public readonly status: number, public readonly code: string, message: string, public readonly details?: unknown) {
-    super(message);
-    this.name = "ApiClientError";
-  }
+import { featureRequest, requestError } from "../../shared/api";
+import { ApiClientError } from "../../../lib/api";
+
+async function request(path: string, init?: RequestInit) {
+  const response = await featureRequest("li1", path, init);
+  if (response.ok) return response;
+  const { code, message, details } = requestError(await response.json().catch(() => null) ?? {});
+  throw new ApiClientError(response.status, code, message, init ? details : undefined);
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/v1/li1${path}`, { credentials: "same-origin", ...init });
+  const response = await request(path, init ?? {});
   const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    const error = (payload ?? {}) as { error?: { code?: unknown; message?: unknown; details?: unknown } };
-    throw new ApiClientError(
-      response.status,
-      typeof error.error?.code === "string" ? error.error.code : "REQUEST_FAILED",
-      typeof error.error?.message === "string" ? error.error.message : "処理を完了できませんでした。",
-      error.error?.details,
-    );
-  }
   if (!payload || typeof payload !== "object" || !("data" in payload)) {
     throw new ApiClientError(502, "INVALID_RESPONSE", "応答を確認できませんでした。再試行してください。");
   }
@@ -24,27 +18,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export async function download(path: string, filename: string): Promise<void> {
-  const response = await fetch(`/api/v1/li1${path}`, { credentials: "same-origin" });
-  if (!response.ok) {
-    const payload = (await response.json().catch(() => null) ?? {}) as { error?: { code?: unknown; message?: unknown } };
-    throw new ApiClientError(
-      response.status,
-      typeof payload.error?.code === "string" ? payload.error.code : "REQUEST_FAILED",
-      typeof payload.error?.message === "string" ? payload.error.message : "処理を完了できませんでした。",
-    );
-  }
+  const response = await request(path);
   const url = URL.createObjectURL(await response.blob());
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = filename;
   anchor.click();
   URL.revokeObjectURL(url);
-}
-
-export function jsonBody(value: unknown): Pick<RequestInit, "headers" | "body"> {
-  return { headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) };
-}
-
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "処理を完了できませんでした。";
 }

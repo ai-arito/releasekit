@@ -245,7 +245,7 @@ curl https://releasekit.app/integration/v1/token \
 
 ### 利用者本人の現在のサークル所属
 
-`get_account` の `data.id` が利用者IDです。`get_circle` は、従来の `data.permissions`（外部連携と利用者の許可範囲）に加え、`data.currentMembership` を返します。本人が現在メンバーなら `{ userId, role, permissions, permissionGroupIds }`、サーバー間連携や現在メンバーでない場合は `null` です。他のメンバーの情報は返しません。
+本人が同意した利用者連携で `circle.view` がある場合、`get_account` は利用者ID（`data.id`）のみを返します。`get_circle` は、従来の `data.permissions`（外部連携と利用者の許可範囲）に加え、`data.currentMembership` を返します。本人が現在メンバーなら `{ userId, role, permissions, permissionGroupIds }`、サーバー間連携や現在メンバーでない場合は `null` です。他のメンバーの情報は返しません。
 
 `currentMembership.permissions` は本人の権限グループと役割から決まる現在の権限です。外部連携側の設定・許可とは独立しているため、API操作の許可には従来どおり `data.permissions` と各操作の認可を使います。アプリが本人の所属や管理権限を確認するときは、`currentMembership.userId` と `get_account` のIDを照合してください。この新しい応答を前提にするアプリはaccount側を先に更新し、フィールド欠落を認証不可として扱ってください。
 

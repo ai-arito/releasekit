@@ -197,38 +197,14 @@ function assertOutputAccess(
   ) {
     throw notFoundError();
   }
-  if (!membership.circle.permissions.includes(permission)) {
-    throw new LogsetApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。", { permission });
-  }
-  return membership;
+  return requirePermission(membership, permission);
 }
 
-function authorizedWork(
-  authorization: LogsetAuthorizationContext,
-  workId: string,
-  permission: LogsetPermission,
-): AuthorizedContext {
-  for (const circle of authorization.circles) {
-    const work = circle.works.find((item) => item.id === workId);
-    if (!work) continue;
-    if (!circle.permissions.includes(permission)) break;
-    return { circle, work };
-  }
-  throw new LogsetApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。", { permission });
-}
-
-function authorizedContext(
-  authorization: LogsetAuthorizationContext,
-  circleId: string,
-  workId: string,
-  permission: LogsetPermission,
-): AuthorizedContext {
-  const circle = authorization.circles.find((item) => item.id === circleId);
-  const work = circle?.works.find((item) => item.id === workId);
-  if (!circle || !work || !circle.permissions.includes(permission)) {
+function requirePermission(context: AuthorizedContext | null, permission: LogsetPermission): AuthorizedContext {
+  if (!context?.circle.permissions.includes(permission)) {
     throw new LogsetApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。", { permission });
   }
-  return { circle, work };
+  return context;
 }
 
 function outputFromRow(
@@ -236,7 +212,7 @@ function outputFromRow(
   authorization: LogsetAuthorizationContext,
   publicOrigin: string,
 ): ManagedOutput {
-  return managedOutput(row, authorizedContext(authorization, row.circle_id, row.work_id, "logset.view"), publicOrigin);
+  return managedOutput(row, requirePermission(findAuthorizedMembership(authorization, row.circle_id, row.work_id), "logset.view"), publicOrigin);
 }
 
 function managedOutput(row: OutputRow, { circle, work }: AuthorizedContext, publicOrigin: string): ManagedOutput {
@@ -255,26 +231,10 @@ function managedOutput(row: OutputRow, { circle, work }: AuthorizedContext, publ
   };
 }
 
-function entryFromNormalized(row: EntryRow, normalized: NormalizedEntry): ChangelogEntry {
-  return {
-    id: row.id,
-    version: normalized.version,
-    localizations: normalized.localizations,
-    missingLocales: normalized.missingLocales,
-    updateType: normalized.updateType,
-    platforms: normalized.platforms,
-    channel: normalized.channel,
-    status: normalized.status,
-    publishedAt: normalized.publishedAt,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-async function outputRow(db: D1Database, outputId: string): Promise<OutputRow> {
+async function outputRow(db: D1Database, outputId: string, missing = outputNotFoundError): Promise<OutputRow> {
   const row = await db.prepare(`SELECT ${OUTPUT_COLUMNS} FROM changelog_outputs WHERE id = ?`)
     .bind(outputId).first<OutputRow>();
-  if (!row) throw outputNotFoundError();
+  if (!row) throw missing();
   return row;
 }
 
@@ -313,53 +273,27 @@ function buildOutputRow(
   };
 }
 
-function insertOutputStatement(db: D1Database, row: OutputRow, guard: SettingsGuard): D1PreparedStatement {
-  return db.prepare(
-    `INSERT INTO changelog_outputs
-      (id, public_id, circle_id, circle_name, work_id, work_name,
-       name, primary_locale, enabled_locales_json, update_types_json, hidden_public_update_types_json, optional_fields_json,
-       created_by_user_id, created_at, updated_at)
-     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql}`,
-  ).bind(
-    row.id,
-    row.public_id,
-    row.circle_id,
-    row.circle_name,
-    row.work_id,
-    row.work_name,
-    row.name,
-    row.primary_locale,
-    row.enabled_locales_json,
-    row.update_types_json,
-    row.hidden_public_update_types_json,
-    row.optional_fields_json,
-    row.created_by_user_id,
-    row.created_at,
-    row.updated_at,
-    ...guard.bindings,
-  );
-}
+const outputFields = [
+  "id", "public_id", "circle_id", "circle_name", "work_id", "work_name",
+  "name", "primary_locale", "enabled_locales_json", "update_types_json", "hidden_public_update_types_json",
+  "optional_fields_json", "created_by_user_id", "created_at", "updated_at",
+] as const;
+const entryFields = [
+  "id", "output_id", "version", "update_type", "platforms_json", "release_channel", "status",
+  "published_at", "created_by_user_id", "updated_by_user_id", "created_at", "updated_at",
+] as const;
 
-function buildEntryRow(
-  outputId: string,
-  accountId: string,
-  normalized: NormalizedEntry,
-  timestamp: number,
-): EntryRow {
-  return {
-    id: crypto.randomUUID(),
-    output_id: outputId,
-    version: normalized.version,
-    update_type: normalized.updateType,
-    platforms_json: JSON.stringify(normalized.platforms),
-    release_channel: normalized.channel,
-    status: normalized.status,
-    published_at: normalized.publishedAt,
-    created_by_user_id: accountId,
-    updated_by_user_id: accountId,
-    created_at: timestamp,
-    updated_at: timestamp,
-  };
+function guardedInsert<Row>(
+  db: D1Database,
+  table: "changelog_outputs" | "changelog_entries",
+  fields: readonly (keyof Row & string)[],
+  row: Row,
+  guard: SettingsGuard,
+) {
+  return db.prepare(
+    `INSERT INTO ${table} (${fields.join(", ")})
+     SELECT ${fields.map(() => "?").join(", ")} WHERE ${guard.sql}`,
+  ).bind(...fields.map(key => row[key]), ...guard.bindings);
 }
 
 type SettingsGuard = { sql: string; bindings: unknown[] };
@@ -382,37 +316,6 @@ function insertLocalizationStatements(
     `INSERT INTO changelog_entry_localizations (entry_id, locale, title, content)
      SELECT ?, ?, ?, ? WHERE ${guard.sql}`,
   ).bind(entryId, localization.locale, localization.title, localization.content, ...guard.bindings));
-}
-
-function insertEntryStatements(
-  db: D1Database,
-  row: EntryRow,
-  localizations: ChangelogLocalization[],
-  guard: SettingsGuard,
-): D1PreparedStatement[] {
-  return [
-    db.prepare(
-      `INSERT INTO changelog_entries
-        (id, output_id, version, update_type, platforms_json, release_channel, status, published_at,
-         created_by_user_id, updated_by_user_id, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${guard.sql}`,
-    ).bind(
-      row.id,
-      row.output_id,
-      row.version,
-      row.update_type,
-      row.platforms_json,
-      row.release_channel,
-      row.status,
-      row.published_at,
-      row.created_by_user_id,
-      row.updated_by_user_id,
-      row.created_at,
-      row.updated_at,
-      ...guard.bindings,
-    ),
-    ...insertLocalizationStatements(db, row.id, localizations, guard),
-  ];
 }
 
 function settingsChangedError(): LogsetApiError {
@@ -511,7 +414,7 @@ async function createOutputRow(
       deadline.check();
       const results = await runtime.db.batch<OutputRow>([
         languageReceiptStage(runtime.db, snapshot, { allowEqualRevisionActivation: true }),
-        insertOutputStatement(runtime.db, row, languageMarker(snapshot)),
+        guardedInsert(runtime.db, "changelog_outputs", outputFields, row, languageMarker(snapshot)),
         languageReceiptFinish(runtime.db, snapshot),
         queuePublicCachePurge(runtime.db, [publicChangelogCacheTag(row.public_id)]),
         runtime.db.prepare(`SELECT ${OUTPUT_COLUMNS} FROM changelog_outputs WHERE id = ?`).bind(row.id),
@@ -627,23 +530,18 @@ export async function listOutputs(
   const circleIds = [...byCircle.keys()];
   if (circleIds.length === 0) return [];
 
-  const batches: string[][] = [];
-  for (let index = 0; index < circleIds.length; index += 50) batches.push(circleIds.slice(index, index + 50));
-  const results = await Promise.all(batches.map((ids) => runtime.db.prepare(
+  const { results } = await runtime.db.prepare(
     `SELECT ${OUTPUT_COLUMNS}
      FROM changelog_outputs
-     WHERE circle_id IN (${ids.map(() => "?").join(",")})
+     WHERE circle_id IN (SELECT value FROM json_each(?))
      ORDER BY updated_at DESC`,
-  ).bind(...ids).all<OutputRow>()));
+  ).bind(JSON.stringify(circleIds)).all<OutputRow>();
 
   const outputs: ManagedOutput[] = [];
-  for (const result of results) {
-    for (const row of result.results) {
-      const context = byCircle.get(row.circle_id)?.get(row.work_id);
-      if (context) outputs.push(managedOutput(row, context, runtime.publicOrigin));
-    }
+  for (const row of results) {
+    const context = byCircle.get(row.circle_id)?.get(row.work_id);
+    if (context) outputs.push(managedOutput(row, context, runtime.publicOrigin));
   }
-  if (results.length > 1) outputs.sort((left, right) => right.updatedAt - left.updatedAt);
   return outputs;
 }
 
@@ -693,7 +591,7 @@ export async function saveOutputSettings(
     throw new LogsetApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。");
   }
   const permission = existing ? "logset.update" : "logset.create";
-  const context = authorizedWork(authorization, input.workId, permission);
+  const context = requirePermission(findWorkInAuthorization(authorization, input.workId), permission);
   await runtime.limitOperation(`circle:${context.circle.id}`);
   if (!existing) {
     return withWorkLanguageDeadline(async (deadline) => {
@@ -722,7 +620,7 @@ export async function saveOutputSettings(
     });
   }
 
-  authorizedContext(authorization, existing.circle_id, existing.work_id, "logset.update");
+  requirePermission(findAuthorizedMembership(authorization, existing.circle_id, existing.work_id), "logset.update");
   const current = settingsFromRow(existing);
   const settings = normalizedSettings({
     ...input.settings,
@@ -999,19 +897,18 @@ export async function createEntry(
 ): Promise<ChangelogEntry> {
   const output = await outputRow(runtime.db, input.outputId);
   assertOutputAccess(authorization, output, "logset.create", outputNotFoundError);
-  await runtime.limitOperation(`circle:${output.circle_id}`);
-  const normalized = normalizedEntry(input, settingsFromRow(output));
-  const timestamp = now();
-  const row = buildEntryRow(output.id, authorization.account.id, normalized, timestamp);
-  const guard = settingsGuard(output);
-  const results = await writeBatch(runtime.db, [
-    ...insertEntryStatements(runtime.db, row, normalized.localizations, guard),
-    runtime.db.prepare(`UPDATE changelog_outputs SET updated_at = ? WHERE id = ? AND ${guard.sql}`).bind(timestamp, output.id, ...guard.bindings),
-    queuePublicCachePurge(runtime.db, [publicChangelogCacheTag(output.public_id)]),
-  ]);
-  if (!results[0] || results[0].meta.changes < 1) throw settingsChangedError();
-  runtime.flushPublicCachePurges();
-  return entryFromNormalized(row, normalized);
+  return saveEntry(runtime, authorization.account.id, output, input);
+}
+
+async function entryOutput(
+  db: D1Database,
+  authorization: LogsetAuthorizationContext,
+  row: Pick<EntryRow, "output_id">,
+  permission: "logset.update" | "logset.delete",
+) {
+  const output = await outputRow(db, row.output_id, entryNotFoundError);
+  assertOutputAccess(authorization, output, permission, entryNotFoundError);
+  return output;
 }
 
 export async function updateEntry(
@@ -1019,57 +916,62 @@ export async function updateEntry(
   authorization: LogsetAuthorizationContext,
   input: { entryId: string } & EntryInput,
 ): Promise<ChangelogEntry> {
-  const row = await runtime.db.prepare(
-    `SELECT id, output_id, version, update_type, platforms_json, release_channel, status, published_at,
-            created_by_user_id, updated_by_user_id, created_at, updated_at
-     FROM changelog_entries WHERE id = ?`,
-  ).bind(input.entryId).first<EntryRow>();
+  const row = await runtime.db.prepare(`SELECT ${entryFields.join(", ")} FROM changelog_entries WHERE id = ?`)
+    .bind(input.entryId).first<EntryRow>();
   if (!row) throw entryNotFoundError();
-  const output = await runtime.db.prepare(`SELECT ${OUTPUT_COLUMNS} FROM changelog_outputs WHERE id = ?`)
-    .bind(row.output_id).first<OutputRow>();
-  if (!output) throw entryNotFoundError();
-  assertOutputAccess(authorization, output, "logset.update", entryNotFoundError);
+  const output = await entryOutput(runtime.db, authorization, row, "logset.update");
+  return saveEntry(runtime, authorization.account.id, output, input, row);
+}
+
+async function saveEntry(
+  runtime: LogsetRuntime,
+  accountId: string,
+  output: OutputRow,
+  input: EntryInput,
+  existing?: EntryRow,
+): Promise<ChangelogEntry> {
   await runtime.limitOperation(`circle:${output.circle_id}`);
   const normalized = normalizedEntry(input, settingsFromRow(output));
   const timestamp = now();
-  const updated: EntryRow = {
-    ...row,
+  const row: EntryRow = {
+    id: existing ? existing.id : crypto.randomUUID(),
+    output_id: output.id,
     version: normalized.version,
     update_type: normalized.updateType,
     platforms_json: JSON.stringify(normalized.platforms),
     release_channel: normalized.channel,
     status: normalized.status,
     published_at: normalized.publishedAt,
-    updated_by_user_id: authorization.account.id,
+    created_by_user_id: existing ? existing.created_by_user_id : accountId,
+    updated_by_user_id: accountId,
+    created_at: existing ? existing.created_at : timestamp,
     updated_at: timestamp,
   };
+  const { db } = runtime;
   const guard = settingsGuard(output);
-  const results = await writeBatch(runtime.db, [
-    runtime.db.prepare(
+  const changes = existing ? [
+    db.prepare(
       `UPDATE changelog_entries
        SET version = ?, update_type = ?, platforms_json = ?, release_channel = ?, status = ?, published_at = ?,
            updated_by_user_id = ?, updated_at = ?
        WHERE id = ? AND ${guard.sql}`,
     ).bind(
-      updated.version,
-      updated.update_type,
-      updated.platforms_json,
-      updated.release_channel,
-      updated.status,
-      updated.published_at,
-      updated.updated_by_user_id,
-      updated.updated_at,
-      updated.id,
-      ...guard.bindings,
+      row.version, row.update_type, row.platforms_json, row.release_channel, row.status, row.published_at,
+      row.updated_by_user_id, row.updated_at, row.id, ...guard.bindings,
     ),
-    runtime.db.prepare(`DELETE FROM changelog_entry_localizations WHERE entry_id = ? AND ${guard.sql}`).bind(updated.id, ...guard.bindings),
-    ...insertLocalizationStatements(runtime.db, updated.id, normalized.localizations, guard),
-    runtime.db.prepare(`UPDATE changelog_outputs SET updated_at = ? WHERE id = ? AND ${guard.sql}`).bind(timestamp, output.id, ...guard.bindings),
-    queuePublicCachePurge(runtime.db, [publicChangelogCacheTag(output.public_id)]),
+    db.prepare(`DELETE FROM changelog_entry_localizations WHERE entry_id = ? AND ${guard.sql}`)
+      .bind(row.id, ...guard.bindings),
+  ] : [guardedInsert(db, "changelog_entries", entryFields, row, guard)];
+  const results = await writeBatch(db, [
+    ...changes,
+    ...insertLocalizationStatements(db, row.id, normalized.localizations, guard),
+    db.prepare(`UPDATE changelog_outputs SET updated_at = ? WHERE id = ? AND ${guard.sql}`)
+      .bind(timestamp, output.id, ...guard.bindings),
+    queuePublicCachePurge(db, [publicChangelogCacheTag(output.public_id)]),
   ]);
   if (!results[0] || results[0].meta.changes < 1) throw settingsChangedError();
   runtime.flushPublicCachePurges();
-  return entryFromNormalized(updated, normalized);
+  return { id: row.id, ...normalized, createdAt: row.created_at, updatedAt: row.updated_at };
 }
 
 export async function deleteEntry(
@@ -1080,10 +982,7 @@ export async function deleteEntry(
   const row = await runtime.db.prepare("SELECT id, output_id FROM changelog_entries WHERE id = ?")
     .bind(entryId).first<Pick<EntryRow, "id" | "output_id">>();
   if (!row) throw entryNotFoundError();
-  const output = await runtime.db.prepare(`SELECT ${OUTPUT_COLUMNS} FROM changelog_outputs WHERE id = ?`)
-    .bind(row.output_id).first<OutputRow>();
-  if (!output) throw entryNotFoundError();
-  assertOutputAccess(authorization, output, "logset.delete", entryNotFoundError);
+  const output = await entryOutput(runtime.db, authorization, row, "logset.delete");
   await runtime.limitOperation(`circle:${output.circle_id}`);
   const timestamp = now();
   const results = await writeBatch(runtime.db, [

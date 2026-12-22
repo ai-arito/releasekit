@@ -3,6 +3,8 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import type { LogoutResponse, LogoutScope } from "@service-arito/brand/contracts";
 import { api, ApiClientError, errorMessage, jsonBody, onSessionExpired } from "../lib/api";
+import { setCacheUser, clearCache } from "../lib/api-cache";
+import { parseWorkContext } from "../lib/work-context";
 import { applyTheme } from "../lib/theme";
 import type { AccountBootstrap, AccountSnapshot } from "../lib/types";
 import { Button, Notice } from "../components/ui";
@@ -15,18 +17,12 @@ type AccountContextValue = {
   snapshot: AccountSnapshot;
   bootstrap: AccountBootstrap;
   refresh: () => Promise<void>;
+  renamePasskey: (id: string, name: string) => void;
   patchUser: (patch: Partial<AccountSnapshot["user"]>) => void;
   logout: (scope: LogoutScope) => Promise<void>;
 };
 
 const AccountContext = createContext<AccountContextValue | null>(null);
-
-function requestedCircleIdFromLocation(pathname: string, search: string): string | null {
-  const pathMatch = /^\/app\/circles\/([^/]+)/.exec(pathname);
-  if (pathMatch?.[1]) return pathMatch[1];
-  const queryCircle = new URLSearchParams(search).get("circle");
-  return queryCircle && queryCircle.length > 0 ? queryCircle : null;
-}
 
 export function AccountProvider({ children }: { children: ReactNode }) {
   useWebMcpTools();
@@ -52,6 +48,7 @@ export function AccountProvider({ children }: { children: ReactNode }) {
   useEffect(() => onSessionExpired(expireSession), [expireSession]);
 
   const logout = useCallback(async (scope: LogoutScope) => {
+    clearCache();
     loggingOut.current = true;
     expiredDuringLogout.current = false;
     try {
@@ -65,6 +62,12 @@ export function AccountProvider({ children }: { children: ReactNode }) {
     navigate("/signed-out", { replace: true });
   }, [expireSession, navigate]);
 
+  const renamePasskey = useCallback((id: string, name: string) => {
+    setBootstrap(current => current ? {
+      ...current, passkeys: current.passkeys.map(key => key.id === id ? { ...key, name } : key),
+    } : current);
+  }, []);
+
   const patchUser = useCallback((patch: Partial<AccountSnapshot["user"]>) => {
     setBootstrap((current) => current ? { ...current, user: { ...current.user, ...patch } } : current);
   }, []);
@@ -77,13 +80,29 @@ export function AccountProvider({ children }: { children: ReactNode }) {
       let value: AccountBootstrap;
       do {
         started = revision.current;
-        const requestedCircleId = requestedCircleIdFromLocation(locationRef.current.pathname, locationRef.current.search);
-        const query = requestedCircleId ? `&circleId=${encodeURIComponent(requestedCircleId)}` : "";
-        value = await api<AccountBootstrap>(`/account/bootstrap?works=omit${query}`, { signal });
+        const { pathname, search } = locationRef.current;
+        const target = parseWorkContext(pathname + search);
+        const query = new URLSearchParams({ works: "omit" });
+        if (target?.circleId) {
+          query.set("circleId", target.circleId);
+          if (target.workId) query.set("workId", target.workId);
+        }
+        value = await api<AccountBootstrap>(`/account/bootstrap?${query}`, { signal });
       } while (!signal.aborted && started !== revision.current);
       return value;
     },
-    value => { hadSession.current = true; setBootstrap(value); applyTheme(value.user.theme); setUnauthenticated(false); setLoadError(null); },
+    value => {
+      hadSession.current = true;
+      setCacheUser(value.user.id, value.workContext.revision);
+      if (bootstrap && (bootstrap.user.developerMode !== value.user.developerMode ||
+          bootstrap.selectedCircle?.role !== value.selectedCircle?.role ||
+          JSON.stringify(bootstrap.selectedCircle?.permissions) !== JSON.stringify(value.selectedCircle?.permissions) ||
+          JSON.stringify(bootstrap.circles) !== JSON.stringify(value.circles))) clearCache();
+      setBootstrap(current => JSON.stringify(current) === JSON.stringify(value) ? current : value);
+      applyTheme(value.user.theme);
+      setUnauthenticated(false);
+      setLoadError(null);
+    },
     error => {
       if (error instanceof ApiClientError && error.status === 401) { expireSession(); return; }
       setLoadError(errorMessage(error));
@@ -96,8 +115,12 @@ export function AccountProvider({ children }: { children: ReactNode }) {
   }, [revalidate]);
 
   useSentryUser(bootstrap?.user ?? null);
-  const value = useMemo(() => bootstrap ? { snapshot: bootstrap, bootstrap, refresh, patchUser, logout } : null, [bootstrap, refresh, patchUser, logout]);
-  if (unauthenticated) return <Navigate to={`/${hadSession.current ? "expired" : "login"}?next=${encodeURIComponent(location.pathname + location.search)}`} replace />;
+  const value = useMemo(() => bootstrap ? { snapshot: bootstrap, bootstrap, refresh, patchUser, renamePasskey, logout } : null, [bootstrap, refresh, patchUser, renamePasskey, logout]);
+  if (unauthenticated) {
+    const path = location.pathname + location.search;
+    const query = path === "/app" ? "" : `?next=${encodeURIComponent(path)}`;
+    return <Navigate to={`/${hadSession.current ? "expired" : "login"}${query}`} replace />;
+  }
   if (loadError && !value) return <><LoadErrorScreen service="account" termsHref="/terms" privacyHref="/privacy" supportHref="/app/support?from=account" onFeedback={feedback.show} busy={retrying}
     note={<Notice announce tone="danger">{loadError}</Notice>} onPrimary={() => { setRetrying(true); void refresh().finally(() => setRetrying(false)); }} />{feedback.dialog}</>;
   if (!value) return <><AccountShellSkeleton label="アカウントを読み込んでいます" />{feedback.dialog}</>;
@@ -105,7 +128,7 @@ export function AccountProvider({ children }: { children: ReactNode }) {
     const next = `${location.pathname}${location.search}`;
     return <Navigate to={`/register/passkey?next=${encodeURIComponent(next)}`} replace />;
   }
-  return <AccountContext.Provider value={value}>{loadError && <Notice announce tone="danger" actions={<Button variant="secondary" size="sm" onClick={() => void refresh()}>再読み込み</Button>}>{loadError}</Notice>}<div inert={Boolean(loadError) || undefined}>{children}</div></AccountContext.Provider>;
+  return <AccountContext.Provider key={value.snapshot.user.id} value={value}>{loadError && <Notice announce tone="danger" actions={<Button variant="secondary" size="sm" onClick={() => void refresh()}>再読み込み</Button>}>{loadError}</Notice>}<div inert={Boolean(loadError) || undefined}>{children}</div></AccountContext.Provider>;
 }
 
 export function useAccount(): AccountContextValue {

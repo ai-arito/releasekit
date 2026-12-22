@@ -1,9 +1,10 @@
+import { enqueuePurgeSql } from "./link-statements";
 import { LINK_CODE_PATTERN } from "./link-code";
 import { now } from "./crypto";
 import { retryIdempotentD1Operation } from "./d1-retry";
 import type { Li1FlushResult, Li1PurgeTags } from "./runtime";
 
-export const LINK_EDGE_TTL_SECONDS = 60 * 60;
+export const LINK_EDGE_TTL_SECONDS = 5 * 60;
 
 /**
  * Workers Cache purges always get the Free-tier purge limit (5 calls per minute, burst 25), shared by every Worker
@@ -11,7 +12,7 @@ export const LINK_EDGE_TTL_SECONDS = 60 * 60;
  */
 export const PURGE_SLOT_MS = 60_000;
 const PURGE_MAX_TAGS = 100;
-const PURGE_STALE_MS = 10 * 60 * 1000;
+const PURGE_STALE_MS = 60 * 60 * 1000;
 
 const circleIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
@@ -30,8 +31,7 @@ export function circleCacheTag(circleId: string): string {
 
 export function queuePurge(db: D1Database, tags: string[]): D1PreparedStatement {
   return db.prepare(
-    `INSERT INTO cache_purges (tag, requested_at) SELECT value, ?2 FROM json_each(?1) WHERE true
-     ON CONFLICT (tag) DO UPDATE SET requested_at = excluded.requested_at`,
+    enqueuePurgeSql(`SELECT value, ?2 FROM json_each(?1) WHERE true`),
   ).bind(JSON.stringify(tags), now());
 }
 

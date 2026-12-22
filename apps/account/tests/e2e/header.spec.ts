@@ -144,7 +144,7 @@ test('統合サイドバー・上部バー・モバイル下部バー: 1440/958/
   await expect(menu.getByRole('link', { name: 'サポート', exact: true })).toBeVisible();
   await expect(menu.getByRole('link', { name: '利用規約', exact: true })).toBeVisible();
   await expect(menu.getByRole('link', { name: 'プライバシー', exact: true })).toBeVisible();
-  await expect(menu.getByRole('link', { name: '特定商取引法に基づく表記', exact: true })).toBeVisible();
+  await expect(menu.getByRole('link', { name: '特定商取引法に基づく表記', exact: true })).toHaveCount(0);
   const docsToggle = menu.getByRole('button', { name: 'ガイド', exact: true });
   await expect(docsToggle).toHaveAttribute('aria-expanded', 'false');
   await docsToggle.click();

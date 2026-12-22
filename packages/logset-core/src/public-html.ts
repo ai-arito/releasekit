@@ -111,7 +111,7 @@ html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-family:-
 @media (max-width:640px){.wrap{padding:24px 16px 48px}.card{padding:18px 16px}.head__title{font-size:22px}.card__ver{font-size:18px}.langs a,.filters a,.empty__reset{min-height:44px}}`;
 
 export function renderPublicChangelogHtml(
-  data: PublicChangelogData,
+  data: Omit<PublicChangelogData, "etag">,
   options: { requestedLocale?: string; basePath: string; channel?: string; platform?: string; hiddenTypes?: readonly string[] },
 ): string {
   const { output, value, hiddenPublicUpdateTypes } = data;

@@ -1,5 +1,5 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Modal } from './modal.js';
+import { lazy, Suspense, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+const Modal = lazy(() => import('./modal.js').then(m => ({ default: m.Modal })));
 import { Button } from './primitives.js';
 type Guard = { allowUnload: () => void; dirty: boolean; register: (key: symbol, dirty: boolean) => void; confirm: (action: () => void, cancel?: () => void) => void };
 const Context = createContext<Guard | null>(null);
@@ -25,7 +25,7 @@ export function UnsavedChangesProvider({ children }: { children: ReactNode }) {
     return () => { window.removeEventListener('beforeunload', unload); document.removeEventListener('click', click, true); };
   }, [dirty, confirm]);
   const value = useMemo(() => ({ dirty, register, confirm, allowUnload }), [dirty, register, confirm, allowUnload]);
-  return <Context.Provider value={value}>{children}<Modal open={action !== null} title="変更を破棄しますか？" size="confirm" onClose={cancel} footer={<><Button variant="secondary" onClick={cancel}>編集を続ける</Button><Button variant="danger-solid" onClick={() => { const next = action; setAction(null); next?.(); }}>破棄</Button></>} /></Context.Provider>;
+  return <Context.Provider value={value}>{children}{action && <Suspense fallback={null}><Modal open title="変更を破棄しますか？" size="confirm" onClose={cancel} footer={<><Button variant="secondary" onClick={cancel}>編集を続ける</Button><Button variant="danger-solid" onClick={() => { const next = action; setAction(null); next?.(); }}>破棄</Button></>} /></Suspense>}</Context.Provider>;
 }
 export function useNavigationGuard(): Guard { const value = useContext(Context); if (!value) throw new Error('UnsavedChangesProvider is required'); return value; }
 export function useUnsavedChanges(dirty: boolean) {

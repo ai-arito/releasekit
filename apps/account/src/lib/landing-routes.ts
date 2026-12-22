@@ -20,6 +20,11 @@ export const SERVICE_APP_PATHS: { readonly [S in LandingService]: AppToolPath } 
   clip: "/app/clip",
 };
 
+export function servicePath(service: LandingService, workId?: string | null) {
+  const path = SERVICE_APP_PATHS[service];
+  return service === "clip" && workId != null ? `${path}/projects/${workId}/issues` : path;
+}
+
 export function serviceRegisterPath(service: LandingService): string {
   return `/register?next=${encodeURIComponent(SERVICE_APP_PATHS[service])}`;
 }

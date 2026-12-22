@@ -5,7 +5,7 @@ import { readImageUpload, serveMediaObject } from "../core/media";
 import { createWork, deleteWork, setWorkIcon, updateWork } from "../core/works";
 import type { Context } from "hono";
 import type { CircleOperationContext } from "../core/circle-operations";
-import { leaveCircle, listCircleMembers, removeCircleMember, revokeCircleInvitation, updateCircleMember } from "../core/circle-members";
+import { leaveCircle, readCircleMembers, removeCircleMember, revokeCircleInvitation, updateCircleMember } from "../core/circle-members";
 import { assertPermissionGroupAssignable, createPermissionGroup, deletePermissionGroup, permissionGroupFieldsSchema, updatePermissionGroup } from "../core/permission-groups";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -28,7 +28,7 @@ import {
   assertAssignablePermissions,
   assertAssignableRole,
   invitationPermissionGroupPermissions,
-  permissionsFor,
+  permissionBatch,
   requirePermission,
   type Permission,
 } from "../core/permissions";
@@ -72,24 +72,22 @@ circles.post("/", async (c) => {
   const input = await parseJson(c, createCircleSchema);
   const user = c.get("user");
   const circleId = await createCircle(c.env.DB, user.id, input);
-  await audit(c.env.DB, { actorUserId: user.id, circleId, action: "circle.created", targetType: "circle", targetId: circleId });
   return jsonData(c, { id: circleId, name: input.name }, 201);
 });
 
 circles.get("/:circleId", async (c) => {
   const circleId = c.req.param("circleId");
-  const authorization = await permissionsFor(c, circleId);
-  const [circle, domains] = await Promise.all([
+  const { authorization, results } = await permissionBatch(c.env.DB, c.get("user").id, circleId, [
     c.env.DB.prepare(
       `SELECT id, name, icon_key, created_at, updated_at
        FROM circles WHERE id = ? AND status = 'active'`,
-    ).bind(circleId).first<{
-      id: string; name: string; icon_key: string | null;
-      created_at: number; updated_at: number;
-    }>(),
-    c.env.DB.prepare("SELECT domain FROM circle_email_domains WHERE circle_id = ? ORDER BY domain")
-      .bind(circleId).all<{ domain: string }>(),
+    ).bind(circleId),
+    c.env.DB.prepare("SELECT domain FROM circle_email_domains WHERE circle_id = ? ORDER BY domain").bind(circleId),
   ]);
+  const circle = results[0]!.results[0] as {
+    id: string; name: string; icon_key: string | null; created_at: number; updated_at: number;
+  } | undefined;
+  const domains = results[1]!.results as { domain: string }[];
   if (!circle) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
   return jsonData(c, {
     id: circle.id,
@@ -97,7 +95,7 @@ circles.get("/:circleId", async (c) => {
     iconUrl: circle.icon_key ? versionedMediaUrl(`/api/v1/circles/${circle.id}/icon`, circle.updated_at) : null,
     role: authorization.role,
     permissions: [...authorization.permissions],
-    allowedEmailDomains: domains.results.map((row) => row.domain),
+    allowedEmailDomains: domains.map((row) => row.domain),
     createdAt: circle.created_at,
     updatedAt: circle.updated_at,
   });
@@ -128,9 +126,11 @@ circles.delete("/:circleId", async (c) => {
   if (input.confirmName !== circle.name) {
     throw new ApiError(422, "DELETE_CONFIRMATION_MISMATCH", "確認用のサークル名が一致しません。");
   }
-  return jsonData(c, await requestCircleDeletion(c.env, circleOperationContext(c, circleId), operation => c.executionCtx.waitUntil(operation)));
+  const result = await requestCircleDeletion(c.env, circleOperationContext(c, circleId), operation =>
+    c.executionCtx.waitUntil(operation),
+  );
+  return jsonData(c, result);
 });
-
 
 circles.post("/:circleId/restore", async (c) => {
   const circleId = c.req.param("circleId");
@@ -155,15 +155,17 @@ circles.post("/:circleId/leave", async (c) => {
 circles.put("/:circleId/icon", async (c) => {
   const circleId = c.req.param("circleId");
   await requirePermission(c, circleId, "circle.manage");
-  const image = readImageUpload(c);
+  const image = await readImageUpload(c);
   return jsonData(c, await setCircleIcon(c.env, circleOperationContext(c, circleId), () => image, operation => c.executionCtx.waitUntil(operation)));
 });
 
 circles.get("/:circleId/icon", async (c) => {
   const circleId = c.req.param("circleId");
-  await permissionsFor(c, circleId);
-  const circle = await c.env.DB.prepare("SELECT icon_key FROM circles WHERE id = ? AND status = 'active'")
-    .bind(circleId).first<{ icon_key: string | null }>();
+  const { results } = await permissionBatch(c.env.DB, c.get("user").id, circleId, [
+    c.env.DB.prepare("SELECT icon_key FROM circles WHERE id = ? AND status = 'active'")
+      .bind(circleId),
+  ]);
+  const circle = results[0]!.results[0] as { icon_key: string | null } | undefined;
   if (!circle?.icon_key) throw new ApiError(404, "ICON_NOT_FOUND", "アイコンがありません。");
   return serveMediaObject(c, circle.icon_key, { cacheControl: "private, max-age=300", missingCode: "ICON_NOT_FOUND", missingMessage: "アイコンがありません。" });
 });
@@ -180,23 +182,19 @@ circles.get("/:circleId/members", async (c) => {
   const circleId = c.req.param("circleId");
   const authorization = await requirePermission(c, circleId, "member.view");
   const offset = pageOffset(c.req.query("offset"));
-  const members = listCircleMembers(c.env, { ...circleOperationContext(c, circleId), authorization }, offset);
-  if (offset === undefined) return jsonData(c, await members);
-  const [items, total] = await Promise.all([
-    members,
-    c.env.DB.prepare("SELECT COUNT(*) FROM circle_members m JOIN users u ON u.id = m.user_id AND u.status = 'active' WHERE m.circle_id = ?")
-      .bind(circleId).first<number>("COUNT(*)"),
-  ]);
-  return jsonData(c, { items, total });
+  const page = await readCircleMembers(c.env, { ...circleOperationContext(c, circleId), authorization }, offset);
+  return jsonData(c, offset === undefined ? page.items : page);
 });
 
 circles.get("/:circleId/members/:userId/avatar", async (c) => {
   const circleId = c.req.param("circleId");
-  await requirePermission(c, circleId, "member.view");
-  const member = await c.env.DB.prepare(
-    `SELECT u.avatar_key FROM circle_members m JOIN users u ON u.id = m.user_id
-     WHERE m.circle_id = ? AND m.user_id = ? AND u.status = 'active'`,
-  ).bind(circleId, c.req.param("userId")).first<{ avatar_key: string | null }>();
+  const { results } = await permissionBatch(c.env.DB, c.get("user").id, circleId, [
+    c.env.DB.prepare(
+      `SELECT u.avatar_key FROM circle_members m JOIN users u ON u.id = m.user_id
+       WHERE m.circle_id = ? AND m.user_id = ? AND u.status = 'active'`,
+    ).bind(circleId, c.req.param("userId")),
+  ], "member.view");
+  const member = results[0]!.results[0] as { avatar_key: string | null } | undefined;
   if (!member?.avatar_key) throw new ApiError(404, "AVATAR_NOT_FOUND", "プロフィール画像がありません。");
   return serveMediaObject(c, member.avatar_key, { cacheControl: "private, max-age=300", missingCode: "AVATAR_NOT_FOUND", missingMessage: "プロフィール画像がありません。" });
 });
@@ -422,17 +420,18 @@ circles.get("/:circleId/works", async (c) => {
     `SELECT id, name, icon_key, primary_locale, enabled_locales_json, created_at, updated_at FROM works
      WHERE circle_id = ? AND status = 'active' ORDER BY name COLLATE NOCASE, id
      ${offset === undefined ? "" : "LIMIT ? OFFSET ?"}`,
-  ).bind(circleId, ...(offset === undefined ? [] : [PAGE_SIZE, offset])).all<{
+  ).bind(circleId, ...(offset === undefined ? [] : [PAGE_SIZE, offset]));
+  const [rows, count] = await c.env.DB.batch(offset === undefined ? [query] : [
+    query,
+    c.env.DB.prepare("SELECT COUNT(*) AS total FROM works WHERE circle_id = ? AND status = 'active'").bind(circleId),
+  ]);
+  const records = rows!.results as {
     id: string; name: string; icon_key: string | null;
     primary_locale: string | null; enabled_locales_json: string | null;
     created_at: number; updated_at: number;
-  }>();
-  const [rows, total] = await Promise.all([
-    query,
-    offset === undefined ? null : c.env.DB.prepare("SELECT COUNT(*) FROM works WHERE circle_id = ? AND status = 'active'")
-      .bind(circleId).first<number>("COUNT(*)"),
-  ]);
-  const items = rows.results.map((row) => ({
+  }[];
+  const total = (count?.results[0] as { total: number } | undefined)?.total;
+  const items = records.map((row) => ({
     id: row.id, name: row.name,
     iconUrl: row.icon_key ? versionedMediaUrl(`/api/v1/circles/${circleId}/works/${row.id}/icon`, row.updated_at) : null,
     languageSettings: workLanguagesFromRow(row),
@@ -514,7 +513,7 @@ circles.put("/:circleId/works/:workId/icon", async (c) => {
   const circleId = c.req.param("circleId");
   const workId = c.req.param("workId");
   await requirePermission(c, circleId, "work.update");
-  const image = readImageUpload(c);
+  const image = await readImageUpload(c);
   return jsonData(c, await setWorkIcon(c.env, circleOperationContext(c, circleId), workId,
     () => image, operation => c.executionCtx.waitUntil(operation)));
 });
@@ -522,9 +521,11 @@ circles.put("/:circleId/works/:workId/icon", async (c) => {
 circles.get("/:circleId/works/:workId/icon", async (c) => {
   const circleId = c.req.param("circleId");
   const workId = c.req.param("workId");
-  await requirePermission(c, circleId, "work.view");
-  const work = await c.env.DB.prepare("SELECT icon_key FROM works WHERE id = ? AND circle_id = ? AND status = 'active'")
-    .bind(workId, circleId).first<{ icon_key: string | null }>();
+  const { results } = await permissionBatch(c.env.DB, c.get("user").id, circleId, [
+    c.env.DB.prepare("SELECT icon_key FROM works WHERE id = ? AND circle_id = ? AND status = 'active'")
+      .bind(workId, circleId),
+  ], "work.view");
+  const work = results[0]!.results[0] as { icon_key: string | null } | undefined;
   if (!work?.icon_key) throw new ApiError(404, "ICON_NOT_FOUND", "アイコンがありません。");
   return serveMediaObject(c, work.icon_key, { cacheControl: "private, max-age=300", missingCode: "ICON_NOT_FOUND", missingMessage: "アイコンがありません。" });
 });

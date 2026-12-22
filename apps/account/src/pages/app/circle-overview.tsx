@@ -1,15 +1,16 @@
 import { Text } from '@astryxdesign/core/Text';
 import { Heading } from '@astryxdesign/core/Heading';
-import { ActionLink, Avatar, Button, EmptyState, LoadErrorNotice, LoadingScreen, Notice } from '../../components/ui';
-import { StatChip, Surface, Tag } from '@service-arito/ui';
-import { ArrowRight, Cube, GearSix, Plus, UserPlus, UsersThree } from "@phosphor-icons/react";
+import { Avatar, Button, EmptyState, LoadErrorNotice, LoadingScreen, Notice } from '../../components/ui';
+import { Tag } from '@service-arito/ui';
+import { ArrowRight, Cube, Plus } from "@phosphor-icons/react";
 import { useListPage } from "../../components/list-page";
+import { useAccount } from "../../context/account-context";
 import { useAccountNavigation } from "../../context/navigation-context";
 import { useState } from "react";
 import { Link, useLocation, useOutletContext } from "react-router-dom";
 import { UpcomingSchedulesSection, WorkTileGrid, useOverview } from "../../components/work-summaries";
 import { CreateWorkDialog } from "../../components/create-work-dialog";
-import { OverviewToolCards } from "./dashboard";
+import { OverviewHero, OverviewToolCards } from "./dashboard";
 import type { CircleOutletContext } from "../../layouts/circle-layout";
 import type { Member } from "../../lib/types";
 import { roleLabel, roleTagTone } from "../../lib/format";
@@ -17,13 +18,14 @@ import { roleLabel, roleTagTone } from "../../lib/format";
 export function CircleOverviewPage() {
   const { href } = useAccountNavigation();
   const { circle } = useOutletContext<CircleOutletContext>();
+  const { snapshot } = useAccount();
+  const counts = snapshot.circles.find(item => item.id === circle.id);
   const location = useLocation();
   const joined = (location.state as { joinedCircle?: unknown } | null)?.joinedCircle === true;
   const [createOpen, setCreateOpen] = useState(false);
   const canViewMembers = circle.permissions.includes("member.view");
   const canViewWorks = circle.permissions.includes("work.view");
   const canCreateWork = circle.permissions.includes("work.create");
-  const canInvite = circle.permissions.includes("member.invite");
 
   const memberPage = useListPage<Member>(canViewMembers ? `/circles/${circle.id}/members` : null);
   const members = memberPage.items;
@@ -33,55 +35,23 @@ export function CircleOverviewPage() {
   const error = memberPage.error ?? page.error;
 
   const base = `/app/circles/${circle.id}`;
+  const memberCount = members ? memberPage.total : counts?.memberCount ?? null;
+  const workCount = works ? page.total : counts?.workCount ?? null;
   const header = (
-    <Surface padding={0} className="panel overview-hero circle-identity">
-      <div className="overview-hero__main">
-        <Avatar name={circle.name} src={circle.iconUrl} size="md" square />
-        <div className="overview-hero__text">
-          <div className="overview-hero__title-row">
-            <Heading level={1} className="overview-hero__name">{circle.name}</Heading>
-          </div>
-          {members && works && (
-            <div className="overview-hero__meta">
-              {canViewMembers && (
-                <StatChip
-                  icon={<UsersThree size={14} aria-hidden="true" />}
-                  value={memberPage.total}
-                  label={`メンバー ${memberPage.total}人`}
-                />
-              )}
-              {canViewWorks && (
-                <StatChip
-                  icon={<Cube size={14} aria-hidden="true" />}
-                  value={page.total}
-                  label={`作品 ${page.total}件`}
-                />
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-      <div className="overview-hero__actions">
-        <ActionLink variant="secondary" size="sm" to={href(`${base}/settings`)} aria-label="サークル設定" title="サークル設定">
-          <GearSix size={16} aria-hidden="true" />設定
-        </ActionLink>
-        {canCreateWork && (
-          <Button variant="secondary" size="sm" onClick={() => setCreateOpen(true)} aria-label="作品を追加" title="作品を追加">
-            <Plus size={16} aria-hidden="true" />追加
-          </Button>
-        )}
-        {canInvite && (
-          <ActionLink variant={works && page.total === 0 ? "secondary" : "primary"} size="sm" to={href(`${base}/members`)} state={{ invite: true }} aria-label="メンバーを招待" title="メンバーを招待">
-            <UserPlus size={16} aria-hidden="true" />招待
-          </ActionLink>
-        )}
-      </div>
-    </Surface>
+    <OverviewHero
+      circle={circle} work={null} circlePage
+      counts={{
+        memberCount: canViewMembers ? memberCount : null,
+        workCount: canViewWorks ? workCount : null,
+      }}
+      onCreate={() => setCreateOpen(true)}
+      inviteVariant={works && page.total === 0 ? "secondary" : "primary"}
+    />
   );
 
   const joinedNotice = joined && <Notice announce tone="success">{circle.name}に参加しました。</Notice>;
   if (error) return <>{header}{joinedNotice}<LoadErrorNotice message={error} onRetry={memberPage.error ? memberPage.reload : page.reload} /></>;
-  if (!members || !works) return <LoadingScreen label="サークルを読み込んでいます" />;
+  if (!members || !works) return <>{header}<LoadingScreen label="サークルを読み込んでいます" /></>;
 
   return (
     <>

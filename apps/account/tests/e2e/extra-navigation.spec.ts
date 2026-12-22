@@ -17,13 +17,13 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 let server: Server | null = null;
-let galleryUrl = '';
+let fixtureUrl = '';
 
 test.beforeAll(async () => {
-  const outDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results', 'ui-example-dist');
+  const outDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results', 'navigation-dist');
   const viteRoot = path.dirname(createRequire(import.meta.url).resolve('vite/package.json'));
   const viteBin = path.join(viteRoot, 'bin/vite.js');
-  execFileSync(process.execPath, [viteBin, 'build', '--config', 'examples/ui/vite.config.ts', '--outDir', outDir], {
+  execFileSync(process.execPath, [viteBin, 'build', 'tests/e2e/navigation', '--outDir', outDir], {
     stdio: 'pipe',
   });
 
@@ -50,9 +50,9 @@ test.beforeAll(async () => {
   });
   const address = server.address();
   if (!address || typeof address === 'string') {
-    throw new Error('Failed to bind local UI gallery server');
+    throw new Error('Failed to bind local navigation fixture server');
   }
-  galleryUrl = `http://127.0.0.1:${address.port}`;
+  fixtureUrl = `http://127.0.0.1:${address.port}`;
 });
 
 test.afterAll(async () => {
@@ -93,7 +93,7 @@ test('ExtraNavigation, defaultCollapsed, and productLabel work across desktop, c
   // 1. Desktop expanded (parent active) in dark and light themes
   for (const theme of ['dark', 'light'] as const) {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`${galleryUrl}/?shell=header&extraNav=parent&theme=${theme}`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${fixtureUrl}/?shell=header&extraNav=parent&theme=${theme}`, { waitUntil: 'domcontentloaded' });
     const extraNav = page.locator('.sidebar .extra-nav');
     await expect(extraNav).toBeVisible();
 
@@ -140,7 +140,7 @@ test('ExtraNavigation, defaultCollapsed, and productLabel work across desktop, c
   }
 
   // 2. Active child marks parent .is-parent without aria-current and marks child .is-current + aria-current="page"
-  await page.goto(`${galleryUrl}/?shell=header&extraNav=child`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${fixtureUrl}/?shell=header&extraNav=child`, { waitUntil: 'domcontentloaded' });
   const extraNavChildMode = page.locator('.sidebar .extra-nav');
   const parentLink = extraNavChildMode.getByRole('link', { name: 'Tasks', exact: true });
   const activeChildLink = extraNavChildMode.getByRole('link', { name: 'Recurring', exact: true });
@@ -169,7 +169,7 @@ test('ExtraNavigation, defaultCollapsed, and productLabel work across desktop, c
   // 4. defaultCollapsed respects fresh vs persisted localStorage
   const freshCollapsedContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const freshPage = await freshCollapsedContext.newPage();
-  await freshPage.goto(`${galleryUrl}/?shell=header&extraNav=parent&defaultCollapsed=1`, { waitUntil: 'domcontentloaded' });
+  await freshPage.goto(`${fixtureUrl}/?shell=header&extraNav=parent&defaultCollapsed=1`, { waitUntil: 'domcontentloaded' });
   await expect(freshPage.locator('.app')).toHaveClass(/is-collapsed/);
   await expect.poll(async () => Math.round((await freshPage.locator('.sidebar').boundingBox())?.width ?? 0)).toBe(60);
   await freshCollapsedContext.close();
@@ -179,7 +179,7 @@ test('ExtraNavigation, defaultCollapsed, and productLabel work across desktop, c
     window.localStorage.setItem('arito:sidebar-collapsed', '0');
   });
   const overridePage = await overrideExpandedContext.newPage();
-  await overridePage.goto(`${galleryUrl}/?shell=header&extraNav=parent&defaultCollapsed=1&productLabel=Demo+Suite`, { waitUntil: 'domcontentloaded' });
+  await overridePage.goto(`${fixtureUrl}/?shell=header&extraNav=parent&defaultCollapsed=1&productLabel=Demo+Suite`, { waitUntil: 'domcontentloaded' });
   await expect(overridePage.locator('.app')).not.toHaveClass(/is-collapsed/);
   await expect.poll(async () => Math.round((await overridePage.locator('.sidebar').boundingBox())?.width ?? 0)).toBe(244);
   await expect(overridePage.locator('.sidebar .brand')).toHaveText('Demo Suite');
@@ -189,7 +189,7 @@ test('ExtraNavigation, defaultCollapsed, and productLabel work across desktop, c
   // 5. Mobile (<820px) keeps 5-item bottom bar and renders ExtraNavigation in slide-over drawer with >=44px targets
   const mobileContext = await browser.newContext({ viewport: { width: 375, height: 812 } });
   const mobilePage = await mobileContext.newPage();
-  await mobilePage.goto(`${galleryUrl}/?shell=header&extraNav=parent&defaultCollapsed=1&productLabel=Demo+Suite`, { waitUntil: 'domcontentloaded' });
+  await mobilePage.goto(`${fixtureUrl}/?shell=header&extraNav=parent&defaultCollapsed=1&productLabel=Demo+Suite`, { waitUntil: 'domcontentloaded' });
   await expect(mobilePage.locator('.wtabs--mobile .wtabs__item')).toHaveCount(5);
   await expect(mobilePage.locator('.mhead__brand .brand')).toHaveAttribute('aria-label', 'Demo Suite');
 
@@ -212,7 +212,7 @@ test('ExtraNavigation, defaultCollapsed, and productLabel work across desktop, c
 test('SidebarSwitchButton renders at bottom of SidebarFooter across desktop, collapsed, and mobile shells', async ({ page, browser }) => {
   for (const theme of ['dark', 'light'] as const) {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`${galleryUrl}/?shell=header&footerSwitch=workspace&theme=${theme}`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${fixtureUrl}/?shell=header&footerSwitch=workspace&theme=${theme}`, { waitUntil: 'domcontentloaded' });
     const switchBtn = page.locator('.sidebar .sidefoot .sidefoot__switch');
     await expect(switchBtn).toBeVisible();
     await expect(switchBtn).toHaveAttribute('href', 'https://example.com/workspace');
@@ -253,7 +253,7 @@ test('SidebarSwitchButton renders at bottom of SidebarFooter across desktop, col
   // Mobile drawer (<820px): >=44px hit target, zero overflow
   const mobileCtx = await browser.newContext({ viewport: { width: 375, height: 812 } });
   const mobilePage = await mobileCtx.newPage();
-  await mobilePage.goto(`${galleryUrl}/?shell=header&footerSwitch=account`, { waitUntil: 'domcontentloaded' });
+  await mobilePage.goto(`${fixtureUrl}/?shell=header&footerSwitch=account`, { waitUntil: 'domcontentloaded' });
   await mobilePage.getByRole('button', { name: 'メニューを開く', exact: true }).click();
   const mobileSwitch = mobilePage.locator('.sidebar .sidefoot .sidefoot__switch');
   await expect(mobileSwitch).toBeVisible();
@@ -268,7 +268,7 @@ test('AppShell autoCollapseSidebar auto-collapses without overwriting localStora
   // 1. Entering auto-collapse route from expanded state, toggling via `[` and button, leaving & re-entering
   const ctx1 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await ctx1.newPage();
-  await page.goto(`${galleryUrl}/?shell=header&autoCollapseDemo=1`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${fixtureUrl}/?shell=header&autoCollapseDemo=1`, { waitUntil: 'domcontentloaded' });
 
   const app = page.locator('.app');
   const sidebar = page.locator('.sidebar');
@@ -322,7 +322,7 @@ test('AppShell autoCollapseSidebar auto-collapses without overwriting localStora
     window.localStorage.setItem('arito:sidebar-collapsed', '1');
   });
   const page2 = await ctx2.newPage();
-  await page2.goto(`${galleryUrl}/?shell=header&autoCollapseDemo=1&autoCollapseSidebar=1`, { waitUntil: 'domcontentloaded' });
+  await page2.goto(`${fixtureUrl}/?shell=header&autoCollapseDemo=1&autoCollapseSidebar=1`, { waitUntil: 'domcontentloaded' });
   await expect(page2.locator('.app')).toHaveClass(/is-collapsed/);
   await page2.getByRole('button', { name: 'サイドバーを展開', exact: true }).click();
   await expect(page2.locator('.app')).not.toHaveClass(/is-collapsed/);
@@ -340,7 +340,7 @@ test('AppShell autoCollapseSidebar auto-collapses without overwriting localStora
     window.localStorage.setItem('arito:sidebar-collapsed', '0');
   });
   const page3 = await ctx3.newPage();
-  await page3.goto(`${galleryUrl}/?shell=header&autoCollapseDemo=1&autoCollapseSidebar=1`, { waitUntil: 'domcontentloaded' });
+  await page3.goto(`${fixtureUrl}/?shell=header&autoCollapseDemo=1&autoCollapseSidebar=1`, { waitUntil: 'domcontentloaded' });
   await expect(page3.locator('.app')).toHaveClass(/is-collapsed/);
   await expect.poll(async () => Math.round((await page3.locator('.sidebar').boundingBox())?.width ?? 0)).toBe(60);
   expect(await page3.evaluate(() => window.localStorage.getItem('arito:sidebar-collapsed'))).toBe('0');
@@ -353,7 +353,7 @@ test('AppShell autoCollapseSidebar auto-collapses without overwriting localStora
   // 4. Mobile (<=820px) keeps drawer behavior and accessibility contract intact when autoCollapseSidebar=true
   const mobileCtx = await browser.newContext({ viewport: { width: 375, height: 812 } });
   const mobilePage = await mobileCtx.newPage();
-  await mobilePage.goto(`${galleryUrl}/?shell=header&autoCollapseDemo=1&autoCollapseSidebar=1`, { waitUntil: 'domcontentloaded' });
+  await mobilePage.goto(`${fixtureUrl}/?shell=header&autoCollapseDemo=1&autoCollapseSidebar=1`, { waitUntil: 'domcontentloaded' });
   await expect(mobilePage.locator('.app')).not.toHaveClass(/is-collapsed/);
   await expect(mobilePage.locator('.wtabs--mobile .wtabs__item')).toHaveCount(5);
   await mobilePage.getByRole('button', { name: 'メニューを開く', exact: true }).click();

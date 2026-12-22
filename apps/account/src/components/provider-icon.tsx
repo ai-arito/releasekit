@@ -1,6 +1,6 @@
 import { Key } from "@phosphor-icons/react";
 
-export type ProviderLogoName = "passkey" | "google" | "discord" | "github";
+type ProviderLogoName = "passkey" | "google" | "discord" | "github";
 
 export function ProviderIcon({ provider }: { provider: ProviderLogoName }) {
   if (provider === "passkey") return <Key className="provider__logo" size={20} aria-hidden="true" />;

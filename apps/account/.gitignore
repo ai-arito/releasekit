@@ -12,7 +12,6 @@ coverage/
 
 packages/*/dist/
 .shared-ui-release/
-.ui-example-dist/
 
 # E2E（npm run test:e2e）の出力
 e2e-results/

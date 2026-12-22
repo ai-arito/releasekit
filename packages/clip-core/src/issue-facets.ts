@@ -151,6 +151,19 @@ export function buildMergeIssueFacetStatements(
   return stmts;
 }
 
+function decrementFacet(db: D1Database, issueId: string, type: IssueFacetType, value: string, count: number) {
+  return [
+    db.prepare(
+      `UPDATE issue_facets SET occurrence_count = MAX(0, occurrence_count - ?)
+       WHERE issue_id = ? AND facet_type = ? AND facet_value = ?`,
+    ).bind(count, issueId, type, value),
+    db.prepare(
+      `DELETE FROM issue_facets
+       WHERE issue_id = ? AND facet_type = ? AND facet_value = ? AND occurrence_count <= 0`,
+    ).bind(issueId, type, value),
+  ];
+}
+
 export function buildMoveEventFacetStatements(
   db: D1Database,
   params: {
@@ -164,31 +177,14 @@ export function buildMoveEventFacetStatements(
   },
 ): D1PreparedStatement[] {
   const safeOccurrences = Math.max(1, Math.floor(params.occurrences));
-  const stmts: D1PreparedStatement[] = [];
-  for (const facet of params.targetFacets) {
-    stmts.push(
-      buildSingleFacetUpsertStatement(db, {
-        issueId: params.targetIssueId,
-        projectId: params.projectId,
-        facetType: facet.facetType,
-        facetValue: facet.facetValue,
-        occurrences: safeOccurrences,
-        lastSeenAt: params.occurredAt,
-      }),
-    );
-  }
+  const stmts = buildUpsertIssueFacetStatements(db, {
+    ...params,
+    issueId: params.targetIssueId,
+    facets: params.targetFacets,
+    occurrences: safeOccurrences,
+  });
   for (const facet of params.sourceFacets) {
-    stmts.push(
-      db.prepare(
-        `UPDATE issue_facets
-         SET occurrence_count = MAX(0, occurrence_count - ?)
-         WHERE issue_id = ? AND facet_type = ? AND facet_value = ?`,
-      ).bind(safeOccurrences, params.sourceIssueId, facet.facetType, facet.facetValue),
-      db.prepare(
-        `DELETE FROM issue_facets
-         WHERE issue_id = ? AND facet_type = ? AND facet_value = ? AND occurrence_count <= 0`,
-      ).bind(params.sourceIssueId, facet.facetType, facet.facetValue),
-    );
+    stmts.push(...decrementFacet(db, params.sourceIssueId, facet.facetType, facet.facetValue, safeOccurrences));
   }
   return stmts;
 }
@@ -204,52 +200,32 @@ export function buildUpgradeOsFacetStatements(
     occurredAt: number;
   },
 ): D1PreparedStatement[] {
-  const safeOccurrences = Math.max(1, Math.floor(params.occurrences));
-  if (!params.newOsValue || params.newOsValue === params.oldOsValue) {
-    return [];
-  }
-  const stmts: D1PreparedStatement[] = [];
-  if (params.oldOsValue) {
-    stmts.push(
-      db.prepare(
-        `UPDATE issue_facets
-         SET occurrence_count = MAX(0, occurrence_count - ?)
-         WHERE issue_id = ? AND facet_type = 'os' AND facet_value = ?`,
-      ).bind(safeOccurrences, params.issueId, params.oldOsValue),
-      db.prepare(
-        `DELETE FROM issue_facets
-         WHERE issue_id = ? AND facet_type = 'os' AND facet_value = ? AND occurrence_count <= 0`,
-      ).bind(params.issueId, params.oldOsValue),
-    );
-  }
-  stmts.push(
-    buildSingleFacetUpsertStatement(db, {
-      issueId: params.issueId,
-      projectId: params.projectId,
-      facetType: "os",
-      facetValue: params.newOsValue,
-      occurrences: safeOccurrences,
-      lastSeenAt: params.occurredAt,
-    }),
-  );
+  if (!params.newOsValue || params.newOsValue === params.oldOsValue) return [];
+  const occurrences = Math.max(1, Math.floor(params.occurrences));
+  const stmts = params.oldOsValue
+    ? decrementFacet(db, params.issueId, "os", params.oldOsValue, occurrences)
+    : [];
+  stmts.push(buildSingleFacetUpsertStatement(db, {
+    issueId: params.issueId,
+    projectId: params.projectId,
+    facetType: "os",
+    facetValue: params.newOsValue,
+    occurrences,
+    lastSeenAt: params.occurredAt,
+  }));
   return stmts;
 }
 
-export async function readIssueFacets(
-  db: D1Database,
-  issueId: string,
-): Promise<IssueFacetBreakdown> {
-  const rows = (await db.prepare(
-    `SELECT facet_type, facet_value, occurrence_count
+export function issueFacetsStatement(db: D1Database, issueId: string) {
+  return db.prepare(
+    `SELECT facet_type, facet_value, occurrence_count, last_seen_at
      FROM issue_facets
      WHERE issue_id = ?
      ORDER BY occurrence_count DESC, last_seen_at DESC, facet_value ASC`,
-  ).bind(issueId).all<{
-    facet_type: IssueFacetType;
-    facet_value: string;
-    occurrence_count: number;
-  }>()).results;
+  ).bind(issueId);
+}
 
+export function mapIssueFacets(rows: IssueFacetRow[]): IssueFacetBreakdown {
   const os: BreakdownEntry[] = [];
   const version: BreakdownEntry[] = [];
   const gpu: BreakdownEntry[] = [];
@@ -263,4 +239,9 @@ export async function readIssueFacets(
     else if (row.facet_type === "gpu") gpu.push(entry);
   }
   return { os, version, gpu };
+}
+
+export async function readIssueFacets(db: D1Database, issueId: string): Promise<IssueFacetBreakdown> {
+  const rows = await issueFacetsStatement(db, issueId).all<IssueFacetRow>();
+  return mapIssueFacets(rows.results);
 }

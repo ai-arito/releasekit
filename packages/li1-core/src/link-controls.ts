@@ -1,22 +1,26 @@
+import { enqueuePurgeSql, INSERT_LINK_AUDIT } from "./link-statements";
 import { now } from "./crypto";
 import { retryIdempotentD1Operation } from "./d1-retry";
 import { Li1ApiError } from "./http";
 import { linkCacheTag, queuePurge } from "./link-cache";
 import {
-  assertWorkScopeForExisting, auditLink, auditableUrl, circleWithPermission, existingLink, managedLink, normalizeDestinationUrl, operationKey,
-  type LinkRow, type ManagedLink,
+  auditLink, auditableUrl, authorizedExistingLink, managedLink, normalizeDestinationUrl, operationKey,
+  type ManagedLink,
 } from "./links";
 import type { Li1AuthorizationContext, Li1Runtime } from "./runtime";
+
+async function editableLink(runtime: Li1Runtime, authorization: Li1AuthorizationContext, linkId: string) {
+  const { existing } = await authorizedExistingLink(runtime.db, authorization, linkId, "link.update");
+  await runtime.limitOperation(operationKey(authorization, existing.circle_id));
+  return existing;
+}
 
 export async function setLinkPaused(
   runtime: Li1Runtime,
   authorization: Li1AuthorizationContext,
   input: { linkId: string; paused: boolean },
 ): Promise<ManagedLink> {
-  const existing = await existingLink(runtime.db, input.linkId);
-  const circle = circleWithPermission(authorization, existing.circle_id, "link.update");
-  assertWorkScopeForExisting(circle, existing);
-  await runtime.limitOperation(operationKey(authorization, existing.circle_id));
+  const existing = await editableLink(runtime, authorization, input.linkId);
   if (!input.paused && existing.suspended === 1) {
     throw new Li1ApiError(409, "LINK_SUSPENDED", "運営者が転送を止めているため、再開できません。");
   }
@@ -42,10 +46,7 @@ export async function setLinkSchedule(
   authorization: Li1AuthorizationContext,
   input: { linkId: string; destinationUrl: string; switchAt: number; revertAt: number | null },
 ): Promise<ManagedLink> {
-  const existing = await existingLink(runtime.db, input.linkId);
-  const circle = circleWithPermission(authorization, existing.circle_id, "link.update");
-  assertWorkScopeForExisting(circle, existing);
-  await runtime.limitOperation(operationKey(authorization, existing.circle_id));
+  const existing = await editableLink(runtime, authorization, input.linkId);
   if (existing.suspended === 1) {
     throw new Li1ApiError(409, "LINK_SUSPENDED", "運営者が転送を止めているリンクには、切替を予約できません。");
   }
@@ -72,7 +73,9 @@ export async function setLinkSchedule(
       ...(previous ? { before: scheduleValue(previous) } : {}),
       after: scheduleValue(input),
     }),
+    queuePurge(runtime.db, [linkCacheTag(existing.code)]),
   ]);
+  runtime.flushPublicCachePurges();
   const schedule = { destinationUrl, switchAt: input.switchAt, revertAt: input.revertAt, switched: 0, revertUrl: null };
   return managedLink({ ...existing, schedule: JSON.stringify(schedule) }, authorization, runtime.shortOrigin);
 }
@@ -82,17 +85,16 @@ export async function cancelLinkSchedule(
   authorization: Li1AuthorizationContext,
   input: { linkId: string },
 ): Promise<ManagedLink> {
-  const existing = await existingLink(runtime.db, input.linkId);
-  const circle = circleWithPermission(authorization, existing.circle_id, "link.update");
-  assertWorkScopeForExisting(circle, existing);
-  await runtime.limitOperation(operationKey(authorization, existing.circle_id));
+  const existing = await editableLink(runtime, authorization, input.linkId);
   const schedule = managedLink(existing, authorization, runtime.shortOrigin).schedule;
   if (!schedule) throw new Li1ApiError(404, "SCHEDULE_NOT_FOUND", "このリンクに予約はありません。");
   const [deleted] = await runtime.db.batch([
     runtime.db.prepare("DELETE FROM link_schedules WHERE link_id = ?").bind(existing.id),
     auditLink(runtime.db, authorization.account.id, existing, "schedule_cancel", { after: schedule.destinationUrl }, { before: scheduleValue(schedule) }),
+    queuePurge(runtime.db, [linkCacheTag(existing.code)]),
   ]);
   if (!deleted || deleted.meta.changes < 1) throw new Li1ApiError(404, "SCHEDULE_NOT_FOUND", "このリンクに予約はありません。");
+  runtime.flushPublicCachePurges();
   return managedLink({ ...existing, schedule: null }, authorization, runtime.shortOrigin);
 }
 
@@ -176,8 +178,7 @@ async function applySchedule(db: D1Database, schedule: DueSchedule, current: num
     conditionalAudit(db, claimed, claimedSchedule, reverting ? "schedule_revert" : "schedule_switch", schedule.current_url, destination, current),
     db.prepare(`UPDATE links SET destination_url = ?6, updated_at = ?5 WHERE id = ?2 AND ${claimed}`)
       .bind(claimedSchedule.id, schedule.link_id, null, null, current, destination),
-    db.prepare(`INSERT INTO cache_purges (tag, requested_at) SELECT ?2, ?3 WHERE ${claimed}
-      ON CONFLICT (tag) DO UPDATE SET requested_at = excluded.requested_at`)
+    db.prepare(enqueuePurgeSql(`SELECT ?2, ?3 WHERE ${claimed}`))
       .bind(claimedSchedule.id, linkCacheTag(schedule.code), current),
     db.prepare(`DELETE FROM link_schedules WHERE id = ?1${reverting ? "" : " AND revert_at IS NULL"}`)
       .bind(claimedSchedule.id),
@@ -195,14 +196,14 @@ function conditionalAudit(
   current: number,
   valueAfter: string | null = null,
 ): D1PreparedStatement {
+  const destination = auditableUrl(after);
   return db.prepare(
-    `INSERT INTO link_audit (id, link_id, circle_id, actor_user_id, action, destination_before, destination_after, destination_after_exact,
-       value_before, value_after, created_at)
+    `${INSERT_LINK_AUDIT}
      SELECT ?6, ?2, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?5 WHERE ${condition}`,
   ).bind(
     schedule.id, schedule.link_id, schedule.current_url, schedule.link_updated_at, current,
     crypto.randomUUID(), schedule.circle_id, schedule.created_by_user_id, action,
-    before === null ? null : auditableUrl(before), auditableUrl(after), auditableUrl(after) === after ? 1 : 0, valueAfter,
+    before === null ? null : auditableUrl(before), destination, destination === after ? 1 : 0, valueAfter,
   );
 }
 
@@ -239,9 +240,7 @@ export async function listLinkHistory(
   authorization: Li1AuthorizationContext,
   input: { linkId: string },
 ): Promise<{ entries: LinkHistoryEntry[]; hasMore: boolean }> {
-  const existing: LinkRow = await existingLink(runtime.db, input.linkId);
-  const circle = circleWithPermission(authorization, existing.circle_id, "link.view");
-  assertWorkScopeForExisting(circle, existing);
+  const { existing } = await authorizedExistingLink(runtime.db, authorization, input.linkId, "link.view");
   await runtime.limitRead(`actor:${authorization.account.id}`);
   const rows = await runtime.db.prepare(
     `SELECT id, action, actor_user_id, destination_before, destination_after, destination_after_exact, value_before, value_after, created_at

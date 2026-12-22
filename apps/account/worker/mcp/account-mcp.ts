@@ -1,6 +1,3 @@
-import { ACCOUNT_ORIGIN } from "../../shared/services";
-import { requireActiveUser } from "../core/auth";
-import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   Server,
   acceptedContent,
@@ -17,7 +14,7 @@ import { z } from "zod";
 import { ACCOUNT_TOOL_CATALOG, ACCOUNT_TOOL_NAMES } from "../../shared/account-tools";
 import { ACCOUNT_MCP_SCOPES, type AccountMcpScope } from "../../shared/mcp-scopes";
 import { ACCOUNT_TOOL_INPUT_SCHEMAS } from "../core/account-tools";
-import { findHubTool, loadHubToolCatalog } from "../core/hub-tools";
+import { findHubTool } from "../core/hub-tools";
 import { externalToolCatalog } from "../core/external-tool-catalog";
 import { executeExternalAccountTool, executeExternalHubTool } from "../core/external-tool-execution";
 import {
@@ -128,7 +125,11 @@ function confirmationResult(
   });
 }
 
-export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, legacyProjectionServer?: Server): Server {
+const botMailInputSchemas = new Map(BOT_MAIL_TOOL_NAMES.map(name => [
+  name, z.toJSONSchema(BOT_MAIL_TOOL_INPUT_SCHEMAS[name], { io: "input" }) as Tool["inputSchema"],
+]));
+
+function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, ctx: Pick<ExecutionContext, "waitUntil">, legacyProjectionServer?: Server): Server {
   const server = new Server({ name: "ReleaseKit", version: "3.0.0" }, {
     capabilities: { tools: {} },
     inputRequired: { roundTimeoutMs: 10 * 60_000 },
@@ -146,8 +147,7 @@ export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProp
   const principal = { kind: "user" as const, userId: props.userId, circleIds: props.circleIds, scopes };
 
   server.setRequestHandler("tools/list", async () => {
-    const services = await loadHubToolCatalog(env);
-    const catalog = await externalToolCatalog(services.tools, services.unavailableServices);
+    const catalog = await externalToolCatalog(env, "remote_mcp");
     const domain = getOwnedBotMailDomain(env, props.userId);
     const botMailTools: Tool[] = domain !== null
       ? BOT_MAIL_TOOL_NAMES.map((toolName): Tool => {
@@ -156,7 +156,7 @@ export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProp
           name: toolName,
           title: descriptor.title,
           description: descriptor.description(domain),
-          inputSchema: z.toJSONSchema(BOT_MAIL_TOOL_INPUT_SCHEMAS[toolName], { io: "input" }) as Tool["inputSchema"],
+          inputSchema: botMailInputSchemas.get(toolName)!,
           annotations: { readOnlyHint: descriptor.readOnly, destructiveHint: descriptor.destructive },
           _meta: {
             usageScope: "account",
@@ -186,7 +186,7 @@ export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProp
       ],
       _meta: {
         catalogVersion: catalog.catalogVersion,
-        unavailableServices: services.unavailableServices,
+        unavailableServices: catalog.unavailableServices ?? [],
       },
     };
   });
@@ -204,7 +204,7 @@ export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProp
           toolResult(await executeBotMailTool(env, props.userId, name, input)),
           undefined,
         );
-        if (!response.isError) await recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId);
+        if (!response.isError) ctx.waitUntil(recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId));
         return response;
       }
       if (ACCOUNT_TOOL_NAMES.includes(name as typeof ACCOUNT_TOOL_NAMES[number])) {
@@ -215,7 +215,7 @@ export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProp
         const confirmation = confirmationResult(descriptor.title, context, Boolean(descriptor.destructive));
         if (confirmation) return confirmation;
         const response = (legacyProjectionServer ?? server).projectCallToolResult(toolResult(await executeExternalAccountTool(actor, "remote_mcp", accountName, parsed.data)), undefined);
-        if (!response.isError) await recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId);
+        if (!response.isError) ctx.waitUntil(recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId));
         return response;
       }
       const descriptor = await findHubTool(env, name);
@@ -231,7 +231,7 @@ export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProp
         response.structuredContent = result as Record<string, unknown>;
       }
       const projected = (legacyProjectionServer ?? server).projectCallToolResult(response, descriptor.outputSchema);
-      if (!projected.isError) await recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId);
+      if (!projected.isError) ctx.waitUntil(recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId));
       return projected;
     } catch (error) {
       return toolError(error);
@@ -240,8 +240,8 @@ export function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProp
   return server;
 }
 
-export function createAccountMcpHttpHandler(env: Bindings, props: AccountMcpGrantProps) {
-  const factory = () => createAccountMcpServer(env, props);
+export function createAccountMcpHttpHandler(env: Bindings, props: AccountMcpGrantProps, ctx: Pick<ExecutionContext, "waitUntil">) {
+  const factory = () => createAccountMcpServer(env, props, ctx);
   const reportTransportError = (error: Error) => {
     console.error(JSON.stringify({ message: "mcp transport error", error: error.message }));
   };
@@ -250,7 +250,7 @@ export function createAccountMcpHttpHandler(env: Bindings, props: AccountMcpGran
     responseMode: "auto",
     onerror: reportTransportError,
   });
-  const legacy = d1LegacyMcpHandler(env, props, projector => createAccountMcpServer(env, props, projector),
+  const legacy = d1LegacyMcpHandler(env, props, projector => createAccountMcpServer(env, props, ctx, projector),
     value => confirmationSchema.safeParse(value).success);
   return {
     async fetch(request: Request, options?: Parameters<typeof handler.fetch>[1]) {
@@ -268,24 +268,4 @@ export function createAccountMcpHttpHandler(env: Bindings, props: AccountMcpGran
       return handler.fetch(request, servedOptions);
     },
   };
-}
-
-export class AccountMcpApiHandler extends WorkerEntrypoint<Bindings, AccountMcpGrantProps> {
-  override async fetch(request: Request): Promise<Response> {
-    const props = this.ctx.props;
-    try { await requireActiveUser(this.env.DB, props.userId); }
-    catch (error) {
-      if (!(error instanceof ApiError)) throw error;
-      return Response.json({ error: error.code }, { status: error.status, headers: { "Cache-Control": "no-store" } });
-    }
-    const handler = createAccountMcpHttpHandler(this.env, props);
-    return handler.fetch(request, {
-      authInfo: {
-        token: "validated-by-workers-oauth-provider",
-        clientId: props.clientId,
-        scopes: props.scopes,
-        resource: new URL("/mcp", ACCOUNT_ORIGIN),
-      },
-    });
-  }
 }

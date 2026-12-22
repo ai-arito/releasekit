@@ -7,7 +7,6 @@ import {
   CloudSlash,
   EnvelopeSimple,
   Key,
-  LinkBreak,
   SignOut,
 } from "@phosphor-icons/react";
 import type { ServiceId } from "@service-arito/brand";
@@ -233,31 +232,6 @@ export function LoadErrorScreen({
           {secondary}
         </>
       }
-    />
-  );
-}
-export type DisabledLinkScreenProps = Omit<
-  OutsideLayoutProps,
-  "children" | "service"
-> & { contactHref: string; contactLabel: string; linkLabel: string };
-export function DisabledLinkScreen({
-  contactHref,
-  contactLabel,
-  linkLabel,
-  ...layout
-}: DisabledLinkScreenProps) {
-  return (
-    <OutsideScreen
-      {...layout}
-      service="links.releasekit.example.com"
-      title="このリンクは運営者が停止しました"
-      icon={<LinkBreak size={26} />}
-      actions={
-        <Button size="lg" block  href={contactHref}>
-          {contactLabel}
-        </Button>
-      }
-      note={linkLabel}
     />
   );
 }

@@ -12,6 +12,7 @@ import { ImageUpload, useStagedImage } from "../../components/image-upload";
 import { useAccount } from "../../context/account-context";
 import { useToast } from "../../context/toast-context";
 import type { CircleOutletContext } from "../../layouts/circle-layout";
+import { useDialogAction } from "./use-dialog-action";
 import { api, errorMessage, jsonBody } from "../../lib/api";
 import { roleLabel } from "../../lib/format";
 import type { Work } from "../../lib/types";
@@ -40,12 +41,11 @@ export function WorkContextPage() {
   const [languagesSaved, setLanguagesSaved] = useState(false);
   const landOnLanguages = returnTo?.service === "logset" || location.hash === `#${LANGUAGES_ANCHOR}`;
   const landed = useRef(false);
-  const [busy, setBusy] = useState(false);
+  const { busy, setBusy, dialogError, setDialogError, runDialog } = useDialogAction();
   const [editOpen, setEditOpen] = useState(false);
   const [name, setName] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState("");
-  const [dialogError, setDialogError] = useState<string | null>(null);
   const stagedIcon = useStagedImage();
   const { showToast } = useToast();
   const { confirm } = useNavigationGuard();
@@ -106,8 +106,7 @@ export function WorkContextPage() {
 
   async function saveWork() {
     if (!work) return;
-    setBusy(true); setDialogError(null);
-    try {
+    return runDialog(async () => {
       let saved = work;
       if (stagedIcon.image) {
         const icon = stagedIcon.image;
@@ -120,20 +119,19 @@ export function WorkContextPage() {
       setWork({ ...saved, name });
       setEditOpen(false);
       showToast("保存しました。");
-      await refresh();
-    } catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+      void refresh();
+    });
   }
 
   async function removeWork() {
     if (!work) return;
-    setBusy(true); setDialogError(null);
-    try {
+    return runDialog(async () => {
       await api(`/circles/${circle.id}/works/${work.id}`, { method: "DELETE", ...jsonBody({ confirmName: deleteConfirm }) });
       setDeleteOpen(false);
       showToast(`${work.name}を削除しました。`);
       await refresh();
       navigate(`/app/circles/${circle.id}/works`, { replace: true });
-    } catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+    });
   }
 
   function openLocalePicker() {

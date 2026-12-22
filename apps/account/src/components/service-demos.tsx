@@ -1,7 +1,9 @@
-import { ArrowDown, ArrowRight, Bug, CalendarCheck, CheckCircle, Cube, EyeSlash, Globe, LinkSimple, QrCode, ShareNetwork, ShieldCheck, Sparkle, Stack } from "@phosphor-icons/react";
+import QRCode from "qrcode";
+import { ArrowDown, ArrowRight, Bug, CalendarCheck, CheckCircle, Cube, EyeSlash, Globe, QrCode, ShareNetwork, ShieldCheck, Sparkle, Stack } from "@phosphor-icons/react";
 import { StatusDot } from "@service-arito/ui";
 import { useEffect, useId, useRef, useState, type FocusEvent, type ReactNode } from "react";
-import { CREATOR_SERVICES, type CreatorEpisode, type LandingService, type StoryStage } from "../lib/creator-stories";
+import { CREATOR_SERVICES, type CreatorEpisode, type StoryStage } from "../lib/creator-stories";
+import type { LandingService } from "../lib/landing-routes";
 import { LpTabs } from "./landing-story-ui";
 
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
@@ -80,6 +82,33 @@ function useDemoStage<S extends LandingService>({
   return { stage: currentStage, episodes, selectStage };
 }
 
+function buildQrPath(url: string): { viewSize: number; path: string } {
+  const qr = QRCode.create(url, { errorCorrectionLevel: "M" });
+  const { size, data } = qr.modules;
+  const pad = 4;
+  const parts: string[] = [];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (data[y * size + x]) {
+        parts.push(`M${x + pad},${y + pad}h1v1h-1z`);
+      }
+    }
+  }
+  return { viewSize: size + pad * 2, path: parts.join("") };
+}
+
+const PRINT_LINK = "go.example.com/hoshi";
+const qr = buildQrPath("https://" + PRINT_LINK);
+
+export function QrMatrix() {
+  return (
+    <svg width="111" height="111" viewBox={"0 0 " + qr.viewSize + " " + qr.viewSize} shapeRendering="crispEdges" role="img" aria-label={PRINT_LINK + " の印刷用 QR コード"}>
+      <rect width="100%" height="100%" fill="white" />
+      <path d={qr.path} fill="black" />
+    </svg>
+  );
+}
+
 function renderLi1Stage(stage: StoryStage<"li1">): ReactNode {
   switch (stage) {
     case "qr-swap":
@@ -91,9 +120,12 @@ function renderLi1Stage(stage: StoryStage<"li1">): ReactNode {
             <li><Cube size={15} aria-hidden="true" />同人誌の奥付</li>
           </ul>
           <div className="demo-li1__url">
-            <LinkSimple size={17} aria-hidden="true" />
-            <b>links.releasekit.example.com/k3Rt9Qa</b>
-            <span className="demo-chip">URL・QR はそのまま</span>
+            <QrMatrix />
+            <div className="demo-kv__col">
+              <b>{PRINT_LINK}</b>
+              <small>印刷用 QR コードをそのまま保存</small>
+              <span className="demo-chip">URL・QR はそのまま</span>
+            </div>
           </div>
           <ArrowDown className="demo-li1__arrow" size={18} aria-hidden="true" />
           <div className="demo-card-list">
@@ -103,7 +135,7 @@ function renderLi1Stage(stage: StoryStage<"li1">): ReactNode {
             </div>
             <div className="demo-kv demo-kv--active">
               <span className="demo-chip"><StatusDot state="ok" size="sm" />公開後に差替</span>
-              <code>booth.example.com/items/2048</code>
+              <code>shop.example.com/hoshi</code>
             </div>
           </div>
         </div>
@@ -234,18 +266,14 @@ function renderBannerStage(stage: StoryStage<"banner">): ReactNode {
             <span className="demo-chip"><StatusDot state="ok" size="sm" />一括配信</span>
           </div>
           <div className="demo-broadcast-targets">
-            <div className="demo-broadcast-card">
-              <span className="demo-logset__caption">2023 年公開『月影の塔』</span>
-              <div className="demo-banner__slot demo-banner__slot--compact demo-art--secondary">
-                <b>新作『星の庭』配信開始</b>
+            {["2023 年公開『月影の塔』", "2024 年公開『風の標』"].map((title) => (
+              <div className="demo-broadcast-card" key={title}>
+                <span className="demo-logset__caption">{title}</span>
+                <div className="demo-banner__slot demo-banner__slot--compact demo-art--secondary">
+                  <b>新作『星の庭』配信開始</b>
+                </div>
               </div>
-            </div>
-            <div className="demo-broadcast-card">
-              <span className="demo-logset__caption">2024 年公開『風の標』</span>
-              <div className="demo-banner__slot demo-banner__slot--compact demo-art--secondary">
-                <b>新作『星の庭』配信開始</b>
-              </div>
-            </div>
+            ))}
           </div>
         </div>
       );
@@ -361,24 +389,20 @@ function renderLogsetStage(stage: StoryStage<"logset">): ReactNode {
             <span className="demo-chip">日本語 / English</span>
           </div>
           <div className="demo-broadcast-targets">
-            <div className="demo-logset__game demo-logset__game--compact">
-              <div className="demo-logset__head"><span>更新履歴</span><span className="demo-chip">日本語</span></div>
-              <ul>
-                <li className="is-new">
-                  <b>v1.3.0</b>
-                  <span>新ステージ「雪原」を追加しました</span>
-                </li>
-              </ul>
-            </div>
-            <div className="demo-logset__game demo-logset__game--compact">
-              <div className="demo-logset__head"><span>Changelog</span><span className="demo-chip">English</span></div>
-              <ul>
-                <li className="is-new">
-                  <b>v1.3.0</b>
-                  <span>Added the new Snowfield stage</span>
-                </li>
-              </ul>
-            </div>
+            {[
+              { title: "更新履歴", language: "日本語", text: "新ステージ「雪原」を追加しました" },
+              { title: "Changelog", language: "English", text: "Added the new Snowfield stage" },
+            ].map(({ title, language, text }) => (
+              <div className="demo-logset__game demo-logset__game--compact" key={language}>
+                <div className="demo-logset__head"><span>{title}</span><span className="demo-chip">{language}</span></div>
+                <ul>
+                  <li className="is-new">
+                    <b>v1.3.0</b>
+                    <span>{text}</span>
+                  </li>
+                </ul>
+              </div>
+            ))}
           </div>
         </div>
       );
@@ -399,17 +423,18 @@ function renderClipStage(stage: StoryStage<"clip">): ReactNode {
                 <b>RPGツクール MZ</b>
                 <span className="demo-clip__kind">雪原の村 · イベント #12</span>
               </span>
-              <code className="demo-clip__text">TypeError: Cannot read properties of null</code>
-              <small className="demo-clip__trail">直前の操作: 村長と会話 → 選択肢「はい」 → コモンイベント #4（最大 30 件記録）</small>
+              <span className="demo-clip__text">峠の地図の画像が読み込めず停止しました</span>
+              <small className="demo-clip__trail">直前の操作: 村長と会話 →「はい」を選択 → 画面が停止</small>
+              <small className="demo-clip__trail">パソコンのユーザー名などの個人情報は送信前に自動で伏字化</small>
             </div>
             <div className="demo-clip__item">
               <span className="demo-clip__source">
                 <Bug size={14} aria-hidden="true" />
-                <b>ティラノスクリプト</b>
-                <span className="demo-clip__kind">scene3.ks · 142 行目</span>
+                <b>ティラノビルダー・ティラノスクリプト</b>
+                <span className="demo-clip__kind">第3章 · 氷の分岐シーン</span>
               </span>
-              <code className="demo-clip__text">シナリオ参照エラー: *ending_b が見つかりません</code>
-              <small className="demo-clip__trail">直前の操作: 分岐ラベル *route_ice → ジャンプ命令実行</small>
+              <span className="demo-clip__text">移動先のエンディング場面が見つからず停止しました</span>
+              <small className="demo-clip__trail">直前の操作: 氷のルートを選択 → シーン切替</small>
             </div>
           </div>
         </div>
@@ -419,18 +444,12 @@ function renderClipStage(stage: StoryStage<"clip">): ReactNode {
         <div className="demo-clip-grid">
           <div className="demo-clip__stream">
             <span className="demo-logset__caption">届く自動レポート</span>
-            <div className="demo-kv">
-              <code className="demo-clip__text">雪原の村 #12 TypeError</code>
-              <span className="demo-chip">v1.2.0</span>
-            </div>
-            <div className="demo-kv">
-              <code className="demo-clip__text">雪原の村 #12 TypeError</code>
-              <span className="demo-chip">v1.2.0</span>
-            </div>
-            <div className="demo-kv">
-              <code className="demo-clip__text">scene3.ks:142 未定義</code>
-              <span className="demo-chip">v1.2.0</span>
-            </div>
+            {["雪原の村 #12 画像読み込み停止", "雪原の村 #12 画像読み込み停止", "第3章 氷の分岐 移動先なし"].map((report, index) => (
+              <div className="demo-kv" key={index}>
+                <span className="demo-clip__text">{report}</span>
+                <span className="demo-chip">v1.2.0</span>
+              </div>
+            ))}
           </div>
           <div className="demo-clip__cases">
             <span className="demo-logset__caption">原因ごとに 1 件へ集約</span>
@@ -440,7 +459,7 @@ function renderClipStage(stage: StoryStage<"clip">): ReactNode {
               <span className="demo-clip__delivery is-emphasis"><CheckCircle size={14} aria-hidden="true" />影響の大きい不具合から着手</span>
             </div>
             <div className="demo-clip__case">
-              <b>scene3.ks · 142 行目</b>
+              <b>第3章 · 氷の分岐シーン</b>
               <span><Stack size={13} aria-hidden="true" /><b>3 回</b> · <span>2 端末</span></span>
               <span className="demo-clip__delivery">修正版での再発有無も追跡</span>
             </div>
@@ -456,8 +475,8 @@ function renderClipStage(stage: StoryStage<"clip">): ReactNode {
           </div>
           <div className="demo-redact">
             <div className="demo-redact__row">
-              <span className="demo-logset__caption">発生時の生パス</span>
-              <code>C:\Users\haruka\Games\Hoshi\js\main.js · 203.0.113.42</code>
+              <span className="demo-logset__caption">プレイヤー端末の情報</span>
+              <span className="demo-clip__text">パソコンのユーザー名や通信元の情報を含む記録</span>
             </div>
             <div className="demo-redact__arrow">
               <EyeSlash size={15} aria-hidden="true" />
@@ -465,8 +484,8 @@ function renderClipStage(stage: StoryStage<"clip">): ReactNode {
               <ArrowRight size={14} aria-hidden="true" />
             </div>
             <div className="demo-redact__row demo-redact__row--safe">
-              <span className="demo-logset__caption"><ShieldCheck size={13} aria-hidden="true" />届くデータ（AI 相談用に整形コピー）</span>
-              <code>C:\Users\[USER]\Games\Hoshi\js\main.js · [IP] · 雪原の村 #12</code>
+              <span className="demo-logset__caption"><ShieldCheck size={13} aria-hidden="true" />届くデータ（AI 相談用に整理済み）</span>
+              <span className="demo-clip__text">個人情報を除いた「雪原の村 · イベント #12」と直前の操作だけが届く</span>
             </div>
           </div>
         </div>

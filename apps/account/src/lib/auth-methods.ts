@@ -8,7 +8,7 @@ export const providerNames: Record<OAuthProviderName, string> = {
   github: "GitHub",
 };
 
-export const authenticationMethods = ["passkey", ...oauthProviders] as const;
+const authenticationMethods = ["passkey", ...oauthProviders] as const;
 
 export type AuthenticationMethod = typeof authenticationMethods[number];
 

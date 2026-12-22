@@ -28,13 +28,28 @@ test('account integrated /app/banners supports SPA navigation, banner create wit
   await expect(dialog).toBeVisible();
 
   // Fill management name, destination URL, and upload PNG file
-  await dialog.getByLabel('管理名').fill('E2E 統合バナー');
+  const undo = dialog.getByRole('button', { name: '元に戻す' });
+  const redo = dialog.getByRole('button', { name: 'やり直す' });
+  const name = dialog.getByLabel('管理名');
+  await expect(undo).toBeDisabled();
+  await name.pressSequentially('E2E');
+  await undo.click();
+  await expect(name).toHaveValue('');
+  await expect(undo).toBeDisabled();
+  await name.press('ControlOrMeta+Shift+z');
+  await expect(name).toHaveValue('E2E');
+  await name.fill('E2E 統合バナー');
   await dialog.getByLabel(/リンク先 URL/).fill('https://example.com/e2e-banner');
-  await dialog.locator('input[type="file"]').first().setInputFiles({
-    name: 'e2e.png',
-    mimeType: 'image/png',
-    buffer: TINY_PNG,
-  });
+  const upload = dialog.locator('input[type="file"]').first();
+  const image = { name: 'e2e.png', mimeType: 'image/png', buffer: TINY_PNG };
+  await upload.setInputFiles(image);
+  await expect(upload).toHaveValue('');
+  await expect(dialog.getByText('e2e.png')).toBeVisible();
+  await name.press('ControlOrMeta+z');
+  await expect(dialog.getByText('e2e.png')).toHaveCount(0);
+  await upload.setInputFiles(image);
+  await expect(redo).toBeDisabled();
+  await expect(dialog.getByText('e2e.png')).toBeVisible();
 
   const createResponse = page.waitForResponse(
     (response) => response.url().includes('/api/v1/banner/banners') && response.request().method() === 'POST',
@@ -105,14 +120,41 @@ test('account integrated /app/banners supports SPA navigation, banner create wit
   const cards = page.locator('.banner-card');
   await expect(cards).toHaveCount(2);
   await expect(cards.filter({ hasText: '日英バナー' }).locator('.locale-chip--missing')).toHaveCount(0);
+  const context = new URL(page.url()).searchParams;
+  expect(context.get('circle')).toBe(account.circleId);
+  expect(context.get('work')).toBe(account.workId);
+  expect(context.get('from')).toBe('account');
   await missing.click();
+  context.set('untranslated', '1');
+  await expect(page).toHaveURL(url => url.searchParams.toString() === context.toString());
+  await page.reload();
+  await expect(missing).toHaveAttribute('aria-pressed', 'true');
+  await expect(cards).toHaveCount(1);
+  await page.goBack();
+  await expect(missing).toHaveAttribute('aria-pressed', 'false');
+  await expect(cards).toHaveCount(2);
+  await page.goForward();
   await expect(missing).toHaveAttribute('aria-pressed', 'true');
   await expect(cards).toHaveCount(1);
   await expect(card).toBeVisible();
 
   await card.getByRole('button', { name: '編集', exact: true }).click();
   await dialog.getByRole('button', { name: '言語を追加', exact: true }).click();
-  await dialog.getByRole('switch', { name: '日本語と同じ' }).click();
+  const linkedSwitch = dialog.getByRole('switch', { name: '日本語と同じ' });
+  const save = dialog.getByRole('button', { name: '保存', exact: true });
+  await linkedSwitch.click();
+  await dialog.locator('#banner-content-ja-tab').click();
+  await undo.click();
+  await expect(linkedSwitch).not.toBeChecked();
+  await name.press('ControlOrMeta+z');
+  await expect(dialog.locator('#banner-content-en-tab')).toHaveCount(0);
+  await expect(undo).toBeDisabled();
+  await expect(save).toBeDisabled();
+  await redo.click();
+  await expect(linkedSwitch).toBeVisible();
+  await name.press('Control+y');
+  await expect(linkedSwitch).toBeChecked();
+  await expect(save).toBeEnabled();
   const linked = page.waitForResponse(r => r.url().includes(endpoint + '/') && r.request().method() === 'PATCH');
   await dialog.getByRole('button', { name: '保存', exact: true }).click();
   const updated = await linked;
@@ -126,6 +168,25 @@ test('account integrated /app/banners supports SPA navigation, banner create wit
   await page.getByRole('button', { name: '解除', exact: true }).click();
   await expect(cards).toHaveCount(2);
   await expect(cards.locator('.locale-chip--missing')).toHaveCount(0);
+
+  const filtered = new URL(page.url());
+  expect(filtered.searchParams.has('untranslated')).toBe(false);
+  filtered.searchParams.set('q', 'E');
+  await page.goto(filtered.href);
+  await page.getByRole('button', { name: /^絞り込み/ }).click();
+  const search = dialog.locator('#banner-search');
+  await expect(search).toHaveValue('E');
+  await dialog.locator('#banner-state-filter').selectOption('active');
+  await search.press('End');
+  await search.pressSequentially('2E');
+  await expect(search).toBeFocused();
+  await expect(page).toHaveURL(url => url.searchParams.get('q') === 'E2E' && url.searchParams.get('state') === 'active');
+  await page.goBack();
+  await expect(search).toHaveValue('E');
+  await expect(dialog.locator('#banner-state-filter')).toHaveValue('all');
+  await dialog.getByRole('button', { name: '解除' }).click();
+  await dialog.getByRole('button', { name: '表示', exact: true }).click();
+  await expect(cards).toHaveCount(2);
 
   // Toggle scope to circle-wide and back to work
   await page.getByRole('radio', { name: 'サークル共通', exact: true }).click();
@@ -156,6 +217,11 @@ test('account integrated /app/banners supports SPA navigation, banner create wit
 
 test('banner pages keep translations and reset work search and page when switching circles', async ({ page, account }) => {
   const { circleId } = account;
+  const languages = await page.request.put(`/api/v1/circles/${circleId}/works/${account.workId}/languages`, {
+    headers: { Origin: new URL(page.url()).origin },
+    data: { primaryLocale: 'ja', locales: ['ja', 'en'] },
+  });
+  expect(languages.ok()).toBeTruthy();
   const { works, otherId } = seedWorkPages(circleId);
   const db = openTestDatabase('banners');
   const now = Date.now();
@@ -197,7 +263,7 @@ test('banner pages keep translations and reset work search and page when switchi
   }
 
   const bootstrap = page.waitForResponse(r => r.url().endsWith('/api/v1/banner/bootstrap'));
-  await page.goto('/app/banners?circle=' + circleId);
+  await page.goto('/app/banners?circle=' + circleId + '&missing=1&from=account');
   const response = await bootstrap;
   expect(response.status()).toBe(200);
   const { data } = await response.json();
@@ -222,6 +288,8 @@ test('banner pages keep translations and reset work search and page when switchi
   const cards = page.locator('.banner-card');
   const next = page.getByRole('navigation', { name: 'バナーのページ' }).getByText('次へ');
   await expect(cards).toHaveCount(50);
+  await expect(cards.first()).toContainText('Banner0');
+  await expect(page.getByText(/null 未設定/)).toHaveCount(0);
   await next.click();
   await expect(cards).toHaveCount(3);
   await expect(cards.last()).toContainText('Banner52');

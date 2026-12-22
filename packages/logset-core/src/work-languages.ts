@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { LogsetApiError } from "./http";
 
-const MAX_BODY_BYTES = 16 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 const scopeShape = { circleId: z.uuid(), workId: z.uuid() };
@@ -62,21 +61,6 @@ export async function workLanguageHash(value: {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function verifyHash<T extends WorkLanguageSettingsFrame>(value: T): Promise<T> {
-  if (await workLanguageHash(value) !== value.payloadHash) {
-    throw new LogsetApiError(422, "VALIDATION_ERROR", "言語設定の内容を確認してください。");
-  }
-  return value;
-}
-
-export async function parseWorkLanguageValidate(value: unknown): Promise<WorkLanguageSettingsFrame> {
-  return verifyHash(validateSchema.parse(value));
-}
-
-export async function parseWorkLanguageApply(value: unknown): Promise<WorkLanguageApplyFrame> {
-  return verifyHash(applySchema.parse(value));
-}
-
 export function sameWorkLanguageOperation(
   left: { circleId: string; workId: string; revision: number; operationId: string | null; primaryLocale: string; locales: string[]; payloadHash: string },
   right: { circleId: string; workId: string; revision: number; operationId: string | null; primaryLocale: string; locales: string[]; payloadHash: string },
@@ -129,55 +113,6 @@ export async function withWorkLanguageDeadline<T>(operation: (deadline: WorkLang
     return await Promise.race([operation(deadline).then((result) => { deadline.check(); return result; }), timeout]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-export async function workLanguageJson(
-  message: Request | Response,
-  deadline: Pick<WorkLanguageDeadline, "signal" | "check">,
-): Promise<unknown> {
-  deadline.check();
-  const type = message.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
-  if (type !== "application/json") {
-    throw new LogsetApiError(422, "VALIDATION_ERROR", "JSON形式の言語設定が必要です。");
-  }
-  const length = message.headers.get("Content-Length");
-  if (length !== null && /^\d+$/u.test(length) && Number(length) > MAX_BODY_BYTES) {
-    throw new LogsetApiError(413, "PAYLOAD_TOO_LARGE", "リクエストが大きすぎます。");
-  }
-  if (!message.body) throw new LogsetApiError(422, "VALIDATION_ERROR", "JSON形式の言語設定が必要です。");
-  const reader = message.body.getReader();
-  const cancel = () => { void reader.cancel().catch(() => {}); };
-  deadline.signal.addEventListener("abort", cancel, { once: true });
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      deadline.check();
-      const chunk = await reader.read();
-      deadline.check();
-      if (chunk.done) break;
-      size += chunk.value.byteLength;
-      if (size > MAX_BODY_BYTES) {
-        cancel();
-        throw new LogsetApiError(413, "PAYLOAD_TOO_LARGE", "リクエストが大きすぎます。");
-      }
-      chunks.push(chunk.value);
-    }
-  } finally {
-    deadline.signal.removeEventListener("abort", cancel);
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  try {
-    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    deadline.check();
-    return value;
-  } catch (error) {
-    if (error instanceof LogsetApiError) throw error;
-    throw new LogsetApiError(422, "VALIDATION_ERROR", "JSON形式の言語設定が必要です。");
   }
 }
 

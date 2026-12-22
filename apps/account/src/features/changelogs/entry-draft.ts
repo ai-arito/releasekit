@@ -1,3 +1,4 @@
+import { languageLabeler } from "../shared/format";
 import type {
   ChangelogChannel,
   ChangelogEntryStatus,
@@ -9,16 +10,19 @@ import type { EntryPublishMode } from "./types";
 export type LocalizationDraft = { title: string; content: string };
 export type LocalizationDrafts = Record<string, LocalizationDraft>;
 
-export function prepareEntry(settings: ChangelogSettings, draft: {
+export type EntryDraft = {
   version: string;
   localizationDrafts: LocalizationDrafts;
   updateType: string;
   platforms: ChangelogPlatform[];
   channel: ChangelogChannel | "";
   publishMode: EntryPublishMode;
-  publishedAt: number;
-  fallbackPublishedAt: number;
-}) {
+  publishedAt: string;
+};
+
+type TimedEntry = Omit<EntryDraft, "publishedAt"> & { publishedAt: number; fallbackPublishedAt: number };
+
+export function prepareEntry(settings: ChangelogSettings, draft: TimedEntry) {
   const problems: Array<{ locale?: string; message: string }> = [];
   const localizations: Array<{ locale: string; title?: string; content: string }> = [];
   const version = draft.version.trim();
@@ -58,4 +62,16 @@ export function prepareEntry(settings: ChangelogSettings, draft: {
       : Date.now(),
   };
   return { payload, problems };
+}
+
+export const languageName = languageLabeler("ja-JP");
+
+export function normalizedEntry(payload: ReturnType<typeof prepareEntry>["payload"]) {
+  return {
+    ...payload,
+    localizations: payload.localizations.map((item) => ({ ...item, title: item.title ?? null })),
+    updateType: payload.updateType ?? null,
+    platforms: payload.platforms ?? [],
+    channel: payload.channel ?? null,
+  };
 }

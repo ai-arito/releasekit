@@ -1,23 +1,18 @@
+import { DEFAULT_HOME_SERVICES } from "../../shared/account-types";
 import { renamePasskey, setAccountAvatar, updateAccountProfile } from "../core/account-operations";
 import { revokeOwnedSessionWithChange } from "../core/session-revocation";
 import { deleteMediaObjects, readImageUpload, serveMediaObject } from "../core/media";
 import { consumePasskeyChallenge, consumeReauthenticationChallenge } from "../core/challenges";
-import { permissionsForUser } from "../core/permissions";
+import { permissionsForRole, type Permission } from "../core/permissions";
 import { resolveWorkspaceSwitchForCircleIds } from "../core/internal-nav";
-import { readContext } from "../core/shared-account";
-import { workLanguagesFromRow } from "../core/work-languages";
-import {
-  generateAuthenticationOptions,
-  generateRegistrationOptions,
-} from "@simplewebauthn/server";
-import { isoBase64URL } from "@simplewebauthn/server/helpers";
+import { workLanguagesFromRow, type WorkLanguageRow } from "../core/work-languages";
 import { Hono } from "hono";
 import { z } from "zod";
 import { versionedMediaUrl } from "../../shared/media";
 import type { AppEnv, OAuthProvider, SessionRow } from "../types";
 import { deviceAndBrowserName, requireAuth } from "../core/auth";
 import { audit, enforceBindingRateLimit, enforceRateLimit, requestNetworkKey } from "../core/db";
-import { loginNoticeEnabled, setLoginNotice } from "../core/notification-settings";
+import { loginNoticeStatement, isMissingNotificationSettingsTable } from "../core/notification-settings";
 import { expiresIn, normalizeEmail, now, randomToken, sha256 } from "../core/crypto";
 import {
   formatBrowserSummary,
@@ -48,17 +43,16 @@ import {
   writeOAuthCookie,
   writeReauthenticationCookie,
   writeThemeCookie,
-  appAuthConfig,
 } from "../core/http";
 import {
   consumeSensitiveActionAuthorization,
   issueSensitiveActionAuthorization,
+  emailCodeWindow,
   passkeyAddByEmailCodeUntil,
   sensitiveActionSchema,
   type ReauthenticationMethod,
 } from "../core/sensitive-action";
 import { createOAuthAuthorization } from "../core/oauth";
-import { passkeyInsertStatement, passkeyRegistrationSupportedAlgorithmIDs, verifyPasskeyRegistration, parseAuthenticationResponse, parseRegistrationResponse, recordPasskeyUse, storedTransports, verifyPasskeyAssertion } from "../core/webauthn";
 
 const account = new Hono<AppEnv>();
 account.use("*", requireAuth);
@@ -83,13 +77,17 @@ type PasskeyPublic = {
   email_code_reviewed_at: number | null;
 };
 
-async function canReviewEmailCodePasskeys(db: D1Database, session: SessionRow): Promise<boolean> {
-  if (session.authentication_method !== "passkey") return false;
-  const row = await db.prepare(
+function passkeyReviewStatement(db: D1Database, session: SessionRow) {
+  return db.prepare(
     `SELECT p.added_with_email_code FROM sessions s
      JOIN passkeys p ON p.credential_id = s.passkey_credential_id AND p.user_id = s.user_id
      WHERE s.id = ?`,
-  ).bind(session.id).first<{ added_with_email_code: number }>();
+  ).bind(session.id);
+}
+
+async function canReviewEmailCodePasskeys(db: D1Database, session: SessionRow): Promise<boolean> {
+  if (session.authentication_method !== "passkey") return false;
+  const row = await passkeyReviewStatement(db, session).first<{ added_with_email_code: number }>();
   return row?.added_with_email_code === 0;
 }
 
@@ -99,6 +97,7 @@ type CircleSummary = {
   icon_key: string | null;
   role: "owner" | "admin" | "member";
   joined_at: number;
+  created_at: number;
   updated_at: number;
   work_count: number | null;
   member_count: number | null;
@@ -108,25 +107,37 @@ function sessionCookieMaxAge(session: SessionRow): number {
   return Math.max(0, Math.floor((session.absolute_expires_at - now()) / 1000));
 }
 
-async function loadAccountSnapshot(c: import("hono").Context<AppEnv>) {
+type SavedContextRow = {
+  circle_id: string | null;
+  work_id: string | null;
+  revision: number;
+  updated_at: number;
+  active_work: string | null;
+};
+
+async function loadAccountSnapshot(c: import("hono").Context<AppEnv>, bootstrap = false) {
   const user = c.get("user");
-  const [identities, passkeys, sessions, circles, deletionRequestedCircles, emailCodePasskeyReview, emailCodeUntil, loginNotice] = await Promise.all([
+  const session = c.get("session");
+  const db = c.env.DB;
+  const window = emailCodeWindow(db, session);
+  const check = session.authentication_method === "passkey" ? passkeyReviewStatement(db, session) : window?.reverted;
+  const statements = [
     c.env.DB.prepare(
       "SELECT id, provider, provider_email, created_at, last_used_at FROM external_identities WHERE user_id = ? ORDER BY provider",
-    ).bind(user.id).all<IdentityPublic>(),
+    ).bind(user.id),
     c.env.DB.prepare(
       `SELECT credential_id, name, device_type, backed_up, created_at, last_used_at, created_user_agent,
               added_with_email_code, email_code_reviewed_at
        FROM passkeys WHERE user_id = ? ORDER BY created_at`,
-    ).bind(user.id).all<PasskeyPublic>(),
+    ).bind(user.id),
     c.env.DB.prepare(
       `SELECT id, user_id, token_hash, device_name, user_agent, country, created_at,
               last_used_at, expires_at, revoked_at, authentication_method
        FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
        ORDER BY last_used_at DESC`,
-    ).bind(user.id, now()).all<SessionRow>(),
+    ).bind(user.id, now()),
     c.env.DB.prepare(
-      `SELECT c.id, c.name, c.icon_key, m.role, m.joined_at, c.updated_at,
+      `SELECT c.id, c.name, c.icon_key, m.role, m.joined_at, c.created_at, c.updated_at,
               CASE WHEN m.role IN ('owner', 'admin') OR EXISTS (
                 SELECT 1 FROM member_permission_groups mpg JOIN permission_group_permissions pgp ON pgp.group_id = mpg.group_id
                 WHERE mpg.circle_id = c.id AND mpg.user_id = m.user_id AND pgp.permission = 'work.view'
@@ -136,22 +147,43 @@ async function loadAccountSnapshot(c: import("hono").Context<AppEnv>) {
                 WHERE mpg.circle_id = c.id AND mpg.user_id = m.user_id AND pgp.permission = 'member.view'
               ) THEN (SELECT COUNT(*) FROM circle_members cm JOIN users member_user ON member_user.id = cm.user_id AND member_user.status = 'active' WHERE cm.circle_id = c.id) ELSE NULL END AS member_count
        FROM circle_members m JOIN circles c ON c.id = m.circle_id
+       JOIN users u ON u.id = m.user_id AND u.status = 'active'
        WHERE m.user_id = ? AND c.status = 'active'
        ORDER BY c.name COLLATE NOCASE`,
-    ).bind(user.id).all<CircleSummary>(),
-    restorableCirclesStatement(c.env.DB, user.id).all<RestorableCircleRow>(),
-    canReviewEmailCodePasskeys(c.env.DB, c.get("session")),
-    passkeyAddByEmailCodeUntil(c.env.DB, c.get("session")),
-    loginNoticeEnabled(c.env.DB, user.id),
-  ]);
-  writeThemeCookie(c, user.theme, sessionCookieMaxAge(c.get("session")));
-  return {
+    ).bind(user.id),
+    restorableCirclesStatement(c.env.DB, user.id),
+    ...(bootstrap ? [
+      db.prepare(`SELECT ctx.circle_id, ctx.work_id, ctx.revision, ctx.updated_at, w.id AS active_work
+        FROM account_work_contexts ctx LEFT JOIN works w
+        ON w.id = ctx.work_id AND w.circle_id = ctx.circle_id AND w.status = 'active'
+        WHERE ctx.user_id = ?`).bind(user.id),
+      db.prepare(`SELECT DISTINCT mpg.circle_id, pgp.permission FROM member_permission_groups mpg
+        JOIN permission_group_permissions pgp ON pgp.group_id = mpg.group_id
+        WHERE mpg.user_id = ? AND mpg.circle_id IN (SELECT circle_id FROM circle_members WHERE user_id = ?)`).bind(user.id, user.id),
+    ] : []),
+    ...(check ? [check] : []),
+  ];
+  const rows = await db.batch([...statements, loginNoticeStatement(db, user.id)]).catch(async error => {
+    if (!isMissingNotificationSettingsTable(error)) throw error;
+    return db.batch(statements);
+  });
+  const [identities, passkeys, sessions, circles, deletionRequestedCircles] = rows as [
+    D1Result<IdentityPublic>, D1Result<PasskeyPublic>, D1Result<SessionRow>, D1Result<CircleSummary>, D1Result<RestorableCircleRow>,
+  ];
+  const notice = rows[statements.length]?.results[0] as { login_notice: number } | undefined;
+  const loginNotice = notice ? Boolean(notice.login_notice) : true;
+  const checked = check ? rows[statements.length - 1]?.results[0] as { added_with_email_code?: number } | undefined : undefined;
+  const emailCodePasskeyReview = session.authentication_method === "passkey" && checked?.added_with_email_code === 0;
+  const emailCodeUntil = window && !checked ? window.until : null;
+  writeThemeCookie(c, user.theme, sessionCookieMaxAge(session));
+  const snapshot = {
     user: {
       id: user.id,
       email: user.email,
       displayName: user.display_name,
       theme: user.theme,
       developerMode: Boolean(user.developer_mode),
+      defaultHomeService: user.default_home_service,
       avatarUrl: user.avatar_key ? versionedMediaUrl("/api/v1/account/me/avatar", user.updated_at) : null,
       createdAt: user.created_at,
       loginNotice,
@@ -207,112 +239,65 @@ async function loadAccountSnapshot(c: import("hono").Context<AppEnv>) {
       deletesAt: deletesAt(circle.deletion_requested_at),
     })),
   };
-}
-
-account.get("/me", async (c) => jsonData(c, await loadAccountSnapshot(c)));
-
-account.get("/bootstrap", async (c) => {
-  const user = c.get("user");
-  const requestedCircleId = c.req.query("circleId") ?? null;
-  const [snapshot, workContextResult] = await Promise.all([
-    loadAccountSnapshot(c),
-    readContext(c.env.DB, user.id).then(
-      (value) => ({ status: "ok" as const, value }),
-      (error: unknown) => {
-        if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
-          const revision = typeof (error.details as { revision?: unknown } | undefined)?.revision === "number"
-            ? (error.details as { revision: number }).revision
-            : 0;
-          return { status: "stale" as const, revision };
-        }
-        throw error;
-      },
-    ),
-  ]);
-  const workContext = workContextResult.status === "ok"
-    ? workContextResult.value
-    : { context: null, revision: workContextResult.revision, updatedAt: null };
-  const targetCircleId = requestedCircleId && snapshot.circles.some((circle) => circle.id === requestedCircleId)
-    ? requestedCircleId
-    : workContext.context?.circleId
-      ?? (snapshot.circles.length === 1 ? snapshot.circles[0]!.id : null);
-  let selectedCircle: {
-    id: string;
-    name: string;
-    iconUrl: string | null;
-    role: "owner" | "admin" | "member";
-    permissions: string[];
-    allowedEmailDomains: string[];
-    createdAt: number;
-    updatedAt: number;
-    works: Array<{
-      id: string;
-      name: string;
-      iconUrl: string | null;
-      languageSettings: { primaryLocale: string; locales: string[] } | null;
-      createdAt: number;
-      updatedAt: number;
-    }> | null;
-  } | null = null;
-  if (targetCircleId) {
-    try {
-      const authorization = await permissionsForUser(c.env.DB, user.id, targetCircleId);
-      const canViewWorks = authorization.permissions.has("work.view");
-      const [circle, domains, workRows] = await Promise.all([
-        c.env.DB.prepare(
-          "SELECT id, name, icon_key, created_at, updated_at FROM circles WHERE id = ? AND status = 'active'",
-        ).bind(targetCircleId).first<{ id: string; name: string; icon_key: string | null; created_at: number; updated_at: number }>(),
-        c.env.DB.prepare("SELECT domain FROM circle_email_domains WHERE circle_id = ? ORDER BY domain")
-          .bind(targetCircleId).all<{ domain: string }>(),
-        canViewWorks && c.req.query("works") !== "omit"
-          ? c.env.DB.prepare(
-            `SELECT id, name, icon_key, primary_locale, enabled_locales_json, created_at, updated_at
-             FROM works WHERE circle_id = ? AND status = 'active' ORDER BY name COLLATE NOCASE`,
-          ).bind(targetCircleId).all<{
-            id: string; name: string; icon_key: string | null;
-            primary_locale: string | null; enabled_locales_json: string | null;
-            created_at: number; updated_at: number;
-          }>()
-          : Promise.resolve(null),
-      ]);
-      if (circle) {
-        selectedCircle = {
-          id: circle.id,
-          name: circle.name,
-          iconUrl: circle.icon_key ? versionedMediaUrl(`/api/v1/circles/${circle.id}/icon`, circle.updated_at) : null,
-          role: authorization.role,
-          permissions: [...authorization.permissions],
-          allowedEmailDomains: domains.results.map((row) => row.domain),
-          createdAt: circle.created_at,
-          updatedAt: circle.updated_at,
-          works: workRows
-            ? workRows.results.map((row) => ({
-              id: row.id,
-              name: row.name,
-              iconUrl: row.icon_key ? versionedMediaUrl(`/api/v1/circles/${circle.id}/works/${row.id}/icon`, row.updated_at) : null,
-              languageSettings: workLanguagesFromRow(row),
-              createdAt: row.created_at,
-              updatedAt: row.updated_at,
-            }))
-            : null,
-        };
-      }
-    } catch (error) {
-      if (!(error instanceof ApiError && error.status === 404)) throw error;
-    }
-  }
+  if (!bootstrap) return snapshot;
+  const saved = rows[5]!.results[0] as SavedContextRow | undefined;
+  const groups = rows[6]!.results as { circle_id: string; permission: Permission }[];
+  const permissions = (circle: CircleSummary) => permissionsForRole(circle.role,
+    groups.filter(row => row.circle_id === circle.id).map(row => row.permission));
+  const savedCircle = circles.results.find(circle => circle.id === saved?.circle_id);
+  const workContextStale = Boolean(saved?.circle_id && (!savedCircle ||
+    (saved.work_id && (!saved.active_work || !permissions(savedCircle).has("work.view")))));
+  const context = !workContextStale && saved?.circle_id ? { circleId: saved.circle_id, workId: saved.work_id } : null;
+  const workContext = { context, revision: saved?.revision ?? 0, updatedAt: workContextStale ? null : saved?.updated_at ?? null };
+  const requestedCircleId = c.req.query("circleId");
+  const circle = circles.results.find(row => row.id === requestedCircleId)
+    ?? (context ? savedCircle : circles.results.length === 1 ? circles.results[0] : undefined);
+  const selectedCircle = circle ? await loadSelectedCircle(db, circle, permissions(circle),
+    c.req.query("workId") ?? context?.workId ?? null, c.req.query("works") === "omit") : null;
   const workspaceSwitch = resolveWorkspaceSwitchForCircleIds(
     c.env,
     snapshot.circles.map((circle) => circle.id),
   );
-  return jsonData(c, {
-    ...snapshot,
-    workContext,
-    workContextStale: workContextResult.status === "stale",
-    selectedCircle,
-    ...(workspaceSwitch ? { workspaceSwitch } : {}),
-  });
-});
+  return { ...snapshot, workContext, workContextStale, selectedCircle, ...(workspaceSwitch ? { workspaceSwitch } : {}) };
+}
+
+type WorkRow = WorkLanguageRow & { id: string; name: string; icon_key: string | null; created_at: number; updated_at: number };
+
+async function loadSelectedCircle(db: D1Database, circle: CircleSummary, permissions: Set<Permission>, workId: string | null, omit: boolean) {
+  const includeWorks = permissions.has("work.view") && !omit;
+  const selectedOnly = permissions.has("work.view") && omit && workId;
+  const statements = [db.prepare("SELECT domain FROM circle_email_domains WHERE circle_id = ? ORDER BY domain").bind(circle.id)];
+  if (includeWorks || selectedOnly) {
+    statements.push(db.prepare(
+      `SELECT id, name, icon_key, primary_locale, enabled_locales_json, created_at, updated_at
+       FROM works WHERE circle_id = ? AND status = 'active' ${selectedOnly ? "AND id = ?" : "ORDER BY name COLLATE NOCASE"}`,
+    ).bind(circle.id, ...(selectedOnly ? [selectedOnly] : [])));
+  }
+  const [domains, workRows] = await db.batch(statements);
+  const works = ((workRows?.results ?? []) as WorkRow[]).map(row => ({
+    id: row.id,
+    name: row.name,
+    iconUrl: row.icon_key ? versionedMediaUrl(`/api/v1/circles/${circle.id}/works/${row.id}/icon`, row.updated_at) : null,
+    languageSettings: workLanguagesFromRow(row),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }));
+  return {
+    id: circle.id,
+    name: circle.name,
+    iconUrl: circle.icon_key ? versionedMediaUrl(`/api/v1/circles/${circle.id}/icon`, circle.updated_at) : null,
+    role: circle.role,
+    permissions: [...permissions],
+    allowedEmailDomains: (domains!.results as { domain: string }[]).map(row => row.domain),
+    createdAt: circle.created_at,
+    updatedAt: circle.updated_at,
+    works: includeWorks ? works : null,
+    selectedWork: works.find(work => work.id === workId) ?? null,
+  };
+}
+
+account.get("/me", async (c) => jsonData(c, await loadAccountSnapshot(c)));
+account.get("/bootstrap", async (c) => jsonData(c, await loadAccountSnapshot(c, true)));
 
 const reauthenticationOptionsSchema = z.object({ action: sensitiveActionSchema });
 
@@ -326,15 +311,8 @@ account.post("/me/reauthentication/options", async (c) => {
   if (passkeys.results.length === 0) {
     throw new ApiError(409, "PASSKEY_REQUIRED", "本人確認に使用するパスキーを登録してください。");
   }
-  const config = appAuthConfig(c);
-  const options = await generateAuthenticationOptions({
-    rpID: config.rpId,
-    userVerification: "required",
-    allowCredentials: passkeys.results.map((passkey) => ({
-      id: passkey.credential_id,
-      transports: storedTransports(passkey.transports_json),
-    })),
-  });
+  const { authenticationOptions } = await import("../core/webauthn");
+  const options = await authenticationOptions(c, passkeys.results);
   const challengeSession = randomToken(32);
   const current = now();
   await c.env.DB.batch([
@@ -396,6 +374,8 @@ account.post("/me/reauthentication/verify", async (c) => {
     throw new ApiError(401, "REAUTHENTICATION_EXPIRED", "本人確認を最初からやり直してください。");
   }
 
+  const { parseAuthenticationResponse, verifyPasskeyAssertion, recordPasskeyUse } =
+    await import("../core/webauthn");
   const response = parseAuthenticationResponse(input.response);
   const passkey = await c.env.DB.prepare(
     `SELECT credential_id, user_id, public_key, counter, transports_json, device_type, backed_up
@@ -526,39 +506,25 @@ const profileSchema = z.object({
   displayName: z.string().trim().min(1).max(80).optional(),
   theme: z.enum(["system", "light", "dark"]).optional(),
   developerMode: z.boolean().optional(),
+  defaultHomeService: z.enum(DEFAULT_HOME_SERVICES).optional(),
   loginNotice: z.boolean().optional(),
 }).strict().refine((value) =>
   value.displayName !== undefined
   || value.theme !== undefined
-  || value.developerMode !== undefined
+  || value.developerMode !== undefined || value.defaultHomeService !== undefined
   || value.loginNotice !== undefined,
 );
 
 account.patch("/me", async (c) => {
   const input = await parseJson(c, profileSchema);
   const user = c.get("user");
-  if (input.loginNotice !== undefined) {
-    await setLoginNotice(c.env.DB, user.id, input.loginNotice);
-    await audit(c.env.DB, {
-      actorUserId: user.id,
-      action: "account.notification_settings.updated",
-      targetType: "user",
-      targetId: user.id,
-      metadata: { loginNotice: input.loginNotice },
-    });
-  }
-  await updateAccountProfile(
-    c.env,
-    { userId: user.id, auditMetadata: {} },
-    { displayName: input.displayName, theme: input.theme, developerMode: input.developerMode },
-    () => {
-      if (input.theme !== undefined) writeThemeCookie(c, input.theme, sessionCookieMaxAge(c.get("session")));
-    },
-  );
+  await updateAccountProfile(c.env, { userId: user.id, auditMetadata: {} }, input, input.loginNotice);
+  if (input.theme !== undefined) writeThemeCookie(c, input.theme, sessionCookieMaxAge(c.get("session")));
   const developerMode = input.developerMode !== undefined ? input.developerMode : Boolean(user.developer_mode);
   return jsonData(c, {
     updated: true,
     developerMode,
+    defaultHomeService: input.defaultHomeService ?? user.default_home_service,
     ...(input.theme !== undefined ? { theme: input.theme } : {}),
     ...(input.loginNotice !== undefined ? { loginNotice: input.loginNotice } : {}),
   });
@@ -622,7 +588,7 @@ account.post("/me/email-change", async (c) => {
 
 account.put("/me/avatar", async (c) => {
   const user = c.get("user");
-  const image = readImageUpload(c);
+  const image = await readImageUpload(c);
   return jsonData(c, await setAccountAvatar(c.env, { userId: user.id, auditMetadata: {} }, image, user.avatar_key, operation => c.executionCtx.waitUntil(operation)));
 });
 
@@ -649,18 +615,8 @@ async function createPasskeyRegistrationOptions(c: import("hono").Context<AppEnv
   const existing = await c.env.DB.prepare("SELECT credential_id, transports_json FROM passkeys WHERE user_id = ?")
     .bind(user.id)
     .all<{ credential_id: string; transports_json: string }>();
-  const config = appAuthConfig(c);
-  const options = await generateRegistrationOptions({
-    rpName: config.rpName,
-    rpID: config.rpId,
-    userID: isoBase64URL.toBuffer(user.webauthn_user_id),
-    userName: user.email,
-    userDisplayName: user.display_name,
-    supportedAlgorithmIDs: passkeyRegistrationSupportedAlgorithmIDs,
-    attestationType: "none",
-    authenticatorSelection: { residentKey: "required", userVerification: "required" },
-    excludeCredentials: existing.results.map((passkey) => ({ id: passkey.credential_id })),
-  });
+  const { registrationOptions } = await import("../core/webauthn");
+  const options = await registrationOptions(c, user, user.display_name, existing.results);
   const challengeSession = randomToken(32);
   const current = now();
   await c.env.DB.prepare(
@@ -716,6 +672,8 @@ account.post("/me/passkeys", async (c) => {
   const challenge = await consumePasskeyChallenge(c.env.DB, { idHash: challengeHash, flow: "passkey_add", userId: user.id, sessionId: c.get("session").id });
   clearChallengeCookie(c);
   if (!challenge) throw new ApiError(401, "PASSKEY_CHALLENGE_EXPIRED", "パスキー登録を最初からやり直してください。");
+  const { parseRegistrationResponse, verifyPasskeyRegistration, passkeyInsertStatement } =
+    await import("../core/webauthn");
   const response = parseRegistrationResponse(input.response);
   let verification;
   try {

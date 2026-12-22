@@ -1,4 +1,6 @@
+import { defaultHomePath, explicitOverviewReturnPath } from "../../shared/account-types";
 import { isOutsideAppPath } from "../../shared/auth-return-path";
+import { AuthProvidersRequest, type AuthProviders } from "../lib/auth-providers";
 import { authReturnPath } from "../lib/auth-return";
 import { useEffect, useState } from "react";
 import { Navigate, Outlet, useSearchParams } from "react-router-dom";
@@ -9,8 +11,8 @@ import { AuthErrorState } from "./auth-layout";
 
 type AuthState =
   | { status: "checking" }
-  | { status: "authenticated" }
-  | { status: "unauthenticated" }
+  | { status: "authenticated"; home: string }
+  | { status: "unauthenticated"; providers: Promise<AuthProviders> }
   | { status: "error"; message: string };
 
 export function AuthEntryRoute() {
@@ -23,14 +25,16 @@ export function AuthEntryRoute() {
     let active = true;
     setAuthState({ status: "checking" });
 
+    const providers = api<AuthProviders>("/auth/providers", { signal: controller.signal });
+    void providers.catch(() => undefined);
     void api<AccountSnapshot>("/account/me", { signal: controller.signal })
-      .then(() => {
-        if (active) setAuthState({ status: "authenticated" });
+      .then((snapshot) => {
+        if (active) setAuthState({ status: "authenticated", home: defaultHomePath(snapshot.user.defaultHomeService) });
       })
       .catch((caught: unknown) => {
         if (!active) return;
         if (caught instanceof ApiClientError && caught.status === 401) {
-          setAuthState({ status: "unauthenticated" });
+          setAuthState({ status: "unauthenticated", providers });
           return;
         }
         setAuthState({ status: "error", message: errorMessage(caught) });
@@ -45,10 +49,11 @@ export function AuthEntryRoute() {
   let next: string;
   try { next = authReturnPath(search.get("next")); } catch (error) { return <AuthErrorState title="続けられませんでした" message={errorMessage(error)} />; }
   if (authState.status === "authenticated") {
+    if (!search.has("next")) return <Navigate to={authState.home} replace />;
     if (isOutsideAppPath(next)) return <PageRedirect to={next} />;
-    return <Navigate to={next} replace />;
+    return <Navigate to={explicitOverviewReturnPath(next)} replace />;
   }
-  if (authState.status === "unauthenticated") return <Outlet />;
+  if (authState.status === "unauthenticated") return <AuthProvidersRequest.Provider value={authState.providers}><Outlet /></AuthProvidersRequest.Provider>;
   if (authState.status === "error") {
     return (
       <AuthErrorState title="続けられませんでした" message={authState.message}>

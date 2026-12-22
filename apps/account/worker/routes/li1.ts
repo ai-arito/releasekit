@@ -21,14 +21,15 @@ import {
 } from "@service-arito/li1-core/worker";
 import { Hono } from "hono";
 import { z } from "zod";
-import { requireAuth } from "../core/auth";
+import { requireServiceAuth, sessionIdentity } from "../core/auth";
 import { ApiError, jsonData, parseJson } from "../core/http";
+import { resourceId } from "../core/resource-id";
 import { authorizeLi1Session } from "../core/internal-sso";
 import { createAccountLi1Runtime } from "../core/li1-runtime";
 import type { AppEnv } from "../types";
 
 const li1 = new Hono<AppEnv>();
-li1.use("*", requireAuth);
+li1.use("*", requireServiceAuth);
 
 const pageQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).default(0),
@@ -43,13 +44,6 @@ function parseQuery<T>(schema: z.ZodType<T>, input: unknown): T {
     throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。", { fields: parsed.error.flatten().fieldErrors });
   }
   return parsed.data;
-}
-
-function sessionIdentity(c: import("hono").Context<AppEnv>) {
-  return {
-    userId: c.get("user").id,
-    accountSessionId: c.get("session").id,
-  };
 }
 
 function sessionPayload(authorization: Awaited<ReturnType<typeof authorizeLi1Session>>) {
@@ -142,19 +136,17 @@ const assistSchema = z.object({
   query: z.string().trim().min(1).max(SEARCH_QUERY_MAX_LENGTH),
 }).strict();
 
+function authorizeInput<T>(c: import("hono").Context<AppEnv>, schema: z.ZodType<T>) {
+  return Promise.all([authorizeLi1Session(c.env, sessionIdentity(c)), parseJson(c, schema)]);
+}
+
 li1.post("/links/bulk", async (c) => {
-  const [authorization, input] = await Promise.all([
-    authorizeLi1Session(c.env, sessionIdentity(c)),
-    parseJson(c, bulkLinksSchema),
-  ]);
+  const [authorization, input] = await authorizeInput(c, bulkLinksSchema);
   return jsonData(c, await bulkChangeLinks(createAccountLi1Runtime(c.env), authorization, input));
 });
 
 li1.post("/links/assist", async (c) => {
-  const [authorization, input] = await Promise.all([
-    authorizeLi1Session(c.env, sessionIdentity(c)),
-    parseJson(c, assistSchema),
-  ]);
+  const [authorization, input] = await authorizeInput(c, assistSchema);
   return jsonData(c, await assistLinkSearch(createAccountLi1Runtime(c.env), authorization, input));
 });
 
@@ -167,29 +159,22 @@ const createSchema = z.object({
 }).strict();
 
 li1.post("/links", async (c) => {
-  const [authorization, input] = await Promise.all([
-    authorizeLi1Session(c.env, sessionIdentity(c)),
-    parseJson(c, createSchema),
-  ]);
+  const [authorization, input] = await authorizeInput(c, createSchema);
   const created = await createLink(createAccountLi1Runtime(c.env), authorization, input);
   return jsonData(c, created, 201);
 });
 
-const updateSchema = z.object({
-  destinationUrl: z.string().trim().min(1).max(2_048).optional(),
-  forwardQuery: z.boolean().optional(),
-  memo: z.string().max(200).optional(),
-  workId: z.uuid().nullable().optional(),
-}).strict();
+const updateSchema = z.strictObject({
+  destinationUrl: createSchema.shape.destinationUrl.optional(),
+  forwardQuery: createSchema.shape.forwardQuery,
+  memo: createSchema.shape.memo,
+  workId: createSchema.shape.workId,
+});
 
 li1.patch("/links/:linkId", async (c) => {
-  const linkId = z.uuid().safeParse(c.req.param("linkId"));
-  if (!linkId.success) throw new ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
-  const [authorization, input] = await Promise.all([
-    authorizeLi1Session(c.env, sessionIdentity(c)),
-    parseJson(c, updateSchema),
-  ]);
-  const updated = await updateLink(createAccountLi1Runtime(c.env), authorization, { linkId: linkId.data, ...input });
+  const linkId = resourceId("link", c.req.param("linkId"));
+  const [authorization, input] = await authorizeInput(c, updateSchema);
+  const updated = await updateLink(createAccountLi1Runtime(c.env), authorization, { linkId, ...input });
   return jsonData(c, updated);
 });
 
@@ -198,14 +183,10 @@ const updateMemoSchema = z.object({
 }).strict();
 
 li1.patch("/links/:linkId/memo", async (c) => {
-  const linkId = z.uuid().safeParse(c.req.param("linkId"));
-  if (!linkId.success) throw new ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
-  const [authorization, input] = await Promise.all([
-    authorizeLi1Session(c.env, sessionIdentity(c)),
-    parseJson(c, updateMemoSchema),
-  ]);
+  const linkId = resourceId("link", c.req.param("linkId"));
+  const [authorization, input] = await authorizeInput(c, updateMemoSchema);
   return jsonData(c, await updateLinkMemo(createAccountLi1Runtime(c.env), authorization, {
-    linkId: linkId.data,
+    linkId,
     memo: input.memo,
   }));
 });
@@ -215,20 +196,15 @@ const updateWorkSchema = z.object({
 }).strict();
 
 li1.patch("/links/:linkId/work", async (c) => {
-  const linkId = z.uuid().safeParse(c.req.param("linkId"));
-  if (!linkId.success) throw new ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
-  const [authorization, input] = await Promise.all([
-    authorizeLi1Session(c.env, sessionIdentity(c)),
-    parseJson(c, updateWorkSchema),
-  ]);
-  return jsonData(c, await updateLinkWork(createAccountLi1Runtime(c.env), authorization, { linkId: linkId.data, workId: input.workId }));
+  const linkId = resourceId("link", c.req.param("linkId"));
+  const [authorization, input] = await authorizeInput(c, updateWorkSchema);
+  return jsonData(c, await updateLinkWork(createAccountLi1Runtime(c.env), authorization, { linkId, workId: input.workId }));
 });
 
 li1.get("/links/:linkId/history", async (c) => {
-  const linkId = z.uuid().safeParse(c.req.param("linkId"));
-  if (!linkId.success) throw new ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
+  const linkId = resourceId("link", c.req.param("linkId"));
   const authorization = await authorizeLi1Session(c.env, sessionIdentity(c));
-  return jsonData(c, await listLinkHistory(createAccountLi1Runtime(c.env), authorization, { linkId: linkId.data }));
+  return jsonData(c, await listLinkHistory(createAccountLi1Runtime(c.env), authorization, { linkId }));
 });
 
 const pauseSchema = z.object({
@@ -236,13 +212,9 @@ const pauseSchema = z.object({
 }).strict();
 
 li1.patch("/links/:linkId/pause", async (c) => {
-  const linkId = z.uuid().safeParse(c.req.param("linkId"));
-  if (!linkId.success) throw new ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
-  const [authorization, input] = await Promise.all([
-    authorizeLi1Session(c.env, sessionIdentity(c)),
-    parseJson(c, pauseSchema),
-  ]);
-  return jsonData(c, await setLinkPaused(createAccountLi1Runtime(c.env), authorization, { linkId: linkId.data, paused: input.paused }));
+  const linkId = resourceId("link", c.req.param("linkId"));
+  const [authorization, input] = await authorizeInput(c, pauseSchema);
+  return jsonData(c, await setLinkPaused(createAccountLi1Runtime(c.env), authorization, { linkId, paused: input.paused }));
 });
 
 const scheduleSchema = z.object({
@@ -252,27 +224,21 @@ const scheduleSchema = z.object({
 }).strict();
 
 li1.put("/links/:linkId/schedule", async (c) => {
-  const linkId = z.uuid().safeParse(c.req.param("linkId"));
-  if (!linkId.success) throw new ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
-  const [authorization, input] = await Promise.all([
-    authorizeLi1Session(c.env, sessionIdentity(c)),
-    parseJson(c, scheduleSchema),
-  ]);
-  return jsonData(c, await setLinkSchedule(createAccountLi1Runtime(c.env), authorization, { linkId: linkId.data, ...input }));
+  const linkId = resourceId("link", c.req.param("linkId"));
+  const [authorization, input] = await authorizeInput(c, scheduleSchema);
+  return jsonData(c, await setLinkSchedule(createAccountLi1Runtime(c.env), authorization, { linkId, ...input }));
 });
 
 li1.delete("/links/:linkId/schedule", async (c) => {
-  const linkId = z.uuid().safeParse(c.req.param("linkId"));
-  if (!linkId.success) throw new ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
+  const linkId = resourceId("link", c.req.param("linkId"));
   const authorization = await authorizeLi1Session(c.env, sessionIdentity(c));
-  return jsonData(c, await cancelLinkSchedule(createAccountLi1Runtime(c.env), authorization, { linkId: linkId.data }));
+  return jsonData(c, await cancelLinkSchedule(createAccountLi1Runtime(c.env), authorization, { linkId }));
 });
 
 li1.delete("/links/:linkId", async (c) => {
-  const linkId = z.uuid().safeParse(c.req.param("linkId"));
-  if (!linkId.success) throw new ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
+  const linkId = resourceId("link", c.req.param("linkId"));
   const authorization = await authorizeLi1Session(c.env, sessionIdentity(c));
-  const deleted = await deleteLink(createAccountLi1Runtime(c.env), authorization, { linkId: linkId.data });
+  const deleted = await deleteLink(createAccountLi1Runtime(c.env), authorization, { linkId });
   return jsonData(c, deleted);
 });
 

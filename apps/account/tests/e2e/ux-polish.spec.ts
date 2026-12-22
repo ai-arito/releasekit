@@ -134,10 +134,7 @@ test('v2.1 UX 改修 11 項目を一括検証（公開画面・認証・オン�
   await expect(page.locator('.docs-tabs')).toBeVisible();
   await page.locator('.docs-toc-rail a[href="#section-2"]').click();
   expect(await page.evaluate(() => document.activeElement?.id)).toBe('section-2');
-  await page.goto('/tokushoho', { waitUntil: 'domcontentloaded' });
-  await expect(page.getByText('全機能無料提供中・課金なし')).toBeVisible();
-  await expect(page.locator('.docs-table--kv table[role="table"] tbody[role="rowgroup"] tr[role="row"] th[role="rowheader"]').first()).toBeVisible();
-  await expect(page.locator('.docs-table--kv td[role="cell"]').first()).toBeVisible();
+  await expect(page.locator('a[href="/tokushoho"]')).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/terms', { waitUntil: 'domcontentloaded' });
   const mobileHeights = await page.evaluate(() => {

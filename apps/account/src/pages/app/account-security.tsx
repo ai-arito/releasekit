@@ -1,7 +1,6 @@
 import { Text } from '@astryxdesign/core/Text';
 import { Surface, Tag, Input, SavingIndicator, Switch } from '@service-arito/ui';
 import { CloudCheck, Desktop, DeviceMobile, Key, LinkBreak, PencilSimple, Plus } from "@phosphor-icons/react";
-import type { PublicKeyCredentialCreationOptionsJSON } from "@simplewebauthn/server";
 import { AvatarIcon } from "@service-arito/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -10,6 +9,7 @@ import { ProviderIcon } from "../../components/provider-icon";
 import { Button, ConfirmModal, Field, FormModal, Notice, PageHeader, Section } from "../../components/ui";
 import { useAccount } from "../../context/account-context";
 import { useToast } from "../../context/toast-context";
+import { useDialogAction } from "./use-dialog-action";
 import { api, errorMessage, jsonBody } from "../../lib/api";
 import { oauthProviders, providerNames, type OAuthProviderName } from "../../lib/auth-methods";
 import { useAuthProviders } from "../../lib/auth-providers";
@@ -21,7 +21,7 @@ import type { AccountSnapshot } from "../../lib/types";
 
 const linkErrorLabels: Record<string, string> = {
   cancelled: "外部アカウントの連携がキャンセルされました。",
-  IDENTITY_ALREADY_LINKED: "この外部アカウントは、別のaritoアカウントに連携済みです。",
+  IDENTITY_ALREADY_LINKED: "この外部アカウントは、別の ReleaseKit アカウントに連携済みです。",
   PROVIDER_ALREADY_LINKED: "このサービスには、別の外部アカウントを連携済みです。解除してから連携し直してください。",
   VERIFIED_EMAIL_REQUIRED: "外部サービスで確認済みのメールアドレスが必要です。外部サービス側でメールアドレスを確認してから、もう一度お試しください。",
   AUTHENTICATION_REQUIRED: "連携を始めたときと別のアカウントでログインしています。もう一度連携してください。",
@@ -48,7 +48,7 @@ function isMobileDevice(userAgent: string): boolean {
 }
 
 export function AccountSecurityPage() {
-  const { snapshot, refresh } = useAccount();
+  const { snapshot, refresh, renamePasskey: patchPasskeyName } = useAccount();
   const [loginNotice, setLoginNotice] = useState(snapshot.user.loginNotice);
   const [noticeBusy, setNoticeBusy] = useState(false);
   useEffect(() => { setLoginNotice(snapshot.user.loginNotice); }, [snapshot.user.loginNotice]);
@@ -60,9 +60,8 @@ export function AccountSecurityPage() {
   const [passkeyToDelete, setPasskeyToDelete] = useState<AccountSnapshot["passkeys"][number] | null>(null);
   const [passkeyToRename, setPasskeyToRename] = useState<AccountSnapshot["passkeys"][number] | null>(null);
   const [renameValue, setRenameValue] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, setBusy, dialogError, setDialogError, runDialog } = useDialogAction();
   const [identityError, setIdentityError] = useState<string | null>(null);
-  const [dialogError, setDialogError] = useState<string | null>(null);
   const [revokeAllOpen, setRevokeAllOpen] = useState(false);
   const [sessionToRevoke, setSessionToRevoke] = useState<AccountSnapshot["sessions"][number] | null>(null);
   const [revokeOthersOpen, setRevokeOthersOpen] = useState(false);
@@ -122,22 +121,27 @@ export function AccountSecurityPage() {
     await refresh(); setAddOpen(false); setPasskeyName(""); showToast("パスキーを追加しました。");
   }
   async function addPasskey() {
-    setBusy(true); setDialogError(null);
-    try {
+    return runDialog(async () => {
       if (!useEmailCode) await createPasskey(await reauthenticateSensitiveAction("passkey_add"));
       else if (!emailCodeSent) { await sendPasskeyAddEmailCode(); setEmailCodeSent(true); setEmailCode(""); }
       else await createPasskey(await verifyPasskeyAddEmailCode(emailCode));
-    } catch (caught) { setDialogError(passkeyErrorMessage(caught)); } finally { setBusy(false); }
+    }, passkeyErrorMessage);
   }
   async function resendEmailCode() {
-    setBusy(true); setDialogError(null);
-    try { await sendPasskeyAddEmailCode(); setEmailCode(""); showToast("確認コードを送り直しました。", "info"); }
-    catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+    return runDialog(async () => {
+      await sendPasskeyAddEmailCode();
+      setEmailCode("");
+      showToast("確認コードを送り直しました。", "info");
+    });
   }
   async function removePasskey(id: string) {
-    setBusy(true); setDialogError(null);
-    try { const authorization = await reauthenticateSensitiveAction("passkey_delete"); await api(`/account/me/passkeys/${encodeURIComponent(id)}`, { method: "DELETE", ...jsonBody({ authorization }) }); await refresh(); setPasskeyToDelete(null); showToast("パスキーを削除しました。"); }
-    catch (caught) { setDialogError(passkeyErrorMessage(caught)); } finally { setBusy(false); }
+    return runDialog(async () => {
+      const authorization = await reauthenticateSensitiveAction("passkey_delete");
+      await api(`/account/me/passkeys/${encodeURIComponent(id)}`, { method: "DELETE", ...jsonBody({ authorization }) });
+      await refresh();
+      setPasskeyToDelete(null);
+      showToast("パスキーを削除しました。");
+    }, passkeyErrorMessage);
   }
   function openRename(passkey: AccountSnapshot["passkeys"][number]) {
     setDialogError(null); setRenameValue(passkey.name); setPasskeyToRename(passkey);
@@ -146,16 +150,20 @@ export function AccountSecurityPage() {
     if (!passkeyToRename) return;
     const name = renameValue.trim();
     if (name === "") { setDialogError("パスキー名を入力してください。"); return; }
-    setBusy(true); setDialogError(null);
-    try {
+    return runDialog(async () => {
       await api(`/account/me/passkeys/${encodeURIComponent(passkeyToRename.id)}`, { method: "PATCH", ...jsonBody({ name }) });
-      await refresh(); setPasskeyToRename(null); showToast("パスキーの名前を変更しました。");
-    } catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+      patchPasskeyName(passkeyToRename.id, name);
+      void refresh(); setPasskeyToRename(null); showToast("パスキーの名前を変更しました。");
+    });
   }
   async function unlink(provider: OAuthProviderName) {
-    setBusy(true); setDialogError(null);
-    try { const authorization = await reauthenticateSensitiveAction("identity_unlink"); await api(`/account/me/identities/${provider}`, { method: "DELETE", ...jsonBody({ authorization }) }); await refresh(); setUnlinkTarget(null); showToast("連携を解除しました。"); }
-    catch (caught) { setDialogError(passkeyErrorMessage(caught)); } finally { setBusy(false); }
+    return runDialog(async () => {
+      const authorization = await reauthenticateSensitiveAction("identity_unlink");
+      await api(`/account/me/identities/${provider}`, { method: "DELETE", ...jsonBody({ authorization }) });
+      await refresh();
+      setUnlinkTarget(null);
+      showToast("連携を解除しました。");
+    }, passkeyErrorMessage);
   }
   async function link(provider: OAuthProviderName) {
     setBusy(true); setIdentityError(null);
@@ -169,23 +177,28 @@ export function AccountSecurityPage() {
     } catch (caught) { setIdentityError(passkeyErrorMessage(caught)); setBusy(false); }
   }
   async function revokeSession(id: string) {
-    setBusy(true); setDialogError(null);
-    try { await api(`/account/me/sessions/${id}`, { method: "DELETE" }); await refresh(); setSessionToRevoke(null); showToast("ログアウトしました。"); }
-    catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+    return runDialog(async () => {
+      await api(`/account/me/sessions/${id}`, { method: "DELETE" });
+      await refresh();
+      setSessionToRevoke(null);
+      showToast("ログアウトしました。");
+    });
   }
   async function revokeOthers() {
-    setBusy(true); setDialogError(null);
-    try { await api("/account/me/sessions/revoke-others", { method: "POST" }); await refresh(); setRevokeOthersOpen(false); showToast("ほかの端末をログアウトしました。"); }
-    catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+    return runDialog(async () => {
+      await api("/account/me/sessions/revoke-others", { method: "POST" });
+      await refresh();
+      setRevokeOthersOpen(false);
+      showToast("ほかの端末をログアウトしました。");
+    });
   }
   const otherSessionCount = snapshot.sessions.filter((session) => !session.current).length;
   async function revokeAll() {
-    setBusy(true); setDialogError(null);
-    try {
+    return runDialog(async () => {
       await api("/account/me/revoke-all-access", { method: "POST" });
       applyTheme("system");
       showToast("すべての端末からログアウトし、アプリへの許可を取り消しました。"); navigate("/login", { replace: true });
-    } catch (caught) { setDialogError(errorMessage(caught)); } finally { setBusy(false); }
+    });
   }
   async function changeLoginNotice(next: boolean) {
     const previous = loginNotice;

@@ -30,20 +30,16 @@ function readTheme(): ThemeMode {
  */
 function useQuietButtonLiveRegions() {
   useEffect(() => {
-    const quiet = () => {
-      for (const region of document.querySelectorAll<HTMLElement>('button [role="status"][aria-live="polite"], a [role="status"][aria-live="polite"]')) {
-        region.setAttribute("aria-live", "off");
+    const selector = 'button [role="status"][aria-live="polite"], a [role="status"][aria-live="polite"]';
+    function quiet(root: Element) {
+      if (root.matches(selector)) root.setAttribute("aria-live", "off");
+      for (const region of root.querySelectorAll(selector)) region.setAttribute("aria-live", "off");
+    }
+    quiet(document.body);
+    const observer = new MutationObserver(records => {
+      for (const record of records) {
+        for (const node of record.addedNodes) if (node instanceof Element) quiet(node);
       }
-    };
-    quiet();
-    let queued = false;
-    const observer = new MutationObserver(() => {
-      if (queued) return;
-      queued = true;
-      requestAnimationFrame(() => {
-        queued = false;
-        quiet();
-      });
     });
     observer.observe(document.body, { childList: true, subtree: true });
     return () => observer.disconnect();

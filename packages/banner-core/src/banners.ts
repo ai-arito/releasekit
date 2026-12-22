@@ -1,3 +1,4 @@
+import { blockedDestinationHost } from "../../li1-core/src/destination-host";
 import {
   BANNER_NAME_MAX_LENGTH,
   IMAGE_CONTENT_TYPES as IMAGE_CONTENT_TYPE_MAP,
@@ -20,6 +21,7 @@ import type {
   BannerCacheFlushOptions,
   BannerPermission,
   BannerRuntime,
+  ResolvedPublicWork,
 } from "./runtime";
 
 const IMAGE_CONTENT_TYPES = new Set(Object.keys(IMAGE_CONTENT_TYPE_MAP));
@@ -81,17 +83,7 @@ export type BannerVariantInput =
       media?: BannerMediaInput;
     };
 
-export type BannerVariantUpdateInput =
-  | {
-      locale: string;
-      useDefaultContent: true;
-    }
-  | {
-      locale: string;
-      useDefaultContent: false;
-      destinationUrl: string;
-      media?: BannerMediaInput;
-    };
+export type BannerVariantUpdateInput = BannerVariantInput;
 
 export type ManagedBannerVariant = {
   locale: string;
@@ -168,7 +160,6 @@ function recordedLi1Link(row: Li1LinkRow): RecordedLi1Link {
 const BANNER_COLUMNS = `id, scope, circle_id, work_id, name, paused, priority, starts_at, ends_at, excluded_work_ids_json,
   created_by_user_id, created_at, updated_at`;
 
-export { BANNER_NAME_MAX_LENGTH };
 const VARIANT_COLUMNS = `banner_id, locale, use_default_content, destination_url, media_key, media_type, content_type,
   file_name, byte_size, created_at, updated_at`;
 
@@ -233,6 +224,9 @@ export function normalizeDestinationUrl(value: string): string {
   }
   if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || !parsed.hostname) {
     throw new BannerApiError(422, "INVALID_DESTINATION_URL", "httpまたはhttpsのURLを入力してください。");
+  }
+  if (blockedDestinationHost(parsed)) {
+    throw new BannerApiError(422, "INVALID_DESTINATION_URL", "公開されたURLを入力してください。");
   }
   if (parsed.toString().length > 2_048) {
     throw new BannerApiError(422, "DESTINATION_URL_TOO_LONG", "遷移先URLが長すぎます。");
@@ -341,18 +335,25 @@ function detectMediaContentType(bytes: Uint8Array): string | null {
   return isoBmffContentType(bytes);
 }
 
+function normalizeFileName(raw: string): string {
+  const name = raw.split(/[\\/]/u).filter(Boolean).at(-1)?.replace(/[\u0000-\u001f\u007f]/gu, "").trim();
+  if (!name || name === "." || name.includes("..") || name.length > 255) {
+    throw new BannerApiError(422, "INVALID_FILE_NAME", "ファイル名を確認してください。");
+  }
+  return name;
+}
+
 function validateMedia(
   runtime: BannerRuntime,
   media: BannerMediaInput,
-): { mediaType: "image" | "video"; contentType: string } {
+): { mediaType: "image" | "video"; contentType: string; fileName: string } {
   if (media.bytes.byteLength === 0) throw new BannerApiError(422, "EMPTY_MEDIA", "画像または動画を選択してください。");
   const maxBytes = runtime.maxMediaBytes;
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error("MAX_MEDIA_BYTES must be a positive integer.");
   if (media.bytes.byteLength > maxBytes) {
     throw new BannerApiError(413, "MEDIA_TOO_LARGE", `画像または動画は${Math.floor(maxBytes / 1024 / 1024)}MB以下にしてください。`);
   }
-  const fileName = media.fileName.trim();
-  if (!fileName || fileName.length > 255) throw new BannerApiError(422, "INVALID_FILE_NAME", "ファイル名を確認してください。");
+  const fileName = normalizeFileName(media.fileName);
   const declared = media.contentType.toLowerCase();
   const mediaType = mediaTypeFor(declared);
   const detected = detectMediaContentType(media.bytes);
@@ -365,7 +366,7 @@ function validateMedia(
       detectedContentType: detected,
     });
   }
-  return { mediaType, contentType: detected };
+  return { mediaType, contentType: detected, fileName };
 }
 
 export function circleForPermission(
@@ -531,6 +532,14 @@ export async function listCircles(
 // UUID arrays stay below D1's per-value limit while using one bind parameter.
 const ID_BATCH_SIZE = 10_000;
 
+function nestedMap<T>(map: Map<string, Map<string, T>>, key: string) {
+  const existing = map.get(key);
+  if (existing) return existing;
+  const nested = new Map<string, T>();
+  map.set(key, nested);
+  return nested;
+}
+
 export async function listWorks(
   runtime: BannerRuntime,
   authorization: BannerAuthorizationContext,
@@ -558,24 +567,11 @@ export async function listWorks(
     ]);
     if (!guidanceResult || !linkResult) throw new Error("D1 listWorks batch did not return every statement result.");
     for (const row of guidanceResult.results as WorkMediaGuidanceRow[]) {
-      let workGuidance = guidanceByCircle.get(row.circle_id);
-      if (!workGuidance) {
-        workGuidance = new Map();
-        guidanceByCircle.set(row.circle_id, workGuidance);
-      }
+      const workGuidance = nestedMap(guidanceByCircle, row.circle_id);
       if (!workGuidance.has(row.work_id)) workGuidance.set(row.work_id, row);
     }
     for (const row of linkResult.results as Li1LinkRow[]) {
-      let circleLinks = linksByCircle.get(row.circle_id);
-      if (!circleLinks) {
-        circleLinks = new Map();
-        linksByCircle.set(row.circle_id, circleLinks);
-      }
-      let workLinks = circleLinks.get(row.work_id);
-      if (!workLinks) {
-        workLinks = new Map();
-        circleLinks.set(row.work_id, workLinks);
-      }
+      const workLinks = nestedMap(nestedMap(linksByCircle, row.circle_id), row.work_id);
       if (!workLinks.has(row.locale)) workLinks.set(row.locale, row);
     }
   }
@@ -693,8 +689,19 @@ export async function publicWorkLinkTarget(
 async function managedBanners(
   runtime: BannerRuntime,
   authorization: BannerAuthorizationContext,
-  rows: BannerRow[],
+  condition: string,
+  ...keys: string[]
 ): Promise<ManagedBanner[]> {
+  const [banners, details] = await runtime.db.batch<BannerRow | BannerVariantRow>([
+    runtime.db.prepare(
+      `SELECT ${BANNER_COLUMNS} FROM banners WHERE ${condition} ORDER BY priority, created_at DESC, id DESC`,
+    ).bind(...keys),
+    runtime.db.prepare(
+      `SELECT ${VARIANT_COLUMNS} FROM banner_variants WHERE banner_id IN (SELECT id FROM banners WHERE ${condition})`,
+    ).bind(...keys),
+  ]);
+  if (!banners || !details) throw new Error("Missing banner list batch results.");
+  const rows = banners.results.filter((row): row is BannerRow => "id" in row);
   if (rows.length === 0) return [];
   const works = new Map<string, WorkTarget>();
   if (rows.some((row) => row.scope === "work")) {
@@ -706,17 +713,11 @@ async function managedBanners(
   }
   const targets = rows.map((row) => bannerTarget(authorization, row, "banner.view", works));
   const variants = new Map<string, BannerVariantRow[]>();
-  for (let offset = 0; offset < rows.length; offset += ID_BATCH_SIZE) {
-    const ids = rows.slice(offset, offset + ID_BATCH_SIZE).map((row) => row.id);
-    const page = await runtime.db.prepare(
-      `SELECT ${VARIANT_COLUMNS} FROM banner_variants
-       WHERE banner_id IN (SELECT value FROM json_each(?))`,
-    ).bind(JSON.stringify(ids)).all<BannerVariantRow>();
-    for (const variant of page.results) {
-      const group = variants.get(variant.banner_id);
-      if (group) group.push(variant);
-      else variants.set(variant.banner_id, [variant]);
-    }
+  for (const variant of details.results) {
+    if (!("banner_id" in variant)) continue;
+    const group = variants.get(variant.banner_id);
+    if (group) group.push(variant);
+    else variants.set(variant.banner_id, [variant]);
   }
   return rows.map((row, index) => managedBanner(runtime, row, variants.get(row.id) ?? [], targets[index]!));
 }
@@ -728,24 +729,24 @@ export async function listBanners(
 ): Promise<ManagedBanner[]> {
   if (workId) return listWorkBanners(runtime, authorization, workId);
   const viewableCircles = authorization.circles.filter((circle) => circle.permissions.includes("banner.view"));
-  const circleIds = viewableCircles.map((circle) => circle.id);
-  if (circleIds.length === 0) return [];
-  const circleScopeAllowedIds = new Set(
-    viewableCircles.filter((circle) => circle.workScoped !== true).map((circle) => circle.id),
+  if (!viewableCircles.length) return [];
+  const circleIds = viewableCircles
+    .filter(circle => !circle.workScoped)
+    .map(circle => circle.id);
+  const workKeys = viewableCircles.flatMap(circle =>
+    circle.works.map(work => [circle.id, work.id]),
   );
-  const allowedWorkKeys = new Set(
-    viewableCircles.flatMap((circle) => circle.works.map((work) => `${circle.id}:${work.id}`)),
+
+  return managedBanners(
+    runtime,
+    authorization,
+    `(scope = 'circle' AND circle_id IN (SELECT value FROM json_each(?)))
+      OR (scope = 'work' AND (circle_id, work_id) IN (
+        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+      ))`,
+    JSON.stringify(circleIds),
+    JSON.stringify(workKeys),
   );
-  const placeholders = circleIds.map(() => "?").join(", ");
-  const rows = await runtime.db.prepare(
-    `SELECT ${BANNER_COLUMNS}
-     FROM banners WHERE circle_id IN (${placeholders})
-     ORDER BY priority, created_at DESC, id DESC`,
-  ).bind(...circleIds).all<BannerRow>();
-  return managedBanners(runtime, authorization, rows.results.filter(
-    (row) => (row.scope === "circle" && circleScopeAllowedIds.has(row.circle_id))
-      || (row.scope === "work" && row.work_id !== null && allowedWorkKeys.has(`${row.circle_id}:${row.work_id}`)),
-  ));
 }
 
 export async function listWorkBanners(
@@ -754,12 +755,7 @@ export async function listWorkBanners(
   workId: string,
 ): Promise<ManagedBanner[]> {
   circleAndWork(authorization, workId, "banner.view");
-  const rows = await runtime.db.prepare(
-    `SELECT ${BANNER_COLUMNS}
-     FROM banners WHERE scope = 'work' AND work_id = ?
-     ORDER BY priority, created_at DESC, id DESC`,
-  ).bind(workId).all<BannerRow>();
-  return managedBanners(runtime, authorization, rows.results);
+  return managedBanners(runtime, authorization, "scope = 'work' AND work_id = ?", workId);
 }
 
 export async function listCircleBanners(
@@ -768,12 +764,7 @@ export async function listCircleBanners(
   circleId: string,
 ): Promise<ManagedBanner[]> {
   circleScopeForPermission(authorization, circleId, "banner.view");
-  const rows = await runtime.db.prepare(
-    `SELECT ${BANNER_COLUMNS}
-     FROM banners WHERE scope = 'circle' AND circle_id = ?
-     ORDER BY priority, created_at DESC, id DESC`,
-  ).bind(circleId).all<BannerRow>();
-  return managedBanners(runtime, authorization, rows.results);
+  return managedBanners(runtime, authorization, "scope = 'circle' AND circle_id = ?", circleId);
 }
 
 function assertAllowedLocales(
@@ -823,7 +814,7 @@ function defaultLocaleForLinkedVariants<T extends { locale: string; useDefaultCo
       { locale: defaultLocale },
     );
   }
-  if (linked.length > 0 && !variants.some((variant) => variant.locale === defaultLocale)) {
+  if (!variants.some((variant) => variant.locale === defaultLocale)) {
     throw new BannerApiError(
       422,
       "DEFAULT_LANGUAGE_VARIANT_REQUIRED",
@@ -959,6 +950,168 @@ async function duplicationSource(
   return bannerVariantRows(runtime, source.id);
 }
 
+function variantPlan({ circle, work }: ReturnType<typeof bannerTarget>, input: BannerVariantInput[]) {
+  const variants = ensureUniqueVariants(input);
+  const languages = assertAllowedLocales(
+    work ? workLanguageSettings(work) : circleLanguageSettings(circle),
+    variants.map(variant => variant.locale),
+  );
+  return {
+    defaultLocale: defaultLocaleForLinkedVariants(variants, languages),
+    primary: variants.filter(variant => !variant.useDefaultContent),
+    linked: variants.filter(variant => variant.useDefaultContent),
+  };
+}
+
+function requireMedia(row: BannerVariantRow | undefined, locale: string): BannerVariantRow {
+  if (!row) {
+    throw new BannerApiError(422, "MEDIA_REQUIRED", `${locale}の画像または動画を選択してください。`, { locale });
+  }
+  return row;
+}
+
+async function assertStorageAvailable(runtime: BannerRuntime, circleId: string, bytes: number, released: Set<string>) {
+  await assertCircleStorageAvailable(runtime, circleId, bytes, released);
+  await assertGlobalStorageAvailable(runtime, bytes);
+}
+
+function checkVersion(runtime: BannerRuntime, row: BannerRow) {
+  return runtime.db.prepare(
+    "INSERT INTO banner_mutation_checks (valid) SELECT EXISTS(SELECT 1 FROM banners WHERE id = ? AND updated_at = ?)",
+  ).bind(row.id, row.updated_at);
+}
+
+async function prepareVariants(
+  runtime: BannerRuntime,
+  row: BannerRow,
+  plan: ReturnType<typeof variantPlan>,
+  existing: BannerVariantRow[],
+  copies: Map<string, BannerVariantRow> | null,
+  uploadedKeys: string[],
+) {
+  const previous = new Map(existing.map(variant => [variant.locale, variant]));
+  const path = row.scope === "circle" ? `circles/${row.circle_id}` : `works/${row.work_id}`;
+  const planned = plan.primary.map(({ locale, destinationUrl, media }) => {
+    const url = normalizeDestinationUrl(destinationUrl);
+    if (!media) return { locale, url, source: requireMedia((copies ?? previous).get(locale), locale) };
+    const { contentType, mediaType, fileName } = validateMedia(runtime, media);
+    const details = {
+      content_type: contentType,
+      media_type: mediaType,
+      file_name: fileName,
+      byte_size: media.bytes.byteLength,
+    };
+    return { locale, url, details, bytes: media.bytes };
+  });
+  let uploadedBytes = 0;
+  const settled = await Promise.allSettled(planned.map(async (item): Promise<BannerVariantRow> => {
+    const { locale, url, source } = item;
+    if (source && !copies) {
+      const candidate: BannerVariantRow = { ...source, use_default_content: 0, destination_url: url };
+      if (!hasSameVariantContent(source, candidate)) candidate.updated_at = row.updated_at;
+      return candidate;
+    }
+    const key = `banners/${path}/${row.id}/${locale}/${crypto.randomUUID()}`;
+    let bytes: Uint8Array | ArrayBuffer;
+    if (source) {
+      const object = await runtime.media.get(source.media_key);
+      if (!object) {
+        throw new BannerApiError(409, "SOURCE_MEDIA_NOT_FOUND", "複製元の画像または動画が見つかりません。ファイルを選び直してください。", { locale });
+      }
+      bytes = await object.arrayBuffer();
+    } else {
+      bytes = item.bytes;
+    }
+    const details = item.source ?? item.details;
+    await runtime.media.put(key, bytes, { httpMetadata: { contentType: details.content_type } });
+    uploadedKeys.push(key);
+    uploadedBytes += details.byte_size;
+    return {
+      banner_id: row.id,
+      locale,
+      use_default_content: 0,
+      destination_url: url,
+      media_key: key,
+      media_type: details.media_type,
+      content_type: details.content_type,
+      file_name: details.file_name,
+      byte_size: details.byte_size,
+      created_at: previous.get(locale)?.created_at ?? row.updated_at,
+      updated_at: row.updated_at,
+    };
+  }));
+  const variants = settled.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+  const primary = variants.find(variant => variant.locale === plan.defaultLocale);
+  for (const { locale } of plan.linked) {
+    if (!primary) throw new Error("Linked banner variant requires a default variant.");
+    const old = previous.get(locale);
+    const linked: BannerVariantRow = {
+      ...primary, locale, use_default_content: 1,
+      created_at: old?.created_at ?? row.updated_at,
+      updated_at: row.updated_at,
+    };
+    if (old && hasSameVariantContent(old, linked)) linked.updated_at = old.updated_at;
+    variants.push(linked);
+  }
+  return { variants, uploadedBytes };
+}
+
+async function saveBanner(
+  runtime: BannerRuntime,
+  authorization: BannerAuthorizationContext,
+  row: BannerRow,
+  statements: D1PreparedStatement[],
+  existing: BannerVariantRow[],
+  plan: ReturnType<typeof variantPlan> | null,
+  copies: Map<string, BannerVariantRow> | null,
+  options?: BannerCacheFlushOptions,
+) {
+  const uploadedKeys: string[] = [];
+  let variants = existing;
+  const tags = () => bannerCacheTags({ id: row.id, circleId: row.circle_id, workId: row.work_id });
+  const createTags = copies ? tags() : null;
+  try {
+    if (plan) {
+      const prepared = await prepareVariants(runtime, row, plan, existing, copies, uploadedKeys);
+      variants = prepared.variants;
+      for (const variant of variants) {
+        statements.push(runtime.db.prepare(
+          `INSERT INTO banner_variants (${VARIANT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          variant.banner_id, variant.locale, variant.use_default_content, variant.destination_url,
+          variant.media_key, variant.media_type, variant.content_type, variant.file_name,
+          variant.byte_size, variant.created_at, variant.updated_at,
+        ));
+      }
+      const retained = new Set(variants.map(variant => variant.media_key));
+      const sizes = new Map(existing.map(variant => [variant.media_key, variant.byte_size]));
+      for (const [key, size] of sizes) {
+        if (!retained.has(key)) statements.push(runtime.db.prepare(
+          `INSERT INTO media_deletions (media_key, byte_size) VALUES (?, ?)
+           ON CONFLICT(media_key) DO UPDATE SET byte_size = MAX(media_deletions.byte_size, excluded.byte_size)`,
+        ).bind(key, size));
+      }
+      if (copies || uploadedKeys.length) statements.push(circleStorageCheckStatement(runtime, row.circle_id));
+      if (prepared.uploadedBytes > 0) {
+        statements.push(globalStorageCheckStatement(runtime, prepared.uploadedBytes));
+        statements.push(incrementGlobalMediaUsageStatement(runtime, prepared.uploadedBytes));
+      }
+    }
+    statements.push(runtime.db.prepare("DELETE FROM banner_mutation_checks"));
+    statements.push(queuePurge(runtime.db, createTags ?? tags()));
+    await runtime.db.batch(statements);
+  } catch (error) {
+    if (uploadedKeys.length > 0) await runtime.media.delete(uploadedKeys);
+    if (String(error).includes("BANNER_CONFLICT")) throw bannerConflict();
+    throw error;
+  }
+  runtime.flushPublicCachePurges(options);
+  return managedBanner(runtime, row, variants, bannerTarget(authorization, row, "banner.view"));
+}
+
 async function createBanner(
   runtime: BannerRuntime,
   authorization: BannerAuthorizationContext,
@@ -973,14 +1126,7 @@ async function createBanner(
   const display = normalizeDisplay(input);
   const name = normalizeBannerName(input.name ?? null);
   const excludedWorkIds = excludedWorks(target.scope, targetContext.circle, input.excludedWorkIds ?? []);
-  const variants = ensureUniqueVariants(input.variants);
-  const languages = assertAllowedLocales(
-    targetContext.work
-      ? workLanguageSettings(targetContext.work)
-      : circleLanguageSettings(targetContext.circle),
-    variants.map((variant) => variant.locale),
-  );
-  const defaultLocale = defaultLocaleForLinkedVariants(variants, languages);
+  const plan = variantPlan(targetContext, input.variants);
   const sourceVariants = input.sourceBannerId === undefined
     ? null
     : await duplicationSource(runtime, authorization, {
@@ -988,169 +1134,15 @@ async function createBanner(
       circleId: targetContext.circle.id,
       workId: targetContext.work?.id ?? null,
     }, input.sourceBannerId);
-  const copiedFrom = new Map<string, BannerVariantRow>();
-  for (const variant of variants) {
-    if (variant.useDefaultContent || variant.media) continue;
-    const source = sourceVariants?.find((item) => item.locale === variant.locale);
-    if (!source) {
-      throw new BannerApiError(422, "MEDIA_REQUIRED", `${variant.locale}の画像または動画を選択してください。`, {
-        locale: variant.locale,
-      });
-    }
-    copiedFrom.set(variant.locale, source);
+  const copiedFrom = new Map(sourceVariants?.map(variant => [variant.locale, variant]));
+  let plannedUploadBytes = 0;
+  for (const variant of plan.primary) {
+    if (variant.media) plannedUploadBytes += variant.media.bytes.byteLength;
+    else plannedUploadBytes += requireMedia(copiedFrom.get(variant.locale), variant.locale).byte_size;
   }
-  const plannedUploadBytes = variants.reduce((total, variant) => {
-    if (variant.useDefaultContent) return total;
-    return total + (variant.media ? variant.media.bytes.byteLength : copiedFrom.get(variant.locale)?.byte_size ?? 0);
-  }, 0);
-  await assertCircleStorageAvailable(
-    runtime,
-    targetContext.circle.id,
-    plannedUploadBytes,
-    new Set(),
-  );
-  await assertGlobalStorageAvailable(runtime, plannedUploadBytes);
+  await assertStorageAvailable(runtime, targetContext.circle.id, plannedUploadBytes, new Set());
   const id = crypto.randomUUID();
   const current = now();
-  const targetPath = target.scope === "circle"
-    ? `circles/${targetContext.circle.id}`
-    : `works/${target.workId}`;
-  const uploadedKeys: string[] = [];
-  const variantRows: BannerVariantRow[] = [];
-  const purgeTags = bannerCacheTags({
-    id,
-    circleId: targetContext.circle.id,
-    workId: targetContext.work?.id ?? null,
-  });
-  try {
-    const primaryVariants = variants.filter((variant) => !variant.useDefaultContent);
-    const planned = primaryVariants.map((variant) => {
-      const destinationUrl = normalizeDestinationUrl(variant.destinationUrl);
-      const mediaKey = `banners/${targetPath}/${id}/${variant.locale}/${crypto.randomUUID()}`;
-      if (variant.media) {
-        const validated = validateMedia(runtime, variant.media);
-        return { variant, destinationUrl, mediaKey, validated, source: null };
-      }
-      const source = copiedFrom.get(variant.locale);
-      if (!source) throw new Error("Copied banner variant requires a source variant.");
-      return { variant, destinationUrl, mediaKey, validated: null, source };
-    });
-    const settledRows = await Promise.allSettled(planned.map(async (item): Promise<BannerVariantRow> => {
-      if (item.variant.media && item.validated) {
-        await runtime.media.put(item.mediaKey, item.variant.media.bytes, {
-          httpMetadata: { contentType: item.validated.contentType },
-        });
-        uploadedKeys.push(item.mediaKey);
-        return {
-          banner_id: id,
-          locale: item.variant.locale,
-          use_default_content: 0,
-          destination_url: item.destinationUrl,
-          media_key: item.mediaKey,
-          media_type: item.validated.mediaType,
-          content_type: item.validated.contentType,
-          file_name: item.variant.media.fileName.trim(),
-          byte_size: item.variant.media.bytes.byteLength,
-          created_at: current,
-          updated_at: current,
-        };
-      }
-      const source = item.source!;
-      const object = await runtime.media.get(source.media_key);
-      if (!object) {
-        throw new BannerApiError(409, "SOURCE_MEDIA_NOT_FOUND", "複製元の画像または動画が見つかりません。ファイルを選び直してください。", {
-          locale: item.variant.locale,
-        });
-      }
-      await runtime.media.put(item.mediaKey, await object.arrayBuffer(), {
-        httpMetadata: { contentType: source.content_type },
-      });
-      uploadedKeys.push(item.mediaKey);
-      return {
-        banner_id: id,
-        locale: item.variant.locale,
-        use_default_content: 0,
-        destination_url: item.destinationUrl,
-        media_key: item.mediaKey,
-        media_type: source.media_type,
-        content_type: source.content_type,
-        file_name: source.file_name,
-        byte_size: source.byte_size,
-        created_at: current,
-        updated_at: current,
-      };
-    }));
-    const firstRejected = settledRows.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    if (firstRejected) throw firstRejected.reason;
-    const uploadedRows = settledRows.map((result) => (result as PromiseFulfilledResult<BannerVariantRow>).value);
-    variantRows.push(...uploadedRows);
-    const defaultVariant = defaultLocale
-      ? variantRows.find((variant) => variant.locale === defaultLocale)
-      : undefined;
-    for (const variant of variants) {
-      if (!variant.useDefaultContent) continue;
-      if (!defaultVariant) throw new Error("Linked banner variant requires a default variant.");
-      variantRows.push({
-        ...defaultVariant,
-        locale: variant.locale,
-        use_default_content: 1,
-        created_at: current,
-        updated_at: current,
-      });
-    }
-    const uploadedBytes = uploadedRows.reduce((total, row) => total + row.byte_size, 0);
-    await runtime.db.batch([
-      runtime.db.prepare(
-        `INSERT INTO banners
-          (id, scope, circle_id, work_id, name, paused, priority, starts_at, ends_at,
-           created_by_user_id, created_at, updated_at, excluded_work_ids_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        id,
-        target.scope,
-        targetContext.circle.id,
-        targetContext.work?.id ?? null,
-        name,
-        input.paused ? 1 : 0,
-        display.priority,
-        display.startsAt,
-        display.endsAt,
-        authorization.account.id,
-        current,
-        current,
-        JSON.stringify(excludedWorkIds),
-      ),
-      ...variantRows.map((variant) => runtime.db.prepare(
-        `INSERT INTO banner_variants
-          (banner_id, locale, use_default_content, destination_url, media_key, media_type,
-           content_type, file_name, byte_size, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        variant.banner_id,
-        variant.locale,
-        variant.use_default_content,
-        variant.destination_url,
-        variant.media_key,
-        variant.media_type,
-        variant.content_type,
-        variant.file_name,
-        variant.byte_size,
-        variant.created_at,
-        variant.updated_at,
-      )),
-      circleStorageCheckStatement(runtime, targetContext.circle.id),
-      ...(uploadedBytes > 0
-        ? [globalStorageCheckStatement(runtime, uploadedBytes), incrementGlobalMediaUsageStatement(runtime, uploadedBytes)]
-        : []),
-      runtime.db.prepare("DELETE FROM banner_mutation_checks"),
-      queuePurge(runtime.db, purgeTags),
-    ]);
-  } catch (error) {
-    if (uploadedKeys.length > 0) await runtime.media.delete(uploadedKeys);
-    if (String(error).includes("BANNER_CONFLICT")) throw bannerConflict();
-    throw error;
-  }
-  runtime.flushPublicCachePurges(options);
   const row: BannerRow = {
     id,
     scope: target.scope,
@@ -1166,7 +1158,17 @@ async function createBanner(
     created_at: current,
     updated_at: current,
   };
-  return managedBanner(runtime, row, variantRows, bannerTarget(authorization, row, "banner.view"));
+  const change = runtime.db.prepare(
+    `INSERT INTO banners
+      (id, scope, circle_id, work_id, name, paused, priority, starts_at, ends_at,
+       created_by_user_id, created_at, updated_at, excluded_work_ids_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    row.id, row.scope, row.circle_id, row.work_id, row.name, row.paused,
+    row.priority, row.starts_at, row.ends_at, row.created_by_user_id,
+    row.created_at, row.updated_at, row.excluded_work_ids_json,
+  );
+  return saveBanner(runtime, authorization, row, [change], [], plan, copiedFrom, options);
 }
 
 export function createWorkBanner(
@@ -1258,173 +1260,14 @@ export async function updateBanner(
     : JSON.stringify(excludedWorks(existing.scope, targetContext.circle, input.excludedWorkIds));
   const updatedAt = Math.max(now(), existing.updated_at + 1);
   const existingVariants = await bannerVariantRows(runtime, existing.id);
-  let nextVariants = existingVariants;
-  const uploadedKeys: string[] = [];
-  let uploadedBytes = 0;
-  if (input.variants !== undefined) {
-    const variants = ensureUniqueVariants(input.variants);
-    const languages = assertAllowedLocales(
-      targetContext.work
-        ? workLanguageSettings(targetContext.work)
-        : circleLanguageSettings(targetContext.circle),
-      variants.map((variant) => variant.locale),
-    );
-    const defaultLocale = defaultLocaleForLinkedVariants(variants, languages);
-    const existingByLocale = new Map(existingVariants.map((variant) => [variant.locale, variant]));
-    const retainedMediaKeys = new Set(variants.flatMap((variant) => {
-      if (variant.useDefaultContent || variant.media) return [];
-      const previous = existingByLocale.get(variant.locale);
-      return previous ? [previous.media_key] : [];
-    }));
-    const plannedUploadBytes = variants.reduce((total, variant) => (
-      total + (!variant.useDefaultContent && variant.media ? variant.media.bytes.byteLength : 0)
-    ), 0);
-    await assertCircleStorageAvailable(
-      runtime,
-      existing.circle_id,
-      plannedUploadBytes,
-      new Set(existingVariants.map((variant) => variant.media_key).filter((key) => !retainedMediaKeys.has(key))),
-    );
-    await assertGlobalStorageAvailable(runtime, plannedUploadBytes);
-    const targetPath = existing.scope === "circle"
-      ? `circles/${existing.circle_id}`
-      : `works/${existing.work_id}`;
-    const prepared: BannerVariantRow[] = [];
-    try {
-      const primaryVariants = variants.filter((variant) => !variant.useDefaultContent);
-      const planned = primaryVariants.map((variant) => {
-        const previous = existingByLocale.get(variant.locale);
-        const destinationUrl = normalizeDestinationUrl(variant.destinationUrl);
-        if (!previous && !variant.media) {
-          throw new BannerApiError(422, "MEDIA_REQUIRED", `${variant.locale}の画像または動画を選択してください。`, {
-            locale: variant.locale,
-          });
-        }
-        const validated = variant.media ? validateMedia(runtime, variant.media) : null;
-        return { variant, previous, destinationUrl, validated };
-      });
-      const settledPrimary = await Promise.allSettled(planned.map(async (item): Promise<BannerVariantRow> => {
-        if (item.variant.media && item.validated) {
-          const mediaKey = `banners/${targetPath}/${existing.id}/${item.variant.locale}/${crypto.randomUUID()}`;
-          await runtime.media.put(mediaKey, item.variant.media.bytes, {
-            httpMetadata: { contentType: item.validated.contentType },
-          });
-          uploadedKeys.push(mediaKey);
-          uploadedBytes += item.variant.media.bytes.byteLength;
-          return {
-            banner_id: existing.id,
-            locale: item.variant.locale,
-            use_default_content: 0,
-            destination_url: item.destinationUrl,
-            media_key: mediaKey,
-            media_type: item.validated.mediaType,
-            content_type: item.validated.contentType,
-            file_name: item.variant.media.fileName.trim(),
-            byte_size: item.variant.media.bytes.byteLength,
-            created_at: item.previous?.created_at ?? updatedAt,
-            updated_at: updatedAt,
-          };
-        }
-        const previous = item.previous!;
-        const candidate: BannerVariantRow = {
-          ...previous,
-          use_default_content: 0,
-          destination_url: item.destinationUrl,
-          updated_at: updatedAt,
-        };
-        if (hasSameVariantContent(previous, candidate)) candidate.updated_at = previous.updated_at;
-        return candidate;
-      }));
-      const firstRejected = settledPrimary.find((result): result is PromiseRejectedResult => result.status === "rejected");
-      if (firstRejected) throw firstRejected.reason;
-      const resolvedPrimary = settledPrimary.map((result) => (result as PromiseFulfilledResult<BannerVariantRow>).value);
-      prepared.push(...resolvedPrimary);
-      const defaultVariant = defaultLocale
-        ? prepared.find((variant) => variant.locale === defaultLocale)
-        : undefined;
-      for (const variant of variants) {
-        if (!variant.useDefaultContent) continue;
-        if (!defaultVariant) throw new Error("Linked banner variant requires a default variant.");
-        const previous = existingByLocale.get(variant.locale);
-        const candidate: BannerVariantRow = {
-          ...defaultVariant,
-          locale: variant.locale,
-          use_default_content: 1,
-          created_at: previous?.created_at ?? updatedAt,
-          updated_at: updatedAt,
-        };
-        if (previous && hasSameVariantContent(previous, candidate)) {
-          candidate.updated_at = previous.updated_at;
-        }
-        prepared.push(candidate);
-      }
-      nextVariants = prepared;
-    } catch (error) {
-      if (uploadedKeys.length > 0) await runtime.media.delete(uploadedKeys);
-      throw error;
-    }
+  const plan = input.variants === undefined ? null : variantPlan(targetContext, input.variants);
+  if (plan) {
+    const retainedLocales = new Set(plan.primary.filter(variant => !variant.media).map(variant => variant.locale));
+    const retained = new Set(existingVariants.filter(row => retainedLocales.has(row.locale)).map(row => row.media_key));
+    const released = new Set(existingVariants.map(row => row.media_key).filter(key => !retained.has(key)));
+    const bytes = plan.primary.reduce((sum, variant) => sum + (variant.media?.bytes.byteLength ?? 0), 0);
+    await assertStorageAvailable(runtime, existing.circle_id, bytes, released);
   }
-  const statements = [runtime.db.prepare(
-    "INSERT INTO banner_mutation_checks (valid) SELECT EXISTS(SELECT 1 FROM banners WHERE id = ? AND updated_at = ?)",
-  ).bind(existing.id, input.expectedUpdatedAt), runtime.db.prepare(
-    `UPDATE banners
-     SET name = ?, paused = ?, priority = ?, starts_at = ?, ends_at = ?, updated_at = ?, excluded_work_ids_json = ?
-     WHERE id = ?`,
-  ).bind(name, paused, display.priority, display.startsAt, display.endsAt, updatedAt, excludedWorkIds, existing.id)];
-  if (input.variants !== undefined) {
-    statements.push(runtime.db.prepare("DELETE FROM banner_variants WHERE banner_id = ?").bind(existing.id));
-    statements.push(...nextVariants.map((variant) => runtime.db.prepare(
-      `INSERT INTO banner_variants
-        (banner_id, locale, use_default_content, destination_url, media_key, media_type,
-         content_type, file_name, byte_size, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      variant.banner_id,
-      variant.locale,
-      variant.use_default_content,
-      variant.destination_url,
-      variant.media_key,
-      variant.media_type,
-      variant.content_type,
-      variant.file_name,
-      variant.byte_size,
-      variant.created_at,
-      variant.updated_at,
-    )));
-  }
-  if (input.variants !== undefined) {
-    const retained = new Set(nextVariants.map((variant) => variant.media_key));
-    const byteSizeByKey = new Map(existingVariants.map((variant) => [variant.media_key, variant.byte_size]));
-    for (const [key, byteSize] of byteSizeByKey) {
-      if (!retained.has(key)) {
-        statements.push(runtime.db.prepare(
-          `INSERT INTO media_deletions (media_key, byte_size) VALUES (?, ?)
-           ON CONFLICT(media_key) DO UPDATE SET byte_size = MAX(media_deletions.byte_size, excluded.byte_size)`,
-        ).bind(key, byteSize));
-      }
-    }
-  }
-  if (uploadedKeys.length > 0) {
-    statements.push(circleStorageCheckStatement(runtime, existing.circle_id));
-    if (uploadedBytes > 0) {
-      statements.push(globalStorageCheckStatement(runtime, uploadedBytes));
-      statements.push(incrementGlobalMediaUsageStatement(runtime, uploadedBytes));
-    }
-  }
-  statements.push(runtime.db.prepare("DELETE FROM banner_mutation_checks"));
-  statements.push(queuePurge(runtime.db, bannerCacheTags({
-    id: existing.id,
-    circleId: existing.circle_id,
-    workId: existing.work_id,
-  })));
-  try {
-    await runtime.db.batch(statements);
-  } catch (error) {
-    if (uploadedKeys.length > 0) await runtime.media.delete(uploadedKeys);
-    if (String(error).includes("BANNER_CONFLICT")) throw bannerConflict();
-    throw error;
-  }
-  runtime.flushPublicCachePurges(options);
   const updated: BannerRow = {
     ...existing,
     name,
@@ -1435,7 +1278,16 @@ export async function updateBanner(
     updated_at: updatedAt,
     excluded_work_ids_json: excludedWorkIds,
   };
-  return managedBanner(runtime, updated, nextVariants, bannerTarget(authorization, updated, "banner.view"));
+  const statements = [
+    checkVersion(runtime, existing),
+    runtime.db.prepare(
+      `UPDATE banners
+       SET name = ?, paused = ?, priority = ?, starts_at = ?, ends_at = ?, updated_at = ?, excluded_work_ids_json = ?
+       WHERE id = ?`,
+    ).bind(name, paused, display.priority, display.startsAt, display.endsAt, updatedAt, excludedWorkIds, existing.id),
+  ];
+  if (plan) statements.push(runtime.db.prepare("DELETE FROM banner_variants WHERE banner_id = ?").bind(existing.id));
+  return saveBanner(runtime, authorization, updated, statements, existingVariants, plan, null, options);
 }
 
 export async function deleteBanner(
@@ -1488,7 +1340,7 @@ export async function deleteBanner(
   };
   try {
     await runtime.db.batch([
-      runtime.db.prepare("INSERT INTO banner_mutation_checks (valid) SELECT EXISTS(SELECT 1 FROM banners WHERE id = ? AND updated_at = ?)").bind(existing.id, input.expectedUpdatedAt),
+      checkVersion(runtime, existing),
       runtime.db.prepare(
         `INSERT INTO media_deletions (media_key, byte_size)
          SELECT DISTINCT media_key, byte_size FROM banner_variants WHERE banner_id = ?
@@ -1517,28 +1369,64 @@ export async function deleteBanner(
   };
 }
 
-export async function publicBanners(
-  runtime: Pick<BannerRuntime, "db" | "publicOrigin" | "publicMediaOrigin">,
+type PublicSettings = { circle_id: string; locales_json: string };
+
+async function publicBannerSnapshot(
+  db: D1Database,
   workId: string,
   circleId: string,
   locale: string,
-  current = now(),
-  accountLanguageSettings?: { primaryLocale: string; locales: string[] } | null,
-  preloadedSettings?: { circle_id: string; locales_json: string } | null,
-): Promise<{
-  banners: Array<{
-    mediaType: "image" | "video";
-    mediaUrl: string;
-    destinationUrl: string;
-  }>;
-  nextChangeAt: number | null;
-}> {
-  const normalizedLocale = normalizeLocale(locale);
-  const configured = preloadedSettings !== undefined
-    ? preloadedSettings
-    : await runtime.db.prepare(
-      `SELECT circle_id, locales_json FROM work_language_settings WHERE work_id = ?`,
-    ).bind(workId).first<{ circle_id: string; locales_json: string }>();
+  current: number,
+  preloadedSettings?: PublicSettings | null,
+) {
+  const scoped = (columns: string, join: string, where: string) => {
+    const branch = (scope: string) => `
+      SELECT ${columns} FROM banners b ${join}
+      WHERE b.circle_id = ?1 AND ${scope} AND b.paused = 0
+        AND NOT EXISTS (SELECT 1 FROM json_each(b.excluded_work_ids_json) WHERE value = ?2)
+        AND ${where}`;
+    return `${branch("b.scope = 'work' AND b.work_id = ?2")}
+      UNION ALL ${branch("b.scope = 'circle' AND b.work_id IS NULL")}`;
+  };
+  const boundary = scoped("CASE WHEN b.starts_at > ?3 THEN b.starts_at ELSE b.ends_at END AS change_at",
+    "", "(b.starts_at > ?3 OR b.ends_at > ?3)");
+  const active = scoped(
+    "v.banner_id, v.locale, v.destination_url, v.media_key, v.media_type, v.updated_at, b.priority AS priority, b.created_at AS created_at, b.id AS id",
+    "JOIN banner_variants v ON v.banner_id = b.id",
+    "v.locale = ?4 AND (b.starts_at IS NULL OR b.starts_at <= ?3) AND (b.ends_at IS NULL OR b.ends_at > ?3)",
+  );
+  const statements = [
+    db.prepare(`SELECT MIN(change_at) AS next_change_at FROM (${boundary})`).bind(circleId, workId, current),
+    db.prepare(`${active} ORDER BY priority, created_at DESC, id DESC`).bind(circleId, workId, current, locale),
+  ];
+  if (preloadedSettings === undefined) {
+    statements.push(db.prepare("SELECT circle_id, locales_json FROM work_language_settings WHERE work_id = ?").bind(workId));
+  }
+  const [boundaryResult, rowsResult, settings] = await db.batch(statements);
+  const configured = preloadedSettings === undefined ? settings?.results[0] as PublicSettings | undefined : preloadedSettings;
+  return { boundaryResult, rowsResult, configured };
+}
+
+export async function publicBannersForWork(
+  runtime: Pick<BannerRuntime, "db" | "publicOrigin" | "publicMediaOrigin">,
+  work: NonNullable<ResolvedPublicWork>,
+  locale: string,
+  current: number,
+  settings?: PublicSettings | null,
+) {
+  if (settings === null && locale !== "ja") return null;
+  const snapshot = await publicBannerSnapshot(runtime.db, work.id, work.circleId, locale, current, settings);
+  if (!snapshot.configured && locale !== "ja") return null;
+  return renderPublicBanners(runtime, work.circleId, locale, work.languageSettings, snapshot);
+}
+
+function renderPublicBanners(
+  runtime: Pick<BannerRuntime, "publicOrigin" | "publicMediaOrigin">,
+  circleId: string,
+  normalizedLocale: string,
+  accountLanguageSettings: BannerAccountWork["languageSettings"] | undefined,
+  { boundaryResult, rowsResult, configured }: Awaited<ReturnType<typeof publicBannerSnapshot>>,
+) {
   let allowedLocales: readonly string[];
   if (configured) {
     if (configured.circle_id !== circleId) return { banners: [], nextChangeAt: null };
@@ -1552,37 +1440,6 @@ export async function publicBanners(
     allowedLocales = DEFAULT_LANGUAGE_SETTINGS.locales;
   }
   if (!allowedLocales.includes(normalizedLocale)) return { banners: [], nextChangeAt: null };
-  const [boundaryResult, rowsResult] = await runtime.db.batch([
-    runtime.db.prepare(
-      `SELECT MIN(CASE WHEN starts_at > ? THEN starts_at ELSE ends_at END) AS next_change_at
-       FROM banners
-       WHERE circle_id = ?
-         AND ((scope = 'work' AND work_id = ?) OR (scope = 'circle' AND work_id IS NULL))
-         AND NOT EXISTS (SELECT 1 FROM json_each(excluded_work_ids_json) WHERE value = ?)
-         AND paused = 0
-         AND (starts_at > ? OR ends_at > ?)`,
-    ).bind(current, circleId, workId, workId, current, current),
-    runtime.db.prepare(
-      `SELECT
-         banner_variants.banner_id,
-         banner_variants.locale,
-         banner_variants.destination_url,
-         banner_variants.media_key,
-         banner_variants.media_type,
-         banner_variants.updated_at
-       FROM banners
-       JOIN banner_variants ON banner_variants.banner_id = banners.id
-       WHERE banners.circle_id = ?
-         AND ((banners.scope = 'work' AND banners.work_id = ?)
-           OR (banners.scope = 'circle' AND banners.work_id IS NULL))
-         AND NOT EXISTS (SELECT 1 FROM json_each(banners.excluded_work_ids_json) WHERE value = ?)
-         AND banner_variants.locale = ?
-         AND banners.paused = 0
-         AND (banners.starts_at IS NULL OR banners.starts_at <= ?)
-         AND (banners.ends_at IS NULL OR banners.ends_at > ?)
-       ORDER BY banners.priority, banners.created_at DESC, banners.id DESC`,
-    ).bind(circleId, workId, workId, normalizedLocale, current, current),
-  ]);
   const boundary = (boundaryResult?.results[0] as { next_change_at: number | null } | undefined) ?? null;
   const rows = (rowsResult?.results ?? []) as Array<
     Pick<BannerVariantRow, "banner_id" | "locale" | "destination_url" | "media_key" | "media_type" | "updated_at">
@@ -1604,31 +1461,12 @@ type ByteRangeResolution =
 
 export type PublicMediaOwner = { circleId: string; workId: string | null };
 
+type NotModified = { status: 304; object: R2Object; contentType: string };
+
 export type PublicMedia =
-  | {
-      status: 404;
-      nextChangeAt: number | null;
-    }
-  | {
-      status: 200;
-      object: R2ObjectBody;
-      contentType: string;
-      endsAt: number | null;
-      owner: PublicMediaOwner;
-    }
-  | {
-      status: 206;
-      object: R2ObjectBody;
-      contentType: string;
-      range: { offset: number; length: number };
-      endsAt: number | null;
-      owner: PublicMediaOwner;
-    }
-  | {
-      status: 416;
-      object: R2Object;
-      contentType: string;
-    };
+  | { status: 404; nextChangeAt: number | null }
+  | Extract<ManagedMedia, { status: 416 }>
+  | ((Exclude<ManagedMedia, { status: 416 }> | NotModified) & { endsAt: number | null; owner: PublicMediaOwner });
 
 function rangeInteger(value: string): number {
   const parsed = Number(value);
@@ -1673,6 +1511,7 @@ export async function publicMedia(
   locale: string,
   rangeHeader: string | null,
   ifRangeHeader: string | null,
+  ifNoneMatch?: string,
 ): Promise<PublicMedia> {
   const normalizedLocale = normalizeLocale(locale);
   const current = now();
@@ -1687,15 +1526,39 @@ export async function publicMedia(
   if (row.paused === 1) return { status: 404, nextChangeAt: null };
   if (row.starts_at !== null && row.starts_at > current) return { status: 404, nextChangeAt: row.starts_at };
   if (row.ends_at !== null && row.ends_at <= current) return { status: 404, nextChangeAt: null };
+  const [access, result] = await Promise.allSettled([
+    canReadMedia(runtime, row, normalizedLocale),
+    readMedia(runtime, row, rangeHeader, ifRangeHeader, ifNoneMatch),
+  ]);
+  if (access.status === "rejected" || !access.value) {
+    const media = result.status === "fulfilled" && result.value;
+    if (media && (media.status === 200 || media.status === 206)) {
+      await media.object.body.cancel().catch(() => {});
+    }
+    if (access.status === "rejected") throw access.reason;
+    return { status: 404, nextChangeAt: null };
+  }
+  if (result.status === "rejected") throw result.reason;
+  const media = result.value;
+  if (!media) return { status: 404, nextChangeAt: null };
+  const owner: PublicMediaOwner = { circleId: row.circle_id, workId: row.work_id };
+  return media.status === 416 ? media : { ...media, endsAt: row.ends_at, owner };
+}
+
+async function canReadMedia(
+  runtime: Pick<BannerRuntime, "db" | "resolvePublicWork" | "resolvePublicCircle">,
+  row: Pick<BannerRow, "scope" | "circle_id" | "work_id" | "excluded_work_ids_json">,
+  normalizedLocale: string,
+) {
   if (row.scope === "work") {
     if (row.work_id === null) throw new Error("Work banner must have a work ID.");
     if (!runtime.resolvePublicWork) throw new Error("resolvePublicWork is required for public media.");
     const work = await runtime.resolvePublicWork(row.work_id);
-    if (!work || work.circleId !== row.circle_id) return { status: 404, nextChangeAt: null };
+    if (!work || work.circleId !== row.circle_id) return false;
   } else if (row.scope === "circle") {
     if (!runtime.resolvePublicCircle) throw new Error("resolvePublicCircle is required for public media.");
     const circle = await runtime.resolvePublicCircle(row.circle_id);
-    if (!circle) return { status: 404, nextChangeAt: null };
+    if (!circle) return false;
     const parsedExcluded: unknown = JSON.parse(row.excluded_work_ids_json);
     const excludedWorkIds = new Set(
       Array.isArray(parsedExcluded)
@@ -1703,7 +1566,7 @@ export async function publicMedia(
         : [],
     );
     const eligibleWorks = circle.works.filter((work) => !excludedWorkIds.has(work.id));
-    if (eligibleWorks.length === 0) return { status: 404, nextChangeAt: null };
+    if (eligibleWorks.length === 0) return false;
     const settingsRows = await runtime.db.prepare(
       `SELECT work_id, locales_json FROM work_language_settings
        WHERE circle_id = ?1 AND work_id IN (SELECT value FROM json_each(?2))`,
@@ -1724,45 +1587,9 @@ export async function publicMedia(
         : DEFAULT_LANGUAGE_SETTINGS.locales;
       return locales.includes(normalizedLocale);
     });
-    if (!allowed) return { status: 404, nextChangeAt: null };
+    if (!allowed) return false;
   }
-  const owner: PublicMediaOwner = { circleId: row.circle_id, workId: row.work_id };
-
-  let range = resolveByteRange(rangeHeader, row.byte_size);
-  let metadata: R2Object | null = null;
-  if (range.kind !== "full" && ifRangeHeader !== null) {
-    metadata = await runtime.media.head(row.media_key);
-    if (!metadata) return { status: 404, nextChangeAt: null };
-    if (!matchesIfRange(ifRangeHeader, metadata)) range = { kind: "full" };
-    else range = resolveByteRange(rangeHeader, metadata.size);
-  }
-
-  if (range.kind === "unsatisfiable") {
-    metadata ??= await runtime.media.head(row.media_key);
-    if (!metadata) return { status: 404, nextChangeAt: null };
-    const actualRange = resolveByteRange(rangeHeader, metadata.size);
-    if (actualRange.kind === "unsatisfiable") {
-      return { status: 416, object: metadata, contentType: row.content_type };
-    }
-    range = actualRange;
-  }
-
-  const object = await runtime.media.get(
-    row.media_key,
-    range.kind === "partial" ? { range: { offset: range.offset, length: range.length } } : undefined,
-  );
-  if (!object) return { status: 404, nextChangeAt: null };
-  if (range.kind === "partial") {
-    return {
-      status: 206,
-      object,
-      contentType: row.content_type,
-      range: { offset: range.offset, length: range.length },
-      endsAt: row.ends_at,
-      owner,
-    };
-  }
-  return { status: 200, object, contentType: row.content_type, endsAt: row.ends_at, owner };
+  return true;
 }
 
 export async function deletePendingMedia(runtime: Pick<BannerRuntime, "db" | "media">): Promise<void> {
@@ -1823,34 +1650,71 @@ export async function managedMedia(
   rangeHeader: string | null,
   ifRangeHeader: string | null,
 ): Promise<ManagedMedia> {
-  const banner = await bannerRow(runtime, bannerId);
-  bannerTarget(authorization, banner, "banner.view");
+  let normalizedLocale: string;
+  try {
+    normalizedLocale = normalizeLocale(locale);
+  } catch (error) {
+    bannerTarget(authorization, await bannerRow(runtime, bannerId), "banner.view");
+    throw error;
+  }
+  type MediaRow = Pick<BannerVariantRow, "media_key" | "content_type" | "byte_size">;
   const row = await runtime.db.prepare(
-    "SELECT media_key, content_type, byte_size FROM banner_variants WHERE banner_id = ? AND locale = ?",
-  ).bind(banner.id, normalizeLocale(locale))
-    .first<Pick<BannerVariantRow, "media_key" | "content_type" | "byte_size">>();
-  if (!row) throw new BannerApiError(404, "MEDIA_NOT_FOUND", "画像または動画が見つかりません。");
+    `SELECT b.scope, b.circle_id, b.work_id, v.media_key, v.content_type, v.byte_size
+     FROM banners b LEFT JOIN banner_variants v ON v.banner_id = b.id AND v.locale = ?
+     WHERE b.id = ?`,
+  ).bind(normalizedLocale, bannerId).first<Pick<BannerRow, "scope" | "circle_id" | "work_id">
+    & (MediaRow | { media_key: null })>();
+  if (!row) throw new BannerApiError(404, "BANNER_NOT_FOUND", "バナーが見つかりません。");
+  bannerTarget(authorization, row, "banner.view");
+  const media = row.media_key !== null && await readMedia(runtime, row, rangeHeader, ifRangeHeader);
+  if (!media || media.status === 304) throw new BannerApiError(404, "MEDIA_NOT_FOUND", "画像または動画が見つかりません。");
+  return media;
+}
 
+async function readMedia(
+  runtime: Pick<BannerRuntime, "media">,
+  row: Pick<BannerVariantRow, "media_key" | "content_type" | "byte_size">,
+  rangeHeader: string | null,
+  ifRangeHeader: string | null,
+  ifNoneMatch?: string,
+): Promise<ManagedMedia | NotModified | null> {
+  const validators = ifNoneMatch?.split(",").map(value => value.trim().replace(/^W\//u, "")) ?? [];
+  const matches = (object: R2Object) => validators.includes("*") || validators.includes(object.httpEtag);
+  const notModified = (object: R2Object): NotModified => ({ status: 304, object, contentType: row.content_type });
   let range = resolveByteRange(rangeHeader, row.byte_size);
   let metadata: R2Object | null = null;
   if (range.kind !== "full" && ifRangeHeader !== null) {
     metadata = await runtime.media.head(row.media_key);
-    if (!metadata) throw new BannerApiError(404, "MEDIA_NOT_FOUND", "画像または動画が見つかりません。");
+    if (!metadata) return null;
     range = matchesIfRange(ifRangeHeader, metadata) ? resolveByteRange(rangeHeader, metadata.size) : { kind: "full" };
   }
   if (range.kind === "unsatisfiable") {
     metadata ??= await runtime.media.head(row.media_key);
-    if (!metadata) throw new BannerApiError(404, "MEDIA_NOT_FOUND", "画像または動画が見つかりません。");
+    if (!metadata) return null;
+    if (matches(metadata)) return notModified(metadata);
     const actualRange = resolveByteRange(rangeHeader, metadata.size);
     if (actualRange.kind === "unsatisfiable") return { status: 416, object: metadata, contentType: row.content_type };
     range = actualRange;
   }
 
-  const object = await runtime.media.get(
-    row.media_key,
-    range.kind === "partial" ? { range: { offset: range.offset, length: range.length } } : undefined,
-  );
-  if (!object) throw new BannerApiError(404, "MEDIA_NOT_FOUND", "画像または動画が見つかりません。");
+  const options = range.kind === "partial" ? { range: { offset: range.offset, length: range.length } } : {};
+  const etag = validators.find(value => /^"[^"]+"$/u.test(value));
+  let object: R2ObjectBody | null;
+  if (etag) {
+    const conditional = await runtime.media.get(row.media_key, {
+      ...options, onlyIf: { etagDoesNotMatch: etag.slice(1, -1) },
+    });
+    if (!conditional) return null;
+    if (!("body" in conditional)) return notModified(conditional);
+    object = conditional;
+  } else {
+    object = await runtime.media.get(row.media_key, options);
+    if (!object) return null;
+  }
+  if (matches(object)) {
+    await object.body.cancel();
+    return notModified(object);
+  }
   if (range.kind === "partial") {
     return {
       status: 206,
@@ -1861,3 +1725,5 @@ export async function managedMedia(
   }
   return { status: 200, object, contentType: row.content_type };
 }
+
+export { BANNER_NAME_MAX_LENGTH };

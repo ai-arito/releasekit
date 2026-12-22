@@ -32,14 +32,12 @@ export async function sha256Hex(value: string): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value))), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export async function sha256Bytes(value: ArrayBuffer | Uint8Array): Promise<string> {
-  const bytes = value instanceof Uint8Array ? new Uint8Array(value) : value;
-  return base64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+export async function hmacSha256(value: string, encodedKey: string, context: string): Promise<string> {
+  return base64Url(await hmacSha256Bytes(value, encodedKey, context));
 }
 
-export async function hmacSha256(value: string, encodedKey: string, context: string): Promise<string> {
-  const secret = fromBase64Url(encodedKey);
-  if (secret.byteLength !== 32) throw new Error("TOKEN_ENCRYPTION_KEY must contain 32 bytes.");
+export async function hmacSha256Bytes(value: string, encodedKey: string, context: string) {
+  const secret = secretBytes(encodedKey);
   const contextBytes = encoder.encode(context);
   const keyMaterial = new Uint8Array(contextBytes.byteLength + 1 + secret.byteLength);
   keyMaterial.set(contextBytes);
@@ -53,7 +51,7 @@ export async function hmacSha256(value: string, encodedKey: string, context: str
     false,
     ["sign"],
   );
-  return base64Url(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(value))));
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(value)));
 }
 
 export async function timingSafeEqual(left: string, right: string): Promise<boolean> {
@@ -70,16 +68,14 @@ export async function timingSafeEqual(left: string, right: string): Promise<bool
   return difference === 0;
 }
 
-async function encryptionKey(encoded: string): Promise<CryptoKey> {
+function secretBytes(encoded: string) {
   const bytes = fromBase64Url(encoded);
   if (bytes.byteLength !== 32) throw new Error("TOKEN_ENCRYPTION_KEY must contain 32 bytes.");
-  return crypto.subtle.importKey("raw", bytes, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  return bytes;
 }
 
 async function contextualEncryptionKey(encoded: string, context: string): Promise<CryptoKey> {
-  const bytes = fromBase64Url(encoded);
-  if (bytes.byteLength !== 32) throw new Error("TOKEN_ENCRYPTION_KEY must contain 32 bytes.");
-  const keyMaterial = await crypto.subtle.importKey("raw", bytes, "HKDF", false, ["deriveKey"]);
+  const keyMaterial = await crypto.subtle.importKey("raw", secretBytes(encoded), "HKDF", false, ["deriveKey"]);
   return crypto.subtle.deriveKey({
     name: "HKDF",
     hash: "SHA-256",
@@ -136,37 +132,4 @@ export async function encryptContextualText(value: string, encodedKey: string, c
 
 export async function decryptContextualText(value: string, encodedKey: string, context: string): Promise<string> {
   return decoder.decode(await decryptContextualBytes(fromBase64Url(value), encodedKey, context));
-}
-
-export async function encryptSecret(value: string, encodedKey: string): Promise<string> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const encrypted = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    await encryptionKey(encodedKey),
-    encoder.encode(value),
-  );
-  return `${base64Url(iv)}.${base64Url(new Uint8Array(encrypted))}`;
-}
-
-export async function decryptSecret(value: string, encodedKey: string): Promise<string> {
-  const [ivValue, cipherValue, extra] = value.split(".");
-  if (!ivValue || !cipherValue || extra !== undefined) throw new Error("Invalid encrypted secret.");
-  const decrypted = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: fromBase64Url(ivValue) },
-    await encryptionKey(encodedKey),
-    fromBase64Url(cipherValue),
-  );
-  return decoder.decode(decrypted);
-}
-
-export function encodeBase64UrlText(value: string): string {
-  return base64Url(encoder.encode(value));
-}
-
-export function decodePem(pem: string): ArrayBuffer {
-  const body = pem.replace(/-----BEGIN [^-]+-----|-----END [^-]+-----|\s+/gu, "");
-  const binary = atob(body);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return bytes.buffer;
 }

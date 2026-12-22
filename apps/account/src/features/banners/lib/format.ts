@@ -1,14 +1,7 @@
+import { dateTimeInput, languageLabeler } from "../../shared/format";
 import type { ManagedBanner } from "./types";
 
-const languageNames = new Intl.DisplayNames(["ja"], { type: "language" });
-
-export function localeLabel(locale: string): string {
-  try {
-    return languageNames.of(locale) ?? locale;
-  } catch {
-    return locale;
-  }
-}
+export const localeLabel = languageLabeler("ja");
 
 function compactDate(value: number, forceTime = false, forceYear = false): string {
   const date = new Date(value);
@@ -71,7 +64,5 @@ export function displayUrl(value: string): string {
 
 export function dateTimeLocalValue(value: number | null): string {
   if (value === null) return "";
-  const date = new Date(value);
-  const local = new Date(value - date.getTimezoneOffset() * 60_000);
-  return local.toISOString().slice(0, 16);
+  return dateTimeInput(value, -new Date(value).getTimezoneOffset());
 }

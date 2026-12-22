@@ -8,7 +8,7 @@ import {
   type IntentNavigationStatus,
 } from "../../shared/settings-navigation";
 import { now } from "./crypto";
-import { adjustDailyBudget, enforceBindingRateLimit, enforceRateLimit, reserveDailyBudget } from "./db";
+import { dailyBudgetAdjustment, enforceBindingRateLimit, enforceRateLimit, reserveDailyBudget } from "./db";
 import { ApiError } from "./http";
 import {
   INTENT_REQUEST_RETENTION_MS,
@@ -17,7 +17,6 @@ import {
   classifyIntent,
   estimateClefInputTokens,
   intentNavigationConfig,
-  monthlyInputTokens,
   parseScreenIds,
 } from "./intent-navigation";
 import type { Bindings } from "../types";
@@ -42,7 +41,7 @@ export function intentStatus(env: Bindings): IntentNavigationStatus {
   return intentNavigationConfig(env) ? { enabled: true } : { enabled: false, reason: "not_configured" };
 }
 
-export async function requestIntent(env: Bindings, userId: string, input: z.infer<typeof intentSchema>, requestLogId: string): Promise<IntentNavigationResult> {
+export async function requestIntent(env: Bindings, userId: string, input: z.infer<typeof intentSchema>, requestLogId: string, developerMode: boolean): Promise<IntentNavigationResult> {
   const config = intentNavigationConfig(env);
   if (!config) {
     throw new ApiError(503, "INTENT_NAVIGATION_NOT_CONFIGURED", "「やりたいこと」からの案内は設定されていないため使えません。メニューから設定画面を開いてください。");
@@ -52,10 +51,9 @@ export async function requestIntent(env: Bindings, userId: string, input: z.infe
   await enforceRateLimit(env.DB, `intent-navigation:day:${user.id}`, 100, 24 * 60 * 60);
 
   const target = { circleId: input.circleId, workId: input.workId };
-  const candidates = await availableSettingsScreens(env.DB, user.id, target);
-
   const startedAt = now();
-  if (await monthlyInputTokens(env.DB, startedAt) >= config.monthlyInputTokenLimit) {
+  const { screens: candidates, monthlyTokens } = await availableSettingsScreens(env.DB, user.id, target, developerMode, startedAt);
+  if (monthlyTokens >= config.monthlyInputTokenLimit) {
     throw new ApiError(503, "INTENT_NAVIGATION_BUDGET_EXCEEDED", "今月の利用上限に達したため、「やりたいこと」からの案内を一時停止しています。メニューから設定画面を開いてください。");
   }
   const estimatedInputTokens = estimateClefInputTokens(input.text, candidates);
@@ -67,10 +65,8 @@ export async function requestIntent(env: Bindings, userId: string, input: z.infe
   const finishedAt = now();
   const requestId = crypto.randomUUID();
   const succeeded = "screenIds" in classification ? classification : null;
-  if (succeeded) {
-    await adjustDailyBudget(env.DB, "clef_input_tokens", succeeded.inputTokens - estimatedInputTokens, startedAt);
-  }
-  await env.DB.prepare(
+  const adjustment = succeeded && dailyBudgetAdjustment(env.DB, "clef_input_tokens", succeeded.inputTokens - estimatedInputTokens, startedAt);
+  const record = env.DB.prepare(
     `INSERT INTO intent_navigation_requests (
        id, user_id, circle_id, work_id, outcome, candidate_screen_ids, suggested_screen_ids,
        model, input_tokens, output_tokens, latency_ms, created_at, expires_at
@@ -89,7 +85,8 @@ export async function requestIntent(env: Bindings, userId: string, input: z.infe
     finishedAt - startedAt,
     startedAt,
     startedAt + INTENT_REQUEST_RETENTION_MS,
-  ).run();
+  );
+  await env.DB.batch(adjustment ? [adjustment, record] : [record]);
 
   if (!("screenIds" in classification)) {
     console.error(JSON.stringify({
@@ -111,7 +108,7 @@ export async function requestIntent(env: Bindings, userId: string, input: z.infe
   return result;
 }
 
-export async function selectIntent(env: Bindings, userId: string, requestId: string, input: z.infer<typeof selectSchema>): Promise<IntentNavigationSelection> {
+export async function selectIntent(env: Bindings, userId: string, requestId: string, input: z.infer<typeof selectSchema>, developerMode: boolean): Promise<IntentNavigationSelection> {
   const user = { id: userId };
   const row = await env.DB.prepare(
     `SELECT circle_id, work_id, suggested_screen_ids, created_at
@@ -131,7 +128,7 @@ export async function selectIntent(env: Bindings, userId: string, requestId: str
     throw new ApiError(409, "INTENT_TARGET_CHANGED", "作業対象が変わりました。もう一度探してください。");
   }
   const target = { circleId: input.circleId, workId: input.workId };
-  const available = await availableSettingsScreens(env.DB, user.id, target);
+  const { screens: available } = await availableSettingsScreens(env.DB, user.id, target, developerMode);
   if (!available.some((screen) => screen.id === input.screenId)) {
     throw new ApiError(403, "INTENT_SCREEN_NOT_PERMITTED", "現在の権限ではこの画面を開けません。権限が変わった可能性があります。");
   }

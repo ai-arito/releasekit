@@ -62,13 +62,13 @@ function requireWork(
   circleId: string,
   projectId: string,
   requiredPermission: "clip.view" | "clip.manage",
-): { circle: AuthorizedCircle; work: AuthorizedWork } {
+): AuthorizedWork {
   const circle = requireCircle(authorization, circleId, requiredPermission);
   const work = circle.works.find((entry) => entry.id === projectId);
   if (!work) {
     throw new ApiError(403, "PERMISSION_REQUIRED", "この作品にアクセスする権限がありません。");
   }
-  return { circle, work };
+  return work;
 }
 
 export async function executeClipTool(
@@ -81,6 +81,15 @@ export async function executeClipTool(
     throw new ApiError(503, "SERVICE_STOPPED", "サービスを緊急停止しています。");
   }
   const bridge = env.clipIngestBridge;
+
+  function project<T extends { circleId: string; projectId: string }>(
+    schema: { parse(value: unknown): T },
+    permission: "clip.view" | "clip.manage",
+  ) {
+    const input = schema.parse(rawInput);
+    const work = requireWork(authorization, input.circleId, input.projectId, permission);
+    return { input, work };
+  }
 
   switch (name) {
     case "list_projects": {
@@ -106,8 +115,7 @@ export async function executeClipTool(
     }
 
     case "get_project_setup": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.get_project_setup.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_project_setup, "clip.view");
       const setup = bridge
         ? await bridge.getProjectSetup(input)
         : await getProjectSetup(env, input);
@@ -115,8 +123,7 @@ export async function executeClipTool(
     }
 
     case "get_dsn_setup": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.get_dsn_setup.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_dsn_setup, "clip.manage");
       const dsnSetup = bridge
         ? await bridge.getProjectDsnSetup(input)
         : await getProjectDsnSetup(env, input);
@@ -136,13 +143,9 @@ export async function executeClipTool(
     }
 
     case "get_release_health": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.get_release_health.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_release_health, "clip.view");
       const [releases, hourlyTrend] = await Promise.all([
-        listReleaseHealth(env.DB, input, {
-          environment: input.environment,
-          limit: input.limit,
-        }),
+        listReleaseHealth(env.DB, input, input),
         readProjectHourlyTrend(env.DB, input.projectId, 24),
       ]);
       return {
@@ -178,16 +181,14 @@ export async function executeClipTool(
     }
 
     case "rotate_ingest_token": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.rotate_ingest_token.parse(rawInput);
-      requireWork(authorization, input.circleId, input.projectId, "clip.manage");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.rotate_ingest_token, "clip.manage");
       return bridge
         ? bridge.rotateIngestToken(input)
         : rotateIngestToken(env, input);
     }
 
     case "get_plugin_bundle": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.get_plugin_bundle.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_plugin_bundle, "clip.manage");
       const config = bridge
         ? await bridge.getProjectPluginConfig(input)
         : await getProjectPluginConfig(env, input);
@@ -201,8 +202,7 @@ export async function executeClipTool(
     }
 
     case "send_test_error": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.send_test_error.parse(rawInput);
-      requireWork(authorization, input.circleId, input.projectId, "clip.manage");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.send_test_error, "clip.manage");
       const engine = input.engine ?? "rpgmaker";
       return bridge
         ? bridge.sendTestError(input, engine)
@@ -210,39 +210,22 @@ export async function executeClipTool(
     }
 
     case "list_issues": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.list_issues.parse(rawInput);
-      requireWork(authorization, input.circleId, input.projectId, "clip.view");
-      return listIssues(env.DB, input, {
-        status: input.status,
-        engine: input.engine,
-        environment: input.environment,
-        crashCategory: input.crashCategory,
-        version: input.version,
-        os: input.os,
-        gpu: input.gpu,
-        tag: input.tag,
-        query: input.query,
-        sort: input.sort,
-        limit: input.limit,
-        offset: input.offset,
-      });
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.list_issues, "clip.view");
+      return listIssues(env.DB, input, input);
     }
 
     case "get_issue": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.get_issue.parse(rawInput);
-      requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.get_issue, "clip.view");
       return getIssueDetail(env.DB, input, input.issueId, input.eventLimit, env.CLIP_EVENTS);
     }
 
     case "list_issue_events": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.list_issue_events.parse(rawInput);
-      requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.list_issue_events, "clip.view");
       return listIssueEvents(env.DB, input, input.issueId, input.limit, input.offset);
     }
 
     case "get_event": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.get_event.parse(rawInput);
-      requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.get_event, "clip.view");
       return getEventDetail(env.DB, input, input.eventId, env.CLIP_EVENTS);
     }
 
@@ -259,57 +242,42 @@ export async function executeClipTool(
     }
 
     case "delete_issue": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.delete_issue.parse(rawInput);
-      requireWork(authorization, input.circleId, input.projectId, "clip.manage");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.delete_issue, "clip.manage");
       return deleteIssue(env.DB, input, input.issueId);
     }
 
     case "export_issues_for_ai": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.export_issues_for_ai.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
-      return exportIssuesForAi(env.DB, input, work.name, {
-        status: input.status,
-        engine: input.engine,
-        limit: input.limit,
-        format: input.format,
-      });
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.export_issues_for_ai, "clip.view");
+      return exportIssuesForAi(env.DB, input, work.name, input);
     }
 
     case "check_missing_symbols": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.check_missing_symbols.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.check_missing_symbols, "clip.view");
       const result = await checkMissingSymbols(env, input);
       return { projectId: input.projectId, projectName: work.name, ...result };
     }
 
     case "resymbolicate_issue": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.resymbolicate_issue.parse(rawInput);
-      requireWork(authorization, input.circleId, input.projectId, "clip.manage");
+      const { input } = project(CLIP_TOOL_INPUT_SCHEMAS.resymbolicate_issue, "clip.manage");
       return bridge
         ? bridge.resymbolicateIssue(input, input.issueId)
         : resymbolicateIssue(env, input, input.issueId);
     }
 
     case "list_debug_files": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.list_debug_files.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.list_debug_files, "clip.view");
       const files = await listDebugFiles(env.DB, input, input.limit);
       return { projectId: input.projectId, projectName: work.name, files };
     }
 
     case "get_crash_forensics": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.get_crash_forensics.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
-      const report = await getCrashForensics(env, input, {
-        issueId: input.issueId,
-        eventId: input.eventId,
-      });
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_crash_forensics, "clip.view");
+      const report = await getCrashForensics(env, input, input);
       return { projectId: input.projectId, projectName: work.name, ...report };
     }
 
     case "create_symbol_upload_token": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.create_symbol_upload_token.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.manage");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.create_symbol_upload_token, "clip.manage");
       if (bridge) {
         const issued = await bridge.issueSymbolUploadToken(input);
         return { projectId: input.projectId, projectName: work.name, ...issued };
@@ -333,8 +301,7 @@ export async function executeClipTool(
     }
 
     case "link_release_changelog": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.link_release_changelog.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.manage");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.link_release_changelog, "clip.manage");
       const release = await linkReleaseChangelog(env.DB, input, {
         version: input.version,
         environment: input.environment,
@@ -346,21 +313,13 @@ export async function executeClipTool(
     }
 
     case "list_feedback": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.list_feedback.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
-      const result = await listFeedbackReports(env.DB, input, {
-        status: input.status,
-        environment: input.environment,
-        query: input.query,
-        limit: input.limit,
-        offset: input.offset,
-      });
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.list_feedback, "clip.view");
+      const result = await listFeedbackReports(env.DB, input, input);
       return { projectId: input.projectId, projectName: work.name, ...result };
     }
 
     case "get_feedback": {
-      const input = CLIP_TOOL_INPUT_SCHEMAS.get_feedback.parse(rawInput);
-      const { work } = requireWork(authorization, input.circleId, input.projectId, "clip.view");
+      const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_feedback, "clip.view");
       const detail = await getFeedbackDetail(env.DB, input, input.feedbackId);
       return { projectId: input.projectId, projectName: work.name, ...detail };
     }

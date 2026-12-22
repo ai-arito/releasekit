@@ -1,4 +1,5 @@
 import { CaretDown, WarningCircle } from "@phosphor-icons/react";
+import { ShareCardDialog } from "./lazy-share";
 import type { ShareEntry } from "./share-card-dialog";
 import { Button, StatusDot, Tag } from "@service-arito/ui";
 import {
@@ -10,7 +11,7 @@ import {
   type ChangelogSettings,
 } from "@service-arito/logset-core/browser";
 import type { ChangelogEntry, EntryPublishMode } from "./types";
-import type { prepareEntry } from "./entry-draft";
+import { languageName, normalizedEntry, type prepareEntry } from "./entry-draft";
 import { formatDate } from "./date";
 
 export const RESCHEDULE_WARNING = "公開中の更新履歴は、公開ページと公開 JSON から外れます。";
@@ -27,16 +28,6 @@ export function entrySaveLabel(
   return editing && editing !== "new" && editing.status === "published" && editing.publishedAt <= now
     ? "更新"
     : "公開";
-}
-
-const languageNames = new Intl.DisplayNames(["ja-JP"], { type: "language" });
-
-function safeLanguageName(locale: string): string {
-  try {
-    return languageNames.of(locale) ?? locale;
-  } catch {
-    return locale;
-  }
 }
 
 export function EntryPreview({
@@ -63,13 +54,7 @@ export function EntryPreview({
   const scheduled = !isDraft && payload.publishedAt > now;
   const wasPublished = Boolean(editing && editing !== "new" && editing.status === "published" && editing.publishedAt <= now);
   const willUnpublish = wasPublished && (isDraft || scheduled);
-  const projection = !isDraft && problems.length === 0 ? publicChangelogEntry({
-    ...payload,
-    localizations: payload.localizations.map((item) => ({ ...item, title: item.title ?? null })),
-    updateType: payload.updateType ?? null,
-    platforms: payload.platforms ?? [],
-    channel: payload.channel ?? null,
-  }, settings.optionalFields.includes("title")) : null;
+  const projection = !isDraft && problems.length === 0 ? publicChangelogEntry(normalizedEntry(payload), settings.optionalFields.includes("title")) : null;
 
   const previewLocale = settings.locales.includes(activeLocale) ? activeLocale : settings.primaryLocale;
   const activeLoc = payload.localizations.find((item) => item.locale === previewLocale);
@@ -84,7 +69,7 @@ export function EntryPreview({
         <span className="entry-preview__label">プレビュー</span>
         {payload.version && activeLoc && (
           <Button type="button" variant="ghost" size="sm"
-            onClick={() => onShare({ ...payload, initial: activeLoc })}>告知画像</Button>
+            {...ShareCardDialog.intent} onClick={() => onShare({ ...payload, initial: activeLoc })}>告知画像</Button>
         )}
         <span className="entry-preview__status" role="status">
           {problems.length === 0 && willUnpublish && <WarningCircle size={14} aria-hidden="true" />}
@@ -127,7 +112,7 @@ export function EntryPreview({
               <Tag>{optionLabel(CHANGELOG_CHANNELS, payload.channel)}</Tag>
             )}
             {settings.locales.length > 1 && previewLocale && (
-              <Tag tone="outline">{safeLanguageName(previewLocale)}</Tag>
+              <Tag tone="outline">{languageName(previewLocale)}</Tag>
             )}
           </div>
 
@@ -154,7 +139,7 @@ export function EntryPreview({
         {problems.length > 0 && (
           <ul className="save-confirm__list">
             {problems.map((problem, index) => (
-              <li key={index}>{problem.locale && `${safeLanguageName(problem.locale)}: `}{problem.message}</li>
+              <li key={index}>{problem.locale && `${languageName(problem.locale)}: `}{problem.message}</li>
             ))}
           </ul>
         )}

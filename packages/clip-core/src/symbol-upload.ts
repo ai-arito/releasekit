@@ -1,21 +1,9 @@
 import { DEBUG_FILE_TYPES, type DebugFileType } from "./clip-sentry";
-import {
-  DEFAULT_DAILY_R2_PUT_LIMIT,
-  DEFAULT_MAX_SYMBOLS_BYTES,
-  DEFAULT_PROJECT_SYMBOLS_MAX_BYTES,
-  acquireIsolateLease,
-  parsePositiveIntEnv,
-  releaseR2Bytes,
-  reserveR2Bytes,
-} from "./budget-governor";
-import { planAndRotateProjectSymbols } from "./symbol-rotation";
-import { now } from "./crypto";
+import { persistDebugFile, type SymbolStorage } from "./debug-file-store";
 import { ApiError } from "./http";
 import { parseIl2CppLineMap } from "./il2cpp-map";
 import { readStreamWithLimit } from "./sentry-envelope";
 import { parseSourceMapV3 } from "./sourcemap";
-import { normalizeDebugIdKey } from "./symbol-proxy";
-import type { ClipEnv } from "./types";
 
 export const CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
 export const CHUNK_MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
@@ -37,51 +25,73 @@ const MAX_MULTIPART_PARTS = 128;
 const MAX_MULTIPART_PART_HEADER_BYTES = 16 * 1024;
 
 
-export async function sha1Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-1", bytes as BufferSource);
+async function digestHex(algorithm: "SHA-1" | "SHA-256", bytes: Uint8Array) {
+  const digest = await crypto.subtle.digest(algorithm, bytes as BufferSource);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+export function sha1Hex(bytes: Uint8Array): Promise<string> {
+  return digestHex("SHA-1", bytes);
 }
 
-export async function gunzipBounded(bytes: Uint8Array, maxBytes: number): Promise<Uint8Array> {
+export function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  return digestHex("SHA-256", bytes);
+}
+
+export function gunzipBounded(bytes: Uint8Array, maxBytes: number): Promise<Uint8Array> {
+  return decompress(bytes, maxBytes);
+}
+
+async function decompress(bytes: Uint8Array, limit: number, headBytes?: number): Promise<Uint8Array> {
+  let offset = 0;
   const stream = new ReadableStream<BufferSource>({
-    start(controller) {
-      controller.enqueue(bytes as BufferSource);
-      controller.close();
+    pull(controller) {
+      if (offset >= bytes.byteLength) return controller.close();
+      const end = Math.min(bytes.byteLength, offset + 16 * 1024);
+      controller.enqueue(bytes.subarray(offset, end) as BufferSource);
+      offset = end;
     },
-  }).pipeThrough(new DecompressionStream("gzip"));
-
-  const reader = stream.getReader();
+  });
+  const reader = stream.pipeThrough(new DecompressionStream("gzip")).getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let retained = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (!value || value.byteLength === 0) continue;
+      if (!value?.byteLength) continue;
       total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new ApiError(413, "CHUNK_TOO_LARGE", "チャンクの展開サイズが上限を超えています。");
+      if (total > limit) {
+        if (headBytes === undefined) {
+          throw new ApiError(413, "CHUNK_TOO_LARGE", "チャンクの展開サイズが上限を超えています。");
+        }
+        throw new ApiError(
+          413,
+          "DEBUG_FILE_TOO_LARGE",
+          `gzip 展開後のシンボルサイズが上限（${Math.round(limit / (1024 * 1024))}MiB）を超えています。`,
+        );
       }
-      chunks.push(value);
+      if (headBytes !== undefined && (retained >= headBytes || Number.isNaN(headBytes))) continue;
+      const chunk = headBytes === undefined ? value : value.slice(0, headBytes - retained);
+      chunks.push(chunk);
+      retained += chunk.byteLength;
     }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined);
+    throw err;
   } finally {
     reader.releaseLock();
   }
-  const out = new Uint8Array(total);
-  let offset = 0;
+  if (headBytes !== undefined && chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(retained);
+  let position = 0;
   for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
+    out.set(chunk, position);
+    position += chunk.byteLength;
   }
   return out;
 }
-
 export function isGzipBytes(bytes: Uint8Array): boolean {
   return bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
@@ -96,69 +106,14 @@ export async function streamGunzipHead(
   }
   const safeMaxBytes = Math.max(1, Math.trunc(maxBytes));
   const safeMaxDecompressed = Math.max(safeMaxBytes, Math.trunc(maxDecompressedBytes));
-  const sliceSize = 16 * 1024;
-  let offset = 0;
-
-  const compressedStream = new ReadableStream<BufferSource>({
-    pull(controller) {
-      if (offset >= bytes.byteLength) {
-        controller.close();
-        return;
-      }
-      const end = Math.min(bytes.byteLength, offset + sliceSize);
-      controller.enqueue(bytes.subarray(offset, end) as BufferSource);
-      offset = end;
-    },
-  });
-
-  const reader = compressedStream
-    .pipeThrough(new DecompressionStream("gzip") as unknown as TransformStream<BufferSource, Uint8Array>)
-    .getReader();
-
-  const headChunks: Uint8Array[] = [];
-  let headTotal = 0;
-  let totalDecompressed = 0;
-
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      totalDecompressed += value.byteLength;
-      if (totalDecompressed > safeMaxDecompressed) {
-        await reader.cancel().catch(() => undefined);
-        throw new ApiError(
-          413,
-          "DEBUG_FILE_TOO_LARGE",
-          `gzip 展開後のシンボルサイズが上限（${Math.round(safeMaxDecompressed / (1024 * 1024))}MiB）を超えています。`,
-        );
-      }
-      if (headTotal < safeMaxBytes) {
-        const take = Math.min(safeMaxBytes - headTotal, value.byteLength);
-        headChunks.push(value.slice(0, take));
-        headTotal += take;
-      }
-    }
+    const head = await decompress(bytes, safeMaxDecompressed, safeMaxBytes);
+    if (head.byteLength) return head;
+    throw new ApiError(400, "INVALID_GZIP", "gzip データが空または破損しています。");
   } catch (err) {
-    await reader.cancel().catch(() => undefined);
     if (err instanceof ApiError) throw err;
     throw new ApiError(400, "INVALID_GZIP", "gzip データの展開に失敗しました。");
-  } finally {
-    reader.releaseLock();
   }
-
-  if (totalDecompressed === 0 || headTotal === 0) {
-    throw new ApiError(400, "INVALID_GZIP", "gzip データが空または破損しています。");
-  }
-
-  if (headChunks.length === 1) return headChunks[0]!;
-  const out = new Uint8Array(headTotal);
-  let pos = 0;
-  for (const chunk of headChunks) {
-    out.set(chunk, pos);
-    pos += chunk.byteLength;
-  }
-  return out;
 }
 
 function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, fromIndex = 0): number {
@@ -338,10 +293,6 @@ function cleanMetadataText(raw: string, maxLen: number): string {
   return raw.replace(/[\u0000-\u001f\u007f]+/gu, "").trim().slice(0, maxLen);
 }
 
-function cleanAsciiMeta(raw: string, maxLen: number): string {
-  return cleanMetadataText(raw, maxLen).replace(/[^\x20-\x7e]/gu, "_");
-}
-
 export function parseBreakpadHeader(text: string): {
   arch: string;
   debugId: string;
@@ -379,6 +330,16 @@ export type DetectedDebugFileFormat = {
   extractedObjectName?: string;
 };
 
+function breakpadFormat(bp: ReturnType<typeof parseBreakpadHeader>): DetectedDebugFileFormat {
+  if (!bp) return { fileType: "breakpad" };
+  return {
+    fileType: "breakpad",
+    extractedDebugId: bp.debugId,
+    ...(bp.codeId ? { extractedCodeId: bp.codeId } : {}),
+    extractedArch: bp.arch,
+    extractedObjectName: bp.objectName,
+  };
+}
 export function detectDebugFileFormat(
   bytes: Uint8Array,
   filename: string,
@@ -416,61 +377,31 @@ export function detectDebugFileFormat(
   }
 
   const headText = utf8Decoder.decode(bytes.subarray(0, Math.min(bytes.byteLength, BREAKPAD_GZIP_HEADER_MAX_BYTES)));
-  if (headText.startsWith("MODULE ")) {
-    const bp = parseBreakpadHeader(headText);
-    return {
-      fileType: "breakpad",
-      ...(bp
-        ? {
-            extractedDebugId: bp.debugId,
-            ...(bp.codeId ? { extractedCodeId: bp.codeId } : {}),
-            extractedArch: bp.arch,
-            extractedObjectName: bp.objectName,
-          }
-        : {}),
-    };
-  }
+  if (headText.startsWith("MODULE ")) return breakpadFormat(parseBreakpadHeader(headText));
 
-  if (
-    explicit === "il2cpp_map"
-    || lowerName.includes("linenumbermappings")
-    || lowerName.endsWith(".il2cpp.json")
-  ) {
+  const il2cpp = explicit === "il2cpp_map" || lowerName.includes("linenumbermappings") || lowerName.endsWith(".il2cpp.json");
+  const sourcemap = explicit === "sourcemap" || lowerName.endsWith(".map");
+  if (il2cpp || sourcemap || headText.trimStart().startsWith("{")) {
     if (bytes.byteLength > JSON_SYMBOL_MAX_BYTES) {
-      throw new ApiError(413, "DEBUG_FILE_TOO_LARGE", "IL2CPP マップは 20MiB 以下にしてください。");
+      const label = il2cpp ? "IL2CPP マップは" : sourcemap ? "Source Map は" : "JSON 形式のシンボルは";
+      throw new ApiError(413, "DEBUG_FILE_TOO_LARGE", `${label} 20MiB 以下にしてください。`);
     }
-    const fullText = utf8Decoder.decode(bytes);
-    parseIl2CppLineMap(fullText);
-    return { fileType: "il2cpp_map" };
-  }
-
-  if (explicit === "sourcemap" || lowerName.endsWith(".map") || lowerName.endsWith(".js.map")) {
-    if (bytes.byteLength > JSON_SYMBOL_MAX_BYTES) {
-      throw new ApiError(413, "DEBUG_FILE_TOO_LARGE", "Source Map は 20MiB 以下にしてください。");
-    }
-    const fullText = utf8Decoder.decode(bytes);
-    const parsed = parseSourceMapV3(fullText);
-    return { fileType: "sourcemap", ...(parsed.debugId ? { extractedDebugId: parsed.debugId } : {}) };
-  }
-
-  const trimmedHead = headText.trimStart();
-  if (trimmedHead.startsWith("{")) {
-    if (bytes.byteLength > JSON_SYMBOL_MAX_BYTES) {
-      throw new ApiError(413, "DEBUG_FILE_TOO_LARGE", "JSON 形式のシンボルは 20MiB 以下にしてください。");
-    }
-    const fullText = utf8Decoder.decode(bytes);
-    try {
-      const parsedMap = parseSourceMapV3(fullText);
-      return { fileType: "sourcemap", ...(parsedMap.debugId ? { extractedDebugId: parsedMap.debugId } : {}) };
-    } catch {
+    const text = utf8Decoder.decode(bytes);
+    if (!il2cpp) {
       try {
-        parseIl2CppLineMap(fullText);
-        return { fileType: "il2cpp_map" };
-      } catch {
+        const { debugId } = parseSourceMapV3(text);
+        return { fileType: "sourcemap", ...(debugId ? { extractedDebugId: debugId } : {}) };
+      } catch (err) {
+        if (sourcemap) throw err;
       }
     }
+    try {
+      parseIl2CppLineMap(text);
+      return { fileType: "il2cpp_map" };
+    } catch (err) {
+      if (il2cpp) throw err;
+    }
   }
-
   if (explicit) return { fileType: explicit };
   if (lowerName.endsWith(".pdb")) return { fileType: "pdb" };
   if (lowerName.endsWith(".sym")) return { fileType: "breakpad" };
@@ -499,13 +430,7 @@ async function detectDebugFileFormatOrGzip(
         "gzip 圧縮シンボルに有効な Breakpad MODULE ヘッダが見つかりません。",
       );
     }
-    return {
-      fileType: "breakpad",
-      extractedDebugId: bp.debugId,
-      ...(bp.codeId ? { extractedCodeId: bp.codeId } : {}),
-      extractedArch: bp.arch,
-      extractedObjectName: bp.objectName,
-    };
+    return breakpadFormat(bp);
   }
   if (lowerName.endsWith(".sym.gz")) {
     throw new ApiError(400, "INVALID_GZIP", ".sym.gz ファイルは有効な gzip 形式である必要があります。");
@@ -527,14 +452,7 @@ export async function applySymbolUploadLimiter(limiter: RateLimit | undefined, k
 }
 
 export async function storeDebugFileBinary(
-  env: Pick<
-    ClipEnv,
-    | "DB"
-    | "CLIP_SYMBOLS"
-    | "CLIP_MAX_SYMBOLS_BYTES"
-    | "CLIP_PROJECT_SYMBOLS_MAX_BYTES"
-    | "CLIP_DAILY_R2_PUT_LIMIT"
-  >,
+  env: SymbolStorage,
   scope: { circleId: string; projectId: string },
   input: {
     bytes: Uint8Array;
@@ -572,154 +490,10 @@ export async function storeDebugFileBinary(
   );
   const release = cleanMetadataText(input.release ?? "", 100);
   const arch = cleanMetadataText(input.arch ?? detected.extractedArch ?? "", 32) || null;
-  const normalizedId = normalizeDebugIdKey(debugId);
-  const normalizedCodeId = codeId ? normalizeDebugIdKey(codeId) : "";
-
-  const projectMaxBytes = parsePositiveIntEnv(env.CLIP_PROJECT_SYMBOLS_MAX_BYTES, DEFAULT_PROJECT_SYMBOLS_MAX_BYTES);
-  const globalMaxBytes = parsePositiveIntEnv(env.CLIP_MAX_SYMBOLS_BYTES, DEFAULT_MAX_SYMBOLS_BYTES);
-  const r2PutLimit = parsePositiveIntEnv(env.CLIP_DAILY_R2_PUT_LIMIT, DEFAULT_DAILY_R2_PUT_LIMIT);
-
-  const existingRow = await env.DB.prepare(
-    `SELECT id, debug_id, size_bytes, r2_key, sha256
-     FROM debug_files
-     WHERE project_id = ? AND file_type = ? AND (debug_id = ? OR debug_id_norm = ?)
-     ORDER BY CASE WHEN debug_id = ? THEN 0 ELSE 1 END ASC
-     LIMIT 1`,
-  ).bind(scope.projectId, detected.fileType, debugId, normalizedId, debugId).first<{
-    id: string;
-    debug_id: string;
-    size_bytes: number;
-    r2_key: string;
-    sha256: string;
-  }>();
-
-  const canonicalDebugId = existingRow?.debug_id ?? debugId;
-  const canonicalNormalizedId = normalizeDebugIdKey(canonicalDebugId);
-  const r2Key = detected.fileType === "sourcemap"
-    ? `symbols/${scope.projectId}/sourcemap/${canonicalDebugId}.map`
-    : `symbols/${scope.projectId}/difs/${canonicalNormalizedId}/${detected.fileType}`;
-  const existingSize = Math.max(0, Number(existingRow?.size_bytes ?? 0));
-
-  await planAndRotateProjectSymbols(env, {
-    projectId: scope.projectId,
-    incomingBytes: input.bytes.byteLength,
-    existingSize,
-    excludeDebugFileId: existingRow?.id ?? null,
-    incomingRelease: release,
-    projectMaxBytes,
-    globalMaxBytes,
-    preserveR2Key: r2Key,
+  return persistDebugFile(env, scope, {
+    kind: "binary", bytes: input.bytes, fileType: detected.fileType,
+    debugId, codeId, arch, objectName, release, sha256,
   });
-
-  const deltaBytes = Math.max(0, input.bytes.byteLength - existingSize);
-  let reservedDelta = 0;
-  if (deltaBytes > 0) {
-    const ok = await reserveR2Bytes(env.DB, "symbols", deltaBytes, globalMaxBytes);
-    if (!ok) {
-      throw new ApiError(413, "SYMBOL_STORAGE_FULL", "デバッグシンボルストレージの全体容量上限に達しています。");
-    }
-    reservedDelta = deltaBytes;
-  }
-
-  const isExactDuplicate = Boolean(
-    existingRow
-    && existingRow.sha256 === sha256
-    && existingRow.r2_key === r2Key
-    && existingSize === input.bytes.byteLength,
-  );
-  if (env.CLIP_SYMBOLS) {
-    const alreadyInR2 = isExactDuplicate && typeof env.CLIP_SYMBOLS.head === "function"
-      ? Boolean(await env.CLIP_SYMBOLS.head(r2Key).catch(() => null))
-      : false;
-    if (!alreadyInR2) {
-      const putAllowed = await acquireIsolateLease(env.DB, {
-        metric: "r2_puts",
-        limit: r2PutLimit,
-        blockSize: 100,
-      });
-      if (!putAllowed) {
-        if (reservedDelta > 0) await releaseR2Bytes(env.DB, "symbols", reservedDelta).catch(() => undefined);
-        throw new ApiError(429, "RATE_LIMITED", "本日のストレージ書き込み上限に達しています。しばらくしてからやり直してください。");
-      }
-      try {
-        await env.CLIP_SYMBOLS.put(r2Key, input.bytes as BufferSource, {
-          httpMetadata: {
-            contentType: detected.fileType === "sourcemap" || detected.fileType === "il2cpp_map"
-              ? "application/json; charset=utf-8"
-              : "application/octet-stream",
-          },
-          customMetadata: {
-            projectId: scope.projectId,
-            debugId: canonicalDebugId,
-            fileType: detected.fileType,
-            objectName: cleanAsciiMeta(objectName, 200),
-            release: cleanAsciiMeta(release, 100),
-          },
-        });
-      } catch (err) {
-        if (reservedDelta > 0) await releaseR2Bytes(env.DB, "symbols", reservedDelta).catch(() => undefined);
-        throw err;
-      }
-    }
-  }
-
-  const id = existingRow?.id ?? crypto.randomUUID();
-  const uploadedAt = now();
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO debug_files (
-        id, project_id, circle_id, debug_id, code_id, debug_id_norm, code_id_norm, file_type, arch,
-        object_name, release, r2_key, size_bytes, sha256, uploaded_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(project_id, debug_id, file_type) DO UPDATE SET
-        code_id = COALESCE(excluded.code_id, debug_files.code_id),
-        debug_id_norm = excluded.debug_id_norm,
-        code_id_norm = CASE WHEN excluded.code_id_norm <> '' THEN excluded.code_id_norm ELSE debug_files.code_id_norm END,
-        arch = COALESCE(excluded.arch, debug_files.arch),
-        object_name = excluded.object_name,
-        release = CASE WHEN excluded.release <> '' THEN excluded.release ELSE debug_files.release END,
-        r2_key = excluded.r2_key,
-        size_bytes = excluded.size_bytes,
-        sha256 = excluded.sha256,
-        uploaded_at = excluded.uploaded_at`,
-    ).bind(
-      id,
-      scope.projectId,
-      scope.circleId,
-      canonicalDebugId,
-      codeId,
-      canonicalNormalizedId,
-      normalizedCodeId,
-      detected.fileType,
-      arch,
-      objectName,
-      release,
-      r2Key,
-      input.bytes.byteLength,
-      sha256,
-      uploadedAt,
-    ),
-    env.DB.prepare(
-      "UPDATE project_settings SET last_symbol_uploaded_at = ? WHERE project_id = ?",
-    ).bind(uploadedAt, scope.projectId),
-  ]);
-
-  if (existingSize > input.bytes.byteLength) {
-    await releaseR2Bytes(env.DB, "symbols", existingSize - input.bytes.byteLength).catch(() => undefined);
-  }
-
-  return {
-    id,
-    debugId: canonicalDebugId,
-    codeId,
-    fileType: detected.fileType,
-    arch,
-    objectName,
-    release,
-    sizeBytes: input.bytes.byteLength,
-    sha256,
-    uploadedAt,
-  };
 }
 
 export function rejectPublicDsnAuthOnSymbolRoutes(request: Request): void {

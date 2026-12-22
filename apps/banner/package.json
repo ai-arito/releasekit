@@ -6,28 +6,22 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "npm run cf-typegen && tsc --noEmit && vite build",
     "preview": "vite preview",
     "deploy": "npm run build && wrangler deploy",
     "deploy:check": "npm run build && wrangler deploy --dry-run",
-    "cf-typegen": "wrangler types",
+    "cf-typegen": "node -e \"import('node:fs').then(({existsSync})=>import('node:child_process').then(({execFileSync})=>execFileSync(process.execPath,['../../node_modules/wrangler/bin/wrangler.js','types',...(existsSync('wrangler.jsonc')?[]:['-c','wrangler.example.jsonc'])],{stdio:'inherit'})))\"",
     "db:migrate:local": "wrangler d1 migrations apply releasekit-banner --local",
     "db:migrate:remote": "wrangler d1 migrations apply releasekit-banner --remote",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "npm run cf-typegen && tsc --noEmit"
   },
   "dependencies": {
-    "@phosphor-icons/react": "2.1.10",
     "@sentry/cloudflare": "^11.23.0",
-    "@sentry/react": "^11.23.0",
     "@service-arito/banner-core": "0.1.0",
-    "@service-arito/brand": "5.3.0",
+    "@service-arito/brand": "5.3.1",
     "@service-arito/logset-core": "0.1.0",
-    "@service-arito/ui": "7.9.2",
-    "hono": "^4.13.23",
-    "modern-screenshot": "^4.7.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "react-router-dom": "^7.18.7",
+    "@service-arito/ui": "7.9.5",
+    "hono": "^5.0.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -35,11 +29,8 @@
     "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@playwright/test": "^1.65.2",
     "@types/node": "^26.6.11",
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1",
+    "vite": "^8.4.4",
     "vitest": "^4.1.12",
     "wrangler": "^4.171.0"
   },

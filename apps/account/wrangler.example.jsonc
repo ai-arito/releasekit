@@ -3,7 +3,7 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "releasekit-account",
   "main": "./worker/index.ts",
-  "compatibility_date": "2026-08-08",
+  "compatibility_date": "2026-12-01",
   "compatibility_flags": [
     "nodejs_compat",
     "global_fetch_strictly_public"
@@ -26,25 +26,7 @@
         "enabled": false
       }
     },
-    "Li1InternalApi": {
-      "type": "worker",
-      "cache": {
-        "enabled": false
-      }
-    },
     "BannerInternalApi": {
-      "type": "worker",
-      "cache": {
-        "enabled": false
-      }
-    },
-    "LogsetInternalApi": {
-      "type": "worker",
-      "cache": {
-        "enabled": false
-      }
-    },
-    "ClipInternalApi": {
       "type": "worker",
       "cache": {
         "enabled": false
@@ -126,23 +108,23 @@
       "id": "<YOUR_OAUTH_KV_ID>"
     }
   ],
-  // Replace each R2 placeholder with the bucket name.
+  // Replace each R2 example bucket name with your own bucket name before deploying.
   "r2_buckets": [
     {
       "binding": "MEDIA",
-      "bucket_name": "<YOUR_MEDIA_BUCKET_ID>"
+      "bucket_name": "releasekit-media"
     },
     {
       "binding": "BANNER_MEDIA",
-      "bucket_name": "<YOUR_BANNER_MEDIA_BUCKET_ID>"
+      "bucket_name": "releasekit-banner-media"
     },
     {
       "binding": "CLIP_EVENTS",
-      "bucket_name": "<YOUR_CLIP_EVENTS_BUCKET_ID>"
+      "bucket_name": "releasekit-clip-events"
     },
     {
       "binding": "CLIP_SYMBOLS",
-      "bucket_name": "<YOUR_CLIP_SYMBOLS_BUCKET_ID>"
+      "bucket_name": "releasekit-clip-symbols"
     }
   ],
   // Email Routing is optional for inbound mail. Verify the sender for outbound registration mail.
@@ -264,7 +246,7 @@
   "triggers": {
     "crons": [
       "17 3 * * *",
-      "*/10 * * * *"
+      "*/30 * * * *"
     ]
   },
   "version_metadata": {

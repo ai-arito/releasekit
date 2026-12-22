@@ -19,7 +19,6 @@
     "isolatedModules": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
-    "jsx": "react-jsx",
     "noUncheckedIndexedAccess": true,
     "noFallthroughCasesInSwitch": true,
     "types": [
@@ -27,7 +26,6 @@
     ]
   },
   "include": [
-    "src",
     "shared",
     "worker",
     "tests",

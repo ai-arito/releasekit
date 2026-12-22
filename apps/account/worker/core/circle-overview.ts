@@ -5,10 +5,10 @@ import type { Bindings } from "../types";
 const exact = (value: number) => ({ value, precision: "exact" as const });
 
 export async function circleOverview(env: Bindings, circleId: string, permissions: Set<Permission>): Promise<CircleOverview> {
-  const { results: works } = await env.DB.prepare(
+  const workRows = env.DB.prepare(
     "SELECT id, name FROM works WHERE circle_id = ? AND status = 'active' ORDER BY name COLLATE NOCASE, id",
   ).bind(circleId).all<{ id: string; name: string }>();
-  const active = new Set(works.map(work => work.id));
+  const activeIds = workRows.then(({ results }) => new Set(results.map(work => work.id)));
   const asOf = Date.now();
   const banners = new Map<string, number>();
   const releases = new Map<string, string>();
@@ -28,6 +28,7 @@ export async function circleOverview(env: Bindings, circleId: string, permission
       const rows = await env.LI1_DB.prepare(
         "SELECT work_id, COUNT(*) AS n FROM links WHERE circle_id = ? AND work_id IS NOT NULL GROUP BY work_id",
       ).bind(circleId).all<{ work_id: string; n: number }>();
+      const active = await activeIds;
       return { links: exact(rows.results.reduce((n, row) => n + (active.has(row.work_id) ? row.n : 0), 0)) };
     }),
     read("banner.view", async () => {
@@ -42,6 +43,7 @@ export async function circleOverview(env: Bindings, circleId: string, permission
              WHERE v.banner_id = b.id)
          GROUP BY b.work_id`,
       ).bind(asOf, asOf, asOf, circleId).all<{ work_id: string; live: number; scheduled: number }>();
+      const active = await activeIds;
       let live = 0;
       let scheduled = 0;
       for (const row of rows.results) {
@@ -60,6 +62,7 @@ export async function circleOverview(env: Bindings, circleId: string, permission
             AND e.published_at > ? ORDER BY e.published_at, e.created_at DESC, e.id DESC LIMIT 1) AS next
          FROM changelog_outputs o WHERE o.circle_id = ?`,
       ).bind(asOf, asOf, circleId).all<{ work_id: string; published: number; next: string | null }>();
+      const active = await activeIds;
       const seen = new Set<string>();
       let published = 0;
       let scheduled = 0;
@@ -77,11 +80,14 @@ export async function circleOverview(env: Bindings, circleId: string, permission
         `SELECT project_id, COUNT(*) AS n FROM error_issues WHERE circle_id = ? AND status = 'open' GROUP BY project_id
          UNION ALL SELECT project_id, 0 FROM project_settings WHERE circle_id = ?`,
       ).bind(circleId, circleId).all<{ project_id: string; n: number }>();
+      const active = await activeIds;
       let count: number | null = null;
       for (const row of rows.results) if (active.has(row.project_id)) count = (count ?? 0) + row.n;
       return count === null ? null : { attention: exact(count), unresolved: exact(count) };
     }),
+    activeIds,
   ]);
+  const { results: works } = await workRows;
   const schedules = works.flatMap(({ id, name }) => banners.has(id) || releases.has(id)
     ? [{ workId: id, name, banners: banners.get(id) ?? 0, version: releases.get(id) ?? null }]
     : []);

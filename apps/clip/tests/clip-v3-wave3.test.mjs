@@ -3,35 +3,27 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { gunzipSync, gzipSync, deflateSync, deflateRawSync } from "node:zlib";
-import { readdirSync } from "node:fs";
-import { mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { build as esbuild } from "esbuild";
-import { CIRCLE_ID, USER_ID, ACCOUNT_SESSION_ID, clipRuntime, seedAccount } from "./account-fixture.mjs";
+import { readFile, rm } from "node:fs/promises";
+import { resolve } from "node:path";
+import { CIRCLE_ID, USER_ID, ACCOUNT_SESSION_ID, seedAccount } from "./account-fixture.mjs";
+import {
+  PROJECT_ID,
+  PROJECT_B_ID,
+  seedProjects,
+  postEnvelope,
+  repo,
+  clipWorker,
+  createImporter,
+  workerPlugins,
+  buildBinaryEnvelope,
+  startClip,
+  loadMigrations,
+} from "./v3-harness.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, "..");
 const tmpDir = resolve(repo, "test-results/wave3-unit-bundles");
-
-function collectEsModules(rootDir, entryPath) {
-  const entry = resolve(entryPath);
-  const files = [];
-  const walk = (dir) => {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const full = resolve(dir, d.name);
-      if (d.isDirectory()) walk(full);
-      else if (d.isFile() && full.endsWith(".js") && full !== entry) files.push(full);
-    }
-  };
-  walk(rootDir);
-  files.sort();
-  return [entry, ...files].map((path) => ({ type: "ESModule", path }));
-}
+const importTs = createImporter(tmpDir, workerPlugins);
 
 const CIRCLE_DEL_ID = "11111111-1111-4111-8111-222222222222";
-const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
-const PROJECT_B_ID = "33333333-3333-4333-8333-333333333333";
 const PROJECT_DEL_ID = "44444444-4444-4444-8444-555555555555";
 const SESSION_TOKEN = "wave3-session-token-value-1234567890";
 const TOKEN_ENCRYPTION_KEY = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
@@ -42,57 +34,6 @@ function sha256Hex(value) {
 
 function sha256Base64Url(value) {
   return createHash("sha256").update(value).digest("base64url");
-}
-
-async function importTs(relPath) {
-  await mkdir(tmpDir, { recursive: true });
-  const outFile = resolve(tmpDir, `${relPath.replace(/[^a-zA-Z0-9]/g, "_")}.mjs`);
-  await esbuild({
-    entryPoints: [resolve(repo, relPath)],
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node20",
-    outfile: outFile,
-    plugins: [
-      {
-        name: "stub-cf-workers",
-        setup(build) {
-          build.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
-            path: "cloudflare:workers",
-            namespace: "stub-cf",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "stub-cf" }, () => ({
-            contents: "export class WorkerEntrypoint {}",
-            loader: "js",
-          }));
-          build.onResolve({ filter: /^@sentry\/cloudflare$/ }, () => ({
-            path: "@sentry/cloudflare",
-            namespace: "stub-sentry",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "stub-sentry" }, () => ({
-            contents: "export function captureException() {}",
-            loader: "js",
-          }));
-        },
-      },
-    ],
-  });
-  return import(`${pathToFileURL(outFile).href}?t=${Date.now()}`);
-}
-
-function buildBinaryEnvelope(headerObj, items) {
-  const parts = [Buffer.from(`${JSON.stringify(headerObj)}\n`, "utf8")];
-  for (const item of items) {
-    const payloadBuf = Buffer.isBuffer(item.payload)
-      ? item.payload
-      : Buffer.from(typeof item.payload === "string" ? item.payload : JSON.stringify(item.payload), "utf8");
-    const itemHeader = { ...item.header, length: payloadBuf.byteLength };
-    parts.push(Buffer.from(`${JSON.stringify(itemHeader)}\n`, "utf8"));
-    parts.push(payloadBuf);
-    parts.push(Buffer.from("\n", "utf8"));
-  }
-  return Buffer.concat(parts);
 }
 
 function parseMultipartSimple(buf, contentType) {
@@ -306,19 +247,6 @@ function startWave3MockSymbolicator(getClipOrigin) {
   });
 }
 
-async function runMigrationSql(db, sqlText) {
-  const statements = sqlText
-    .split(/\r?\n/u)
-    .filter((line) => !line.trim().startsWith("--"))
-    .join("\n")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  for (const sql of statements) {
-    await db.prepare(sql).run();
-  }
-}
-
 function makeLargeBreakpadSymGz({ debugId, codeId, objectName = "os-kotone.pdb", primaryFn = "Kotone::RenderFrame" }) {
   const lines = [
     `MODULE windows x86_64 ${debugId} ${objectName}`,
@@ -335,9 +263,9 @@ function makeLargeBreakpadSymGz({ debugId, codeId, objectName = "os-kotone.pdb",
 }
 
 test("Wave 3 Unit: 200 MiB config, Breakpad INFO CODE_ID, 16 KiB streaming gunzip head", async () => {
-  const budget = await importTs("worker/core/budget-governor.ts");
+  const budget = await importTs(clipWorker);
   const symbolsMod = await importTs("worker/routes/symbols.ts");
-  const facetsMod = await importTs("worker/core/issue-facets.ts");
+  const facetsMod = await importTs(clipWorker);
 
   assert.equal(budget.DEFAULT_MAX_SYMBOLS_BYTES, 1_288_490_188);
   assert.equal(budget.DEFAULT_PROJECT_SYMBOLS_MAX_BYTES, 200 * 1024 * 1024);
@@ -460,14 +388,14 @@ test("Wave 3 Unit: 200 MiB config, Breakpad INFO CODE_ID, 16 KiB streaming gunzi
   assert.equal(facetsMod.normalizeOsFacetValue("", "", "unknown"), "");
   assert.equal(facetsMod.MAX_ISSUE_FACETS_PER_TYPE, 32);
 
-  const proxyMod = await importTs("worker/core/symbol-proxy.ts");
+  const proxyMod = await importTs(clipWorker);
   assert.throws(
     () => proxyMod.parseNativeSymbolRequestPath("------/debuginfo"),
     (err) => err?.status === 400 && err?.code === "INVALID_SYMBOL_PATH",
   );
 
   // Weekly Security Unit: envelope decompression limits, streaming gzip/deflate, and 256 MiB .sym.gz bomb cap
-  const envSecMod = await importTs("worker/core/sentry-envelope.ts");
+  const envSecMod = await importTs(clipWorker);
   assert.equal(envSecMod.ENVELOPE_DECOMPRESSED_MAX_BYTES, 25 * 1024 * 1024);
   assert.equal(symbolsMod.BREAKPAD_GZIP_MAX_DECOMPRESSED_BYTES, 256 * 1024 * 1024);
 
@@ -576,71 +504,39 @@ test("Wave 3 Unit: 200 MiB config, Breakpad INFO CODE_ID, 16 KiB streaming gunzi
 });
 
 test("Wave 3 Integration (Miniflare): Bug A, Bug B, facets, search, deletions, 180d cleanup, .sym.gz & proxy priority", { timeout: 240000 }, async () => {
-  const migrationsDir = resolve(repo, "database/migrations");
-  const migrationFiles = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
-  const migrationMap = new Map(
-    await Promise.all(migrationFiles.map(async (f) => [f, await readFile(resolve(migrationsDir, f), "utf8")])),
-  );
+  const migrate = await loadMigrations();
 
   let clipOrigin = "";
   const mockSym = await startWave3MockSymbolicator(() => clipOrigin);
   let mf = null;
 
   try {
-    mf = clipRuntime({
-      host: "127.0.0.1",
-      port: 0,
-      workers: [
-        {
-          name: "releasekit-clip",
-          modulesRoot: resolve(repo, "dist/clip_arito"),
-          modules: collectEsModules(resolve(repo, "dist/clip_arito"), resolve(repo, "dist/clip_arito/index.js")),
-          compatibilityDate: "2026-08-08",
-          compatibilityFlags: ["nodejs_compat"],
-          assets: {
-            directory: resolve(repo, "dist/client"),
-            binding: "ASSETS",
-            routerConfig: { has_user_worker: true },
-            assetConfig: { not_found_handling: "single-page-application" },
-          },
-          d1Databases: { DB: "clip-wave3-db" },
-          r2Buckets: {
-            CLIP_INGEST_RAW: "clip-wave3-raw",
-            CLIP_EVENTS: "clip-wave3-events",
-            CLIP_SYMBOLS: "clip-wave3-symbols",
-          },
-          ratelimits: {
-            SSO_IP_LIMITER: { namespace_id: "6001", simple: { limit: 1000, period: 60 } },
-            SSO_TOTAL_LIMITER: { namespace_id: "6002", simple: { limit: 1000, period: 60 } },
-            INGEST_IP_LIMITER: { namespace_id: "6003", simple: { limit: 5000, period: 60 } },
-            INGEST_CONNECTOR_LIMITER: { namespace_id: "6004", simple: { limit: 5000, period: 60 } },
-            INGEST_GLOBAL_LIMITER: { namespace_id: "6005", simple: { limit: 5000, period: 60 } },
-            SYMBOL_UPLOAD_LIMITER: { namespace_id: "6006", simple: { limit: 5000, period: 60 } },
-          },
-          bindings: {
-            APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://releasekit.app",
-            SSO_CLIENT_ID: "clip",
-            SESSION_TTL_DAYS: "30",
-            TOKEN_ENCRYPTION_KEY,
-            SERVICE_EMERGENCY_STOP: "false",
-            SYMBOLICATOR_URL: mockSym.url,
-          },
-        },
-      ],
+    mf = startClip({
+      name: "clip-wave3",
+      token: TOKEN_ENCRYPTION_KEY,
+      namespace: 6001,
+      limits: {
+        SSO_IP_LIMITER: 1000,
+        SSO_TOTAL_LIMITER: 1000,
+        INGEST_IP_LIMITER: 5000,
+        INGEST_CONNECTOR_LIMITER: 5000,
+        INGEST_GLOBAL_LIMITER: 5000,
+        SYMBOL_UPLOAD_LIMITER: 5000,
+      },
+      bindings: {
+        SYMBOLICATOR_URL: mockSym.url,
+      },
     });
 
     const mfUrl = await mf.ready;
-    const accountOrigin = await seedAccount(mf, SESSION_TOKEN, [PROJECT_ID, PROJECT_B_ID]);
+    const { accountOrigin, authHeaders } = await seedProjects(mf, SESSION_TOKEN);
     clipOrigin = `http://localhost:${mfUrl.port}`;
     const db = await mf.getD1Database("DB");
     const r2Events = await mf.getR2Bucket("CLIP_EVENTS");
     const r2Symbols = await mf.getR2Bucket("CLIP_SYMBOLS");
     const { CLIP_HUB: clipHub } = await mf.getBindings("releasekit-account");
 
-    for (const file of migrationFiles.filter((f) => f < "0010_")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file < "0010_");
 
     const nowMs = Date.now();
 
@@ -665,7 +561,7 @@ test("Wave 3 Integration (Miniflare): Bug A, Bug B, facets, search, deletions, 1
       ) VALUES (?, ?, ?, ?, 'bf-ev-1', 1, 'godot', '', 'PreErr', 'old', '', '[]', '0.9.0', 'Linux', '', '{}', '[]', 2, 'rh-bf', ?, ?, 'Linux', '6.8', 'AMD Radeon RX 7800 XT')`,
     ).bind("90000000-0000-4000-8000-000000000002", backfillIssueId, CIRCLE_ID, PROJECT_ID, nowMs - 10_000, nowMs - 10_000).run();
 
-    await runMigrationSql(db, migrationMap.get("0010_wave3_search_facets_and_rotation.sql"));
+    await migrate(db, (file) => file >= "0010_");
 
     const backfilledFacets = await db.prepare(
       "SELECT facet_type, facet_value, occurrence_count FROM issue_facets WHERE issue_id = ? ORDER BY facet_type ASC",
@@ -679,10 +575,6 @@ test("Wave 3 Integration (Miniflare): Bug A, Bug B, facets, search, deletions, 1
       ],
     );
 
-    const authHeaders = {
-      Cookie: `__Host-account_session=${SESSION_TOKEN}`,
-      Origin: accountOrigin,
-    };
     const hubAuth = {
       account: { id: USER_ID, email: "creator@example.com", displayName: "Wave3 Creator", avatarUrl: null, theme: "dark" },
       circles: [
@@ -741,7 +633,7 @@ test("Wave 3 Integration (Miniflare): Bug A, Bug B, facets, search, deletions, 1
     };
     const [sharedMod, envMod] = await Promise.all([
       importTs("shared/clip-sentry.ts"),
-      importTs("worker/core/sentry-envelope.ts"),
+      importTs(clipWorker),
     ]);
     const normalizedPending = envMod.normalizeSentryEventPayload(rawEventPayload, {
       hasMinidump: true,
@@ -1340,11 +1232,7 @@ test("Wave 3 Integration (Miniflare): Bug A, Bug B, facets, search, deletions, 1
 });
 
 test("Wave 3 Rotation & Idempotency (Miniflare): old releases evicted before release='' SDK symbols, global guard, duplicate 201", { timeout: 120000 }, async () => {
-  const migrationsDir = resolve(repo, "database/migrations");
-  const migrationFiles = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
-  const migrationMap = new Map(
-    await Promise.all(migrationFiles.map(async (f) => [f, await readFile(resolve(migrationsDir, f), "utf8")])),
-  );
+  const migrate = await loadMigrations();
 
   // Use padded unique Breakpad .sym.gz payloads with predictable compressed byte sizes
   const makeSizedSymGz = (debugId, label, extraUniqueChars) => {
@@ -1375,52 +1263,32 @@ test("Wave 3 Rotation & Idempotency (Miniflare): old releases evicted before rel
 
   let mf = null;
   try {
-    mf = clipRuntime({
-      host: "127.0.0.1",
-      port: 0,
-      workers: [
-        {
-          name: "releasekit-clip",
-          modulesRoot: resolve(repo, "dist/clip_arito"),
-          modules: collectEsModules(resolve(repo, "dist/clip_arito"), resolve(repo, "dist/clip_arito/index.js")),
-          compatibilityDate: "2026-08-08",
-          compatibilityFlags: ["nodejs_compat"],
-          d1Databases: { DB: "clip-rot-db" },
-          r2Buckets: {
-            CLIP_INGEST_RAW: "clip-rot-raw",
-            CLIP_EVENTS: "clip-rot-events",
-            CLIP_SYMBOLS: "clip-rot-symbols",
-          },
-          ratelimits: { SYMBOL_UPLOAD_LIMITER: { namespace_id: "7001", simple: { limit: 1000, period: 60 } } },
-          bindings: {
-            APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://releasekit.app",
-            SSO_CLIENT_ID: "clip",
-            SESSION_TTL_DAYS: "30",
-            TOKEN_ENCRYPTION_KEY,
-            SERVICE_EMERGENCY_STOP: "false",
-            CLIP_PROJECT_SYMBOLS_MAX_BYTES: String(projectCap),
-            CLIP_MAX_SYMBOLS_BYTES: String(globalCap),
-          },
-        },
-      ],
+    mf = startClip({
+      name: "clip-rot",
+      token: TOKEN_ENCRYPTION_KEY,
+      namespace: 7001,
+      limits: {
+        SYMBOL_UPLOAD_LIMITER: 1000,
+      },
+      assets: false,
+      bindings: {
+        CLIP_PROJECT_SYMBOLS_MAX_BYTES: String(projectCap),
+        CLIP_MAX_SYMBOLS_BYTES: String(globalCap),
+      },
     });
 
     const mfUrl = await mf.ready;
-    const accountOrigin = await seedAccount(mf, SESSION_TOKEN, [PROJECT_ID, PROJECT_B_ID]);
+    const { accountOrigin, authHeaders } = await seedProjects(mf, SESSION_TOKEN);
     const clipOrigin = `http://localhost:${mfUrl.port}`;
     const db = await mf.getD1Database("DB");
     const r2Symbols = await mf.getR2Bucket("CLIP_SYMBOLS");
 
-    for (const file of migrationFiles) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db);
     const nowMs = Date.now();
     await db.prepare(
       "INSERT INTO project_settings (project_id, circle_id, enabled, ingest_token_enc, ingest_token_digest, ingest_token_hint, token_rotated_at, created_at, updated_at) VALUES (?, ?, 1, 'e', 'd', '0000', ?, ?, ?)",
     ).bind(PROJECT_ID, CIRCLE_ID, nowMs, nowMs, nowMs).run();
 
-    const authHeaders = { Cookie: `__Host-account_session=${SESSION_TOKEN}`, Origin: accountOrigin };
 
     async function uploadDif(buf, filename, release, extraQuery = "") {
       const form = new FormData();
@@ -1500,49 +1368,24 @@ test("Wave 3 Rotation & Idempotency (Miniflare): old releases evicted before rel
 });
 
 test("Weekly Security Integration (Miniflare): workScoped, store/bomb limits, pre-decompress limiter, revocable clip_sym_, Account session revocation", { timeout: 180000 }, async () => {
-  const migrationsDir = resolve(repo, "database/migrations");
-  const migrationFiles = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
-  const migrationMap = new Map(
-    await Promise.all(migrationFiles.map(async (f) => [f, await readFile(resolve(migrationsDir, f), "utf8")])),
-  );
+  const migrate = await loadMigrations();
 
   let mf = null;
   try {
-    mf = clipRuntime({
-      host: "127.0.0.1",
-      port: 0,
-      workers: [
-        {
-          name: "releasekit-clip",
-          modulesRoot: resolve(repo, "dist/clip_arito"),
-          modules: collectEsModules(resolve(repo, "dist/clip_arito"), resolve(repo, "dist/clip_arito/index.js")),
-          compatibilityDate: "2026-08-08",
-          compatibilityFlags: ["nodejs_compat"],
-          d1Databases: { DB: "clip-sec-db" },
-          r2Buckets: {
-            CLIP_INGEST_RAW: "clip-sec-raw",
-            CLIP_EVENTS: "clip-sec-events",
-            CLIP_SYMBOLS: "clip-sec-symbols",
-          },
-          ratelimits: {
-            SSO_IP_LIMITER: { namespace_id: "8001", simple: { limit: 1000, period: 60 } },
-            SSO_TOTAL_LIMITER: { namespace_id: "8002", simple: { limit: 1000, period: 60 } },
-            INGEST_IP_LIMITER: { namespace_id: "8003", simple: { limit: 1000, period: 60 } },
-            INGEST_CONNECTOR_LIMITER: { namespace_id: "8004", simple: { limit: 2, period: 60 } },
-            INGEST_GLOBAL_LIMITER: { namespace_id: "8005", simple: { limit: 1000, period: 60 } },
-            INGEST_SESSION_LIMITER: { namespace_id: "8006", simple: { limit: 1000, period: 60 } },
-            SYMBOL_UPLOAD_LIMITER: { namespace_id: "8007", simple: { limit: 1000, period: 60 } },
-          },
-          bindings: {
-            APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://releasekit.app",
-            SSO_CLIENT_ID: "clip",
-            SESSION_TTL_DAYS: "30",
-            TOKEN_ENCRYPTION_KEY,
-            SERVICE_EMERGENCY_STOP: "false",
-          },
-        },
-      ],
+    mf = startClip({
+      name: "clip-sec",
+      token: TOKEN_ENCRYPTION_KEY,
+      namespace: 8001,
+      limits: {
+        SSO_IP_LIMITER: 1000,
+        SSO_TOTAL_LIMITER: 1000,
+        INGEST_IP_LIMITER: 1000,
+        INGEST_CONNECTOR_LIMITER: 2,
+        INGEST_GLOBAL_LIMITER: 1000,
+        INGEST_SESSION_LIMITER: 1000,
+        SYMBOL_UPLOAD_LIMITER: 1000,
+      },
+      assets: false,
     });
 
     const mfUrl = await mf.ready;
@@ -1551,9 +1394,7 @@ test("Weekly Security Integration (Miniflare): workScoped, store/bomb limits, pr
     const r2Symbols = await mf.getR2Bucket("CLIP_SYMBOLS");
     const { CLIP_HUB: clipHub } = await mf.getBindings("releasekit-account");
 
-    for (const file of migrationFiles) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db);
 
     const nowMs = Date.now();
     const accountDb = await mf.getD1Database("DB", "releasekit-account");
@@ -1594,6 +1435,40 @@ test("Weekly Security Integration (Miniflare): workScoped, store/bomb limits, pr
       assert.equal(res.status, 200, JSON.stringify(json));
       return json.data;
     }
+
+    const viewer = crypto.randomUUID();
+    const viewerToken = crypto.randomUUID();
+    const viewerGroup = crypto.randomUUID();
+    await accountDb.batch([
+      accountDb.prepare("INSERT INTO users(id,email,email_verified_at,display_name,status,webauthn_user_id,created_at,updated_at) VALUES(?,'viewer@example.com',?,'Viewer','active',?,?,?)").bind(viewer, nowMs, viewer, nowMs, nowMs),
+      accountDb.prepare("INSERT INTO sessions(id,user_id,token_hash,device_name,user_agent,created_at,last_used_at,expires_at,absolute_expires_at) VALUES(?,?,?,'test','test',?,?,?,?)").bind(crypto.randomUUID(), viewer, sha256Base64Url(viewerToken), nowMs, nowMs, nowMs + 600000, nowMs + 600000),
+      accountDb.prepare("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'member',?)").bind(CIRCLE_ID, viewer, nowMs),
+      accountDb.prepare("INSERT INTO permission_groups(id,circle_id,name,description,is_default,is_system,created_at,updated_at) VALUES(?,?,'Viewer','',0,0,?,?)").bind(viewerGroup, CIRCLE_ID, nowMs, nowMs),
+      accountDb.prepare("INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,'clip.view'),(?,'work.view')").bind(viewerGroup, viewerGroup),
+      accountDb.prepare("INSERT INTO member_permission_groups(circle_id,user_id,group_id,assigned_at) VALUES(?,?,?,?)").bind(CIRCLE_ID, viewer, viewerGroup, nowMs),
+    ]);
+    const projectInput = { circleId: CIRCLE_ID, projectId: PROJECT_ID };
+    async function checkCredentials(authorization, expected) {
+      for (const path of ["setup", "dsn", "plugins/rpgmaker"]) {
+        const res = await fetch(accountOrigin + "/api/v1/clip/projects/" + PROJECT_ID + "/" + path, {
+          headers: { Cookie: "__Host-account_session=" + viewerToken, Origin: accountOrigin },
+        });
+        assert.equal(res.status, path === "setup" ? 200 : expected, path);
+      }
+      for (const [name, input] of [["get_dsn_setup", projectInput], ["get_plugin_bundle", { ...projectInput, engine: "tyrano" }]]) {
+        const res = await clipHub.fetch("https://clip.internal/tools/call", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ authorization, name, input }),
+        });
+        assert.equal(res.status, expected, name);
+      }
+    }
+    await checkCredentials({
+      ...scopedHubAuth,
+      circles: scopedHubAuth.circles.map(circle => ({ ...circle, permissions: ["clip.view"] })),
+    }, 403);
+    await accountDb.prepare("INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,'clip.manage')").bind(viewerGroup).run();
+    await checkCredentials(scopedHubAuth, 200);
 
     const dsnOut = await callHub("get_dsn_setup", { circleId: CIRCLE_ID, projectId: PROJECT_ID });
     const publicKey = new URL(dsnOut.dsn).username;
@@ -1645,11 +1520,7 @@ test("Weekly Security Integration (Miniflare): workScoped, store/bomb limits, pr
       { event_id: "b1111111111140008000000000000001" },
       [{ header: { type: "session" }, payload: { sid: "b1111111111140008000000000000001", status: "ok", attrs: { release: "1.0.0", environment: "production" } } }],
     );
-    const sessAllowed = await fetch(`${clipOrigin}/api/${PROJECT_B_ID}/envelope/?sentry_key=${publicKeyB}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: smallSessEnv,
-    });
+    const sessAllowed = await postEnvelope(`${clipOrigin}/api/${PROJECT_B_ID}/envelope/?sentry_key=${publicKeyB}`, smallSessEnv);
     assert.equal(sessAllowed.status, 200, "Small session-only envelope must remain isolated from INGEST_CONNECTOR_LIMITER");
 
     // 3. Fix #2: 260 MiB .sym.gz bomb rejected on live HTTP upload with 413 DEBUG_FILE_TOO_LARGE

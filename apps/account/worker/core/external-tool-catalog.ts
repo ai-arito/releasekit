@@ -5,7 +5,8 @@ import {
 } from "../../shared/account-tools";
 import { ACCOUNT_TOOL_INPUT_SCHEMAS, requiredScopeForTool, accountToolUsageScope } from "./account-tools";
 import { sha256 } from "./crypto";
-import type { HubToolDescriptor, UnavailableHubService } from "./hub-tools";
+import type { Bindings } from "../types";
+import { loadHubToolCatalog, type HubToolDescriptor, type UnavailableHubService } from "./hub-tools";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -34,10 +35,27 @@ function buildAccountTools() {
 
 let cachedAccountTools: ReturnType<typeof buildAccountTools> | undefined;
 
-export async function externalToolCatalog(serviceTools: readonly HubToolDescriptor[], unavailableServices: readonly UnavailableHubService[] = []) {
+type Transport = "remote_mcp" | "integration_api";
+const catalogs = new Map<Transport, Awaited<ReturnType<typeof buildCatalog>>>();
+
+export async function externalToolCatalog(env: Bindings, transport: Transport) {
+  const cached = catalogs.get(transport);
+  if (cached) return cached;
+  const { tools, unavailableServices } = await loadHubToolCatalog(env);
+  const catalog = await buildCatalog(tools, unavailableServices, transport);
+  if (!unavailableServices.length) catalogs.set(transport, catalog);
+  return catalog;
+}
+
+async function buildCatalog(serviceTools: readonly HubToolDescriptor[], unavailableServices: readonly UnavailableHubService[], transport: Transport) {
   const accountTools = cachedAccountTools ??= buildAccountTools();
   const tools = [
-    ...accountTools,
+    ...accountTools.map(tool => transport === "integration_api" && tool.name === "get_account" ? {
+      ...tool,
+      description: "本人が同意した利用者連携で、本人の利用者IDのみを取得します。",
+      requiredScope: "circles.read" as const,
+      requiredPermissions: { allOf: ["circle.view"], anyOf: [] },
+    } : tool),
     ...serviceTools.map((tool) => ({
       name: tool.namespacedName,
       title: tool.title,

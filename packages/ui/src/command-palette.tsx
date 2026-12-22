@@ -119,7 +119,7 @@ export function CommandPalette({
     setAiResults(null);
     aiController.current?.abort();
     if (!search.current) return;
-    const timer = setTimeout(() => {
+    const run = () => {
       void search.current!(query, abort.signal)
         .then((v) => {
           if (abort.signal.aborted) return;
@@ -136,7 +136,9 @@ export function CommandPalette({
         .finally(() => {
           if (!abort.signal.aborted) setLoading(false);
         });
-    }, 150);
+    };
+    const timer = query ? setTimeout(run, 150) : undefined;
+    if (!query) run();
     return () => {
       clearTimeout(timer);
       abort.abort();
@@ -151,10 +153,14 @@ export function CommandPalette({
     ),
     ...remote,
   ];
-  const unique = candidates.filter(
-    (item, i, arr) => arr.findIndex((j) => j.id === item.id) === i,
-  );
-  const ordered = groups.flatMap((g) => unique.filter((i) => i.group === g.id));
+  const seen = new Set<string>();
+  const unique = candidates.filter(item => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  });
+  const ordered = groups.flatMap(g => unique.filter(i => i.group === g.id));
+  const indices = new Map(ordered.map((item, position) => [item, position]));
   const active = ordered[Math.min(index, Math.max(0, ordered.length - 1))];
   const aiRow = Boolean((onAiSearch || aiAvailability) && needle && !aiResults);
   const aiDisabled = busy || !onAiSearch || aiAvailability?.enabled === false;
@@ -284,7 +290,7 @@ export function CommandPalette({
                       key={item.id}
                       className={`palette__item${selected ? " is-active" : ""}`}
                       onMouseDown={(e) => e.preventDefault()}
-                      onMouseMove={() => setIndex(ordered.indexOf(item))}
+                      onMouseEnter={() => setIndex(indices.get(item) ?? 0)}
                       onClick={() => {
                         void choose(item);
                       }}
@@ -310,7 +316,7 @@ export function CommandPalette({
             aria-disabled={aiDisabled}
             className={`palette__item palette__ai${aiActive ? " is-active" : ""}`}
             onMouseDown={(e) => e.preventDefault()}
-            onMouseMove={() => setIndex(ordered.length)}
+            onMouseEnter={() => setIndex(ordered.length)}
             onClick={() => void ai()}
           >
             <span className="palette__glyph" aria-hidden="true"><Sparkle size={18} /></span>

@@ -7,14 +7,14 @@ import type { SavedWorkContext, WorkContextSnapshot } from '@service-arito/brand
 import { remainingLabel } from './format';
 import type { AccountBootstrap, AccountSnapshot, Work } from './types';
 
-export type WorkContextProblem =
+type WorkContextProblem =
   | { kind: 'invalid'; message: string }
   | { kind: 'deletion-requested'; message: string }
   | { kind: 'not-member'; message: string }
   | { kind: 'work-unavailable'; message: string; circleId: string }
   | { kind: 'failed'; message: string };
 
-function parseWorkContext(path: string): WorkContext | null {
+export function parseWorkContext(path: string): WorkContext | null {
   try { return readWorkContext('account', new URL(path, ACCOUNT_ORIGIN)); } catch { return null; }
 }
 
@@ -59,6 +59,10 @@ function resolveFromBootstrap(
     return { key, context: {}, work: null, error: circleProblem(bootstrap, context.circleId) };
   }
   if (!context.workId) return { key, context, work: null, error: null };
+  const selected = bootstrap.selectedCircle;
+  if (selected?.id === context.circleId && selected.selectedWork?.id === context.workId) {
+    return { key, context, work: selected.selectedWork, error: null };
+  }
   if (bootstrap.selectedCircle?.id === context.circleId && bootstrap.selectedCircle.works) {
     const matched = bootstrap.selectedCircle.works.find(item => item.id === context.workId);
     if (matched) return { key, context, work: matched, error: null };

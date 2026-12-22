@@ -1,14 +1,13 @@
+import { isLoopbackHost } from "./oauth-redirect";
 import { z } from "zod";
 import type { Bindings } from "../types";
 import type { AuthorizedCircleOperationContext, CircleOperationContext } from "./circle-operations";
 import { now, randomToken, sha256 } from "./crypto";
-import { audit } from "./db";
+import { audit, auditStatements } from "./db";
 import { ApiError } from "./http";
 import {
   CIRCLE_INTEGRATION_PERMISSIONS,
   parseRedirectUris,
-  permissionsForIntegration,
-  worksForIntegration,
   type CircleIntegrationMode,
 } from "./integration-access";
 import { integrationSetupMarkdown } from "./integration-guide";
@@ -16,7 +15,7 @@ import { assertAssignablePermissions, permissionsImpliedBy, type Permission } fr
 
 const redirectUriSchema = z.url().max(2_000).refine((value) => {
   const url = new URL(value);
-  return url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname));
+  return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname));
 }, "HTTPS URLまたはlocalhostのURLを指定してください。");
 const optionalLegalUrlSchema = z.string().trim().max(2_000).refine((value) => {
   try {
@@ -92,7 +91,6 @@ async function validateIntegrationWorks(
 
 type ManagedIntegrationRow = {
   id: string;
-  circle_id: string;
   name: string;
   description: string;
   mode: CircleIntegrationMode;
@@ -126,14 +124,24 @@ function isManageableIntegrationForCaller(
   return true;
 }
 
+function grantsByIntegration<Row extends { integration_id: string }, Value>(rows: Row[], value: (row: Row) => Value) {
+  const grants = new Map<string, Value[]>();
+  for (const row of rows) {
+    const group = grants.get(row.integration_id);
+    if (group) group.push(value(row));
+    else grants.set(row.integration_id, [value(row)]);
+  }
+  return grants;
+}
+
 export async function listManagedIntegrations(
   env: Bindings,
   context: Pick<CircleOperationContext, "circleId"> & Partial<Pick<AuthorizedCircleOperationContext, "actor" | "authorization">>,
 ) {
   const { circleId } = context;
-  const [rows, permissionRows, workRows] = await Promise.all([
+  const [rows, permissionRows, workRows] = await env.DB.batch([
     env.DB.prepare(
-      `SELECT integration.id, integration.circle_id, integration.name, integration.description,
+      `SELECT integration.id, integration.name, integration.description,
               integration.mode, integration.member_only, integration.client_id,
               integration.redirect_uris_json, integration.privacy_policy_url,
               integration.terms_of_service_url, integration.status, credential.secret_hint,
@@ -142,21 +150,23 @@ export async function listManagedIntegrations(
        JOIN circle_integration_credentials credential ON credential.integration_id = integration.id
        WHERE integration.circle_id = ?
        ORDER BY integration.created_at DESC`,
-    ).bind(circleId).all<ManagedIntegrationRow>(),
+    ).bind(circleId),
     env.DB.prepare(
       `SELECT permission.integration_id, permission.permission
        FROM circle_integration_permissions permission
        JOIN circle_integrations integration ON integration.id = permission.integration_id
        WHERE integration.circle_id = ? ORDER BY permission.permission`,
-    ).bind(circleId).all<{ integration_id: string; permission: Permission }>(),
+    ).bind(circleId),
     env.DB.prepare(
       `SELECT scope.integration_id, scope.work_id
        FROM circle_integration_works scope
        JOIN circle_integrations integration ON integration.id = scope.integration_id
        WHERE integration.circle_id = ? ORDER BY scope.work_id`,
-    ).bind(circleId).all<{ integration_id: string; work_id: string }>(),
+    ).bind(circleId),
   ]);
-  return rows.results.map((row) => ({
+  const permissions = grantsByIntegration(permissionRows!.results as { integration_id: string; permission: Permission }[], row => row.permission);
+  const workIds = grantsByIntegration(workRows!.results as { integration_id: string; work_id: string }[], row => row.work_id);
+  return (rows!.results as ManagedIntegrationRow[]).map((row) => ({
     id: row.id,
     name: row.name,
     description: row.description,
@@ -168,36 +178,69 @@ export async function listManagedIntegrations(
     privacyPolicyUrl: row.privacy_policy_url,
     termsOfServiceUrl: row.terms_of_service_url,
     status: row.status,
-    permissions: permissionRows.results.filter((item) => item.integration_id === row.id).map((item) => item.permission),
-    workIds: workRows.results.filter((item) => item.integration_id === row.id).map((item) => item.work_id),
+    permissions: permissions.get(row.id) ?? [],
+    workIds: workIds.get(row.id) ?? [],
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     disabledAt: row.disabled_at,
   })).filter((item) => isManageableIntegrationForCaller(context, item.permissions, item.workIds));
 }
 
-export async function createManagedIntegration(env: Bindings, context: AuthorizedCircleOperationContext, input: ManagedIntegrationInput) {
-  const { circleId, authorization } = context;
-  const workIds = await validateIntegrationWorks(env, context, input.workIds as string[]);
-  const permissions = expandedIntegrationPermissions(input.permissions as Permission[]);
-  assertAssignablePermissions(authorization, permissions);
+const capacityErrors = {
+  create: { unavailable: "このサークルでは外部連携を作成できません。", limit: "外部連携の作成上限に達しています。" },
+  enable: { unavailable: "このサークルでは外部連携を再有効化できません。", limit: "有効な外部連携の上限に達しています。" },
+};
+
+async function requireCapacity(env: Bindings, circleId: string, messages: typeof capacityErrors.create) {
   const entitlement = await env.DB.prepare(
     `SELECT external_integrations_enabled, external_integration_limit
      FROM circle_entitlements WHERE circle_id = ?`,
   ).bind(circleId).first<{ external_integrations_enabled: number; external_integration_limit: number | null }>();
   if (!entitlement?.external_integrations_enabled) {
-    throw new ApiError(403, "INTEGRATION_PLAN_UNAVAILABLE", "このサークルでは外部連携を作成できません。");
+    throw new ApiError(403, "INTEGRATION_PLAN_UNAVAILABLE", messages.unavailable);
   }
   if (entitlement.external_integration_limit !== null) {
     const count = await env.DB.prepare(
       "SELECT COUNT(*) AS count FROM circle_integrations WHERE circle_id = ? AND status = 'active'",
     ).bind(circleId).first<{ count: number }>();
     if ((count?.count ?? 0) >= entitlement.external_integration_limit) {
-      throw new ApiError(409, "INTEGRATION_LIMIT_REACHED", "外部連携の作成上限に達しています。", {
+      throw new ApiError(409, "INTEGRATION_LIMIT_REACHED", messages.limit, {
         limit: entitlement.external_integration_limit,
       });
     }
   }
+}
+
+function capacityFailure(error: unknown, messages: typeof capacityErrors.create): never {
+  if (error instanceof Error) {
+    if (error.message.includes("INTEGRATION_PLAN_UNAVAILABLE")) throw new ApiError(403, "INTEGRATION_PLAN_UNAVAILABLE", messages.unavailable);
+    if (error.message.includes("INTEGRATION_LIMIT_REACHED")) throw new ApiError(409, "INTEGRATION_LIMIT_REACHED", messages.limit);
+  }
+  throw error;
+}
+
+function integrationAudit({ actor, circleId }: AuthorizedCircleOperationContext,
+  targetId: string, action: string, metadata = actor.auditMetadata) {
+  return { actorUserId: actor.userId, circleId, action, targetType: "circle_integration", targetId, metadata };
+}
+
+function integrationGrants(db: D1Database, integrationId: string, circleId: string, permissions: Permission[], workIds: string[]) {
+  return [
+    ...permissions.map(permission => db.prepare(
+      "INSERT INTO circle_integration_permissions (integration_id, permission) VALUES (?, ?)",
+    ).bind(integrationId, permission)),
+    ...workIds.map(workId => db.prepare(
+      "INSERT INTO circle_integration_works (integration_id, circle_id, work_id) VALUES (?, ?, ?)",
+    ).bind(integrationId, circleId, workId)),
+  ];
+}
+
+export async function createManagedIntegration(env: Bindings, context: AuthorizedCircleOperationContext, input: ManagedIntegrationInput) {
+  const { circleId, authorization } = context;
+  const workIds = await validateIntegrationWorks(env, context, input.workIds);
+  const permissions = expandedIntegrationPermissions(input.permissions);
+  assertAssignablePermissions(authorization, permissions);
+  await requireCapacity(env, circleId, capacityErrors.create);
   const integrationId = crypto.randomUUID();
   const clientId = `ari_${randomToken(18)}`;
   const clientSecret = randomToken(32);
@@ -227,37 +270,14 @@ export async function createManagedIntegration(env: Bindings, context: Authorize
       `INSERT INTO circle_integration_credentials (integration_id, secret_hash, secret_hint, rotated_at)
        VALUES (?, ?, ?, ?)`,
     ).bind(integrationId, await sha256(clientSecret), clientSecret.slice(-4), current),
+    ...integrationGrants(env.DB, integrationId, circleId, permissions, workIds),
+    ...auditStatements(env.DB, [integrationAudit(context, integrationId, "integration.created")]),
   ];
-  for (const permission of permissions) {
-    statements.push(env.DB.prepare(
-      "INSERT INTO circle_integration_permissions (integration_id, permission) VALUES (?, ?)",
-    ).bind(integrationId, permission));
-  }
-  for (const workId of workIds) {
-    statements.push(env.DB.prepare(
-      "INSERT INTO circle_integration_works (integration_id, circle_id, work_id) VALUES (?, ?, ?)",
-    ).bind(integrationId, circleId, workId));
-  }
   try {
     await env.DB.batch(statements);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "";
-    if (message.includes("INTEGRATION_PLAN_UNAVAILABLE")) {
-      throw new ApiError(403, "INTEGRATION_PLAN_UNAVAILABLE", "このサークルでは外部連携を作成できません。");
-    }
-    if (message.includes("INTEGRATION_LIMIT_REACHED")) {
-      throw new ApiError(409, "INTEGRATION_LIMIT_REACHED", "外部連携の作成上限に達しています。");
-    }
-    throw error;
+    capacityFailure(error, capacityErrors.create);
   }
-  await audit(env.DB, {
-    actorUserId: context.actor.userId,
-    circleId,
-    action: "integration.created",
-    targetType: "circle_integration",
-    targetId: integrationId,
-    metadata: context.actor.auditMetadata,
-  });
   return { id: integrationId, clientId, clientSecret };
 }
 
@@ -274,19 +294,23 @@ async function assertManageableIntegration(
   integrationId: string,
 ): Promise<ManageableIntegrationRow> {
   const { circleId, actor, authorization } = context;
-  const integration = await env.DB.prepare(
-    "SELECT id, name, mode, status FROM circle_integrations WHERE id = ? AND circle_id = ?",
-  ).bind(integrationId, circleId).first<ManageableIntegrationRow>();
+  const [integrations, permissions, works] = await env.DB.batch([
+    env.DB.prepare("SELECT id, name, mode, status FROM circle_integrations WHERE id = ? AND circle_id = ?")
+      .bind(integrationId, circleId),
+    env.DB.prepare("SELECT permission FROM circle_integration_permissions WHERE integration_id = ? ORDER BY permission")
+      .bind(integrationId),
+    env.DB.prepare("SELECT work_id FROM circle_integration_works WHERE integration_id = ? ORDER BY work_id")
+      .bind(integrationId),
+  ]);
+  const integration = (integrations!.results as ManageableIntegrationRow[])[0];
   if (!integration) {
     throw new ApiError(404, "INTEGRATION_NOT_FOUND", "外部連携が見つかりません。");
   }
-  const [existingPermissions, existingWorkIds] = await Promise.all([
-    permissionsForIntegration(env.DB, integrationId),
-    worksForIntegration(env.DB, integrationId),
-  ]);
+  const existingPermissions = (permissions!.results as { permission: Permission }[]).map(row => row.permission);
+  const existingWorkIds = (works!.results as { work_id: string }[]).map(row => row.work_id);
   assertAssignablePermissions(authorization, existingPermissions);
   if (actor.allowedWorkIds !== null) {
-    if (existingWorkIds === null) {
+    if (!existingWorkIds.length) {
       throw new ApiError(403, "WORK_SCOPE_RESTRICTED", "対象作品が制限された連携では全作品対象の外部連携を操作できません。");
     }
     if (!existingWorkIds.every((workId) => actor.allowedWorkIds!.includes(workId))) {
@@ -341,26 +365,10 @@ export async function updateManagedIntegration(env: Bindings, context: Authorize
     ),
     env.DB.prepare("DELETE FROM circle_integration_permissions WHERE integration_id = ?").bind(integrationId),
     env.DB.prepare("DELETE FROM circle_integration_works WHERE integration_id = ?").bind(integrationId),
+    ...integrationGrants(env.DB, integrationId, circleId, permissions, workIds),
+    ...auditStatements(env.DB, [integrationAudit(context, integrationId, "integration.updated")]),
   ];
-  for (const permission of permissions) {
-    statements.push(env.DB.prepare(
-      "INSERT INTO circle_integration_permissions (integration_id, permission) VALUES (?, ?)",
-    ).bind(integrationId, permission));
-  }
-  for (const workId of workIds) {
-    statements.push(env.DB.prepare(
-      "INSERT INTO circle_integration_works (integration_id, circle_id, work_id) VALUES (?, ?, ?)",
-    ).bind(integrationId, circleId, workId));
-  }
   await env.DB.batch(statements);
-  await audit(env.DB, {
-    actorUserId: context.actor.userId,
-    circleId,
-    action: "integration.updated",
-    targetType: "circle_integration",
-    targetId: integrationId,
-    metadata: context.actor.auditMetadata,
-  });
   return { updated: true };
 }
 
@@ -368,7 +376,7 @@ export async function setManagedIntegrationStatus(env: Bindings, context: Author
   const { circleId } = context;
   const integrationId = input.integrationId;
   const integration = await assertManageableIntegration(env, context, integrationId);
-  const requestedStatus = input.status as "active" | "disabled";
+  const requestedStatus = input.status;
   if (integration.status === requestedStatus) {
     throw new ApiError(409, requestedStatus === "active" ? "INTEGRATION_ALREADY_ACTIVE" : "INTEGRATION_STATUS_UNCHANGED", requestedStatus === "active" ? "この外部連携はすでに有効です。" : "外部連携はすでに指定した状態です。");
   }
@@ -388,34 +396,11 @@ export async function setManagedIntegrationStatus(env: Bindings, context: Author
       env.DB.prepare(
         "UPDATE circle_integration_refresh_families SET revoked_at = ? WHERE integration_id = ? AND revoked_at IS NULL",
       ).bind(current, integrationId),
+      ...auditStatements(env.DB, [integrationAudit(context, integrationId, "integration.disabled")]),
     ]);
-    await audit(env.DB, {
-      actorUserId: context.actor.userId,
-      circleId,
-      action: "integration.disabled",
-      targetType: "circle_integration",
-      targetId: integrationId,
-      metadata: context.actor.auditMetadata,
-    });
     return { disabled: true };
   }
-  const entitlement = await env.DB.prepare(
-    `SELECT external_integrations_enabled, external_integration_limit
-     FROM circle_entitlements WHERE circle_id = ?`,
-  ).bind(circleId).first<{ external_integrations_enabled: number; external_integration_limit: number | null }>();
-  if (!entitlement?.external_integrations_enabled) {
-    throw new ApiError(403, "INTEGRATION_PLAN_UNAVAILABLE", "このサークルでは外部連携を再有効化できません。");
-  }
-  if (entitlement.external_integration_limit !== null) {
-    const count = await env.DB.prepare(
-      "SELECT COUNT(*) AS count FROM circle_integrations WHERE circle_id = ? AND status = 'active'",
-    ).bind(circleId).first<{ count: number }>();
-    if ((count?.count ?? 0) >= entitlement.external_integration_limit) {
-      throw new ApiError(409, "INTEGRATION_LIMIT_REACHED", "有効な外部連携の上限に達しています。", {
-        limit: entitlement.external_integration_limit,
-      });
-    }
-  }
+  await requireCapacity(env, circleId, capacityErrors.enable);
   let result: D1Result;
   try {
     result = await env.DB.prepare(
@@ -423,26 +408,12 @@ export async function setManagedIntegrationStatus(env: Bindings, context: Author
        WHERE id = ? AND circle_id = ? AND status = 'disabled'`,
     ).bind(current, integrationId, circleId).run();
   } catch (error) {
-    const message = error instanceof Error ? error.message : "";
-    if (message.includes("INTEGRATION_PLAN_UNAVAILABLE")) {
-      throw new ApiError(403, "INTEGRATION_PLAN_UNAVAILABLE", "このサークルでは外部連携を再有効化できません。");
-    }
-    if (message.includes("INTEGRATION_LIMIT_REACHED")) {
-      throw new ApiError(409, "INTEGRATION_LIMIT_REACHED", "有効な外部連携の上限に達しています。");
-    }
-    throw error;
+    capacityFailure(error, capacityErrors.enable);
   }
   if (result.meta.changes !== 1) {
     throw new ApiError(409, "INTEGRATION_STATUS_CHANGED", "外部連携の状態が変更されています。");
   }
-  await audit(env.DB, {
-    actorUserId: context.actor.userId,
-    circleId,
-    action: "integration.enabled",
-    targetType: "circle_integration",
-    targetId: integrationId,
-    metadata: context.actor.auditMetadata,
-  });
+  await audit(env.DB, integrationAudit(context, integrationId, "integration.enabled"));
   return { enabled: true };
 }
 
@@ -459,19 +430,11 @@ export async function deleteManagedIntegration(env: Bindings, context: Authorize
   if (result.meta.changes < 1) {
     throw new ApiError(409, "INTEGRATION_STATUS_CHANGED", "外部連携の状態が変更されています。");
   }
-  await audit(env.DB, {
-    actorUserId: context.actor.userId,
-    circleId,
-    action: "integration.deleted",
-    targetType: "circle_integration",
-    targetId: integrationId,
-    metadata: { ...context.actor.auditMetadata, name: integration.name },
-  });
+  await audit(env.DB, integrationAudit(context, integrationId, "integration.deleted", { ...context.actor.auditMetadata, name: integration.name }));
   return { deleted: true };
 }
 
 export async function rotateManagedIntegrationSecret(env: Bindings, context: AuthorizedCircleOperationContext, input: { integrationId: string }) {
-  const { circleId } = context;
   const integrationId = input.integrationId;
   const integration = await assertManageableIntegration(env, context, integrationId);
   if (integration.status !== "active") {
@@ -490,15 +453,8 @@ export async function rotateManagedIntegrationSecret(env: Bindings, context: Aut
     env.DB.prepare(
       "UPDATE circle_integration_refresh_families SET revoked_at = ? WHERE integration_id = ? AND revoked_at IS NULL",
     ).bind(current, integrationId),
+    ...auditStatements(env.DB, [integrationAudit(context, integrationId, "integration.credential_rotated")]),
   ]);
-  await audit(env.DB, {
-    actorUserId: context.actor.userId,
-    circleId,
-    action: "integration.credential_rotated",
-    targetType: "circle_integration",
-    targetId: integrationId,
-    metadata: context.actor.auditMetadata,
-  });
   return { clientSecret };
 }
 

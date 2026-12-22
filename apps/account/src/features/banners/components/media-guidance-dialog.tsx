@@ -4,7 +4,7 @@ import { ArrowsClockwise } from '@phosphor-icons/react';
 import { api, ApiClientError, errorMessage, jsonBody } from '../lib/api';
 import type { MediaGuidance, ManagedWork } from '../lib/types';
 import type { BannerTarget } from '../lib/banner-context';
-import { useOperationScope } from './banner-dialog';
+import { useOperationScope } from './banner-operations';
 import { Notice } from './notice';
 import { ReauthNotice, RetryNotice } from './reauth';
 

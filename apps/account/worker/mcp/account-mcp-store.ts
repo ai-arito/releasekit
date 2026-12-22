@@ -28,19 +28,19 @@ function eventCharge(streamId: string, operationId: string): number {
   return EVENT_ENVELOPE + 2 * utf8Bytes(`${streamId}:${"9".repeat(20)}`)
     + 2 * utf8Bytes(operationId) + 36 + 64;
 }
-function terminalMessages(id: RequestId): unknown[] {
+export function terminalMessages(id: RequestId) {
   const error = (message: string, data: unknown) => ({ jsonrpc: "2.0", id, error: { code: -32603, message, data } });
-  return [
-    error("操作の結果を確認できません。再実行せず対象の状態を確認してください。", { code: "MCP_OPERATION_RESULT_UNKNOWN", automaticRetry: false }),
-    error("処理は完了しましたが、結果は保存していません。再実行せず対象の状態を確認してください。", { code: "MCP_OPERATION_RESULT_NOT_RETAINED", automaticRetry: false }),
-    error("確認の有効期限が切れました。", { code: "MCP_CONFIRMATION_EXPIRED" }),
-    error("確認用の接続が失われました。自動で再実行せず、対象の状態を確認してください。", { code: "MCP_CONFIRMATION_STREAM_LOST", automaticRetry: false, executionStarted: false }),
-    error("保存容量が満杯です。操作は実行していません。", { code: "MCP_RETAINED_STORAGE_FULL", automaticRetry: false, executionStarted: false }),
-    { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: JSON.stringify({ code: "USER_CONFIRMATION_DECLINED", message: "利用者が操作を取り消しました。" }) }] } },
-  ];
+  return {
+    unknown: () => (error("操作の結果を確認できません。再実行せず対象の状態を確認してください。", { code: "MCP_OPERATION_RESULT_UNKNOWN", automaticRetry: false })),
+    notRetained: () => (error("処理は完了しましたが、結果は保存していません。再実行せず対象の状態を確認してください。", { code: "MCP_OPERATION_RESULT_NOT_RETAINED", automaticRetry: false })),
+    expired: () => (error("確認の有効期限が切れました。", { code: "MCP_CONFIRMATION_EXPIRED" })),
+    streamLost: () => (error("確認用の接続が失われました。自動で再実行せず、対象の状態を確認してください。", { code: "MCP_CONFIRMATION_STREAM_LOST", automaticRetry: false, executionStarted: false })),
+    capacityRejected: () => (error("保存容量が満杯です。操作は実行していません。", { code: "MCP_RETAINED_STORAGE_FULL", automaticRetry: false, executionStarted: false })),
+    declined: () => ({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: JSON.stringify({ code: "USER_CONFIRMATION_DECLINED", message: "利用者が操作を取り消しました。" }) }] } }),
+  };
 }
 function terminalCharge(sessionId: string, streamId: string, operationId: string, id: RequestId): number {
-  return Math.max(...terminalMessages(id).map(message => payloadCharge(sessionId, JSON.stringify(message))))
+  return Math.max(...Object.values(terminalMessages(id)).map(create => payloadCharge(sessionId, JSON.stringify(create()))))
     + eventCharge(streamId, operationId);
 }
 
@@ -71,6 +71,11 @@ export async function mcpHash(text: string): Promise<string> {
 export function mcpRequestKey(id: RequestId): string {
   return JSON.stringify([typeof id, id]);
 }
+
+const liveSession = `EXISTS(SELECT 1 FROM mcp_sessions s WHERE s.id=session_id
+  AND s.active=1 AND s.expires_at>? AND s.absolute_expires_at>?)`;
+const cancelOperations = `UPDATE mcp_operations SET cancel_requested=1,state='cancelled',reserved_bytes=0
+  WHERE session_id=? AND state IN('reserved','awaiting','approved','executing')`;
 
 export class McpSessionStore {
   readonly db: D1DatabaseSession;
@@ -196,8 +201,7 @@ export class McpSessionStore {
        AND cancel_requested=0 AND round=? AND deadline>?
        AND (? IS NULL OR (approved_reader_nonce=? AND EXISTS(SELECT 1 FROM mcp_streams st
          WHERE st.id=stream_id AND st.reader_nonce=? AND st.reader_until>?)))
-       AND EXISTS(SELECT 1 FROM mcp_sessions s WHERE s.id=session_id
-       AND s.active=1 AND s.expires_at>? AND s.absolute_expires_at>?) RETURNING id`,
+       AND ${liveSession} RETURNING id`,
       nonce, time + MCP_ROUND_MS, op.id, initial === "approved" ? "approved" : initial ? "reserved" : "awaiting",
       op.round, time, initial === "approved" ? reader ?? "" : null, reader ?? null, reader ?? null, time, time, time,
     ).all();
@@ -211,7 +215,7 @@ export class McpSessionStore {
        deadline=MIN(deadline,(SELECT reader_until FROM mcp_streams WHERE id=stream_id))
        WHERE id=? AND state='awaiting' AND round=? AND cancel_requested=0 AND deadline>?
        AND EXISTS(SELECT 1 FROM mcp_streams st WHERE st.id=stream_id AND st.reader_nonce IS NOT NULL AND st.reader_until>?)
-       AND EXISTS(SELECT 1 FROM mcp_sessions s WHERE s.id=session_id AND s.active=1 AND s.expires_at>? AND s.absolute_expires_at>?) RETURNING id`,
+       AND ${liveSession} RETURNING id`,
       op.id, op.round, time, time, time, time,
     ).all();
     return result.results.length === 1;
@@ -227,10 +231,7 @@ export class McpSessionStore {
   }
 
   async notRetained(op: McpOperation, nonce: string): Promise<boolean> {
-    return this.append(op, nonce, { jsonrpc: "2.0", id: JSON.parse(op.request_id), error: {
-      code: -32603, message: "処理は完了しましたが、結果は保存していません。再実行せず対象の状態を確認してください。",
-      data: { code: "MCP_OPERATION_RESULT_NOT_RETAINED", automaticRetry: false },
-    } }, "complete");
+    return this.append(op, nonce, terminalMessages(JSON.parse(op.request_id)).notRetained(), "complete");
   }
 
   async append(op: McpOperation, nonce: string, message: unknown, nextState: string,
@@ -273,19 +274,11 @@ export class McpSessionStore {
   }
 
   async unknown(op: McpOperation, nonce: string): Promise<void> {
-    await this.append(op, nonce, {
-      jsonrpc: "2.0", id: JSON.parse(op.request_id), error: {
-        code: -32603, message: "操作の結果を確認できません。再実行せず対象の状態を確認してください。",
-        data: { code: "MCP_OPERATION_RESULT_UNKNOWN", automaticRetry: false },
-      },
-    }, "unknown");
+    await this.append(op, nonce, terminalMessages(JSON.parse(op.request_id)).unknown(), "unknown");
   }
 
   async capacityRejected(op: McpOperation, nonce: string): Promise<void> {
-    await this.append(op, nonce, { jsonrpc: "2.0", id: JSON.parse(op.request_id), error: {
-      code: -32603, message: "保存容量が満杯です。操作は実行していません。",
-      data: { code: "MCP_RETAINED_STORAGE_FULL", automaticRetry: false, executionStarted: false },
-    } }, "complete");
+    await this.append(op, nonce, terminalMessages(JSON.parse(op.request_id)).capacityRejected(), "complete");
   }
 
   async materializeExpired(op: McpOperation): Promise<void> {
@@ -298,36 +291,32 @@ export class McpSessionStore {
         "UPDATE mcp_operations SET state='executing',claim_nonce=? WHERE id=? AND state=? AND deadline<=? RETURNING id",
         nonce, op.id, op.state, Date.now(),
       ).all();
-      if (claimed.results.length) await this.append(op, nonce, {
-        jsonrpc: "2.0", id: JSON.parse(op.request_id), error: {
-          code: -32603, message: "確認の有効期限が切れました。", data: { code: "MCP_CONFIRMATION_EXPIRED" },
-        },
-      }, "expired");
+      if (claimed.results.length) await this.append(op, nonce, terminalMessages(JSON.parse(op.request_id)).expired(), "expired");
     }
   }
 
   async cancel(sessionId: string, requestId: RequestId): Promise<void> {
     await this.prepare(
-      `UPDATE mcp_operations SET cancel_requested=1,state='cancelled',reserved_bytes=0 WHERE session_id=? AND request_key=?
-       AND state IN('reserved','awaiting','approved','executing')`,
+      `${cancelOperations} AND request_key=?`,
       sessionId, await mcpHash(mcpRequestKey(requestId)),
     ).run();
   }
   async end(sessionId: string): Promise<void> {
     await this.db.batch([
       this.prepare("UPDATE mcp_sessions SET active=0 WHERE id=?", sessionId),
-      this.prepare("UPDATE mcp_operations SET cancel_requested=1,state='cancelled',reserved_bytes=0 WHERE session_id=? AND state IN('reserved','awaiting','approved','executing')", sessionId),
+      this.prepare(cancelOperations, sessionId),
     ]);
   }
 }
 
 export async function cleanupMcpSessions(db: D1Database): Promise<number> {
+  const expiredSession = "s.active=0 OR s.expires_at<=? OR s.absolute_expires_at<=?";
   const store = new McpSessionStore(db), time = Date.now();
   await store.prepare(
     `UPDATE mcp_operations SET state='cancelled',cancel_requested=1,reserved_bytes=0 WHERE rowid IN(
        SELECT o.rowid FROM mcp_operations o JOIN mcp_sessions s ON s.id=o.session_id
        WHERE o.state IN('reserved','awaiting','approved')
-       AND (s.active=0 OR s.expires_at<=? OR s.absolute_expires_at<=?) LIMIT 1000)`, time, time,
+       AND (${expiredSession}) LIMIT 1000)`, time, time,
   ).run();
   const running = await store.prepare(
     "SELECT * FROM mcp_operations WHERE state='executing' AND deadline<=? LIMIT 10", time,
@@ -356,21 +345,21 @@ export async function cleanupMcpSessions(db: D1Database): Promise<number> {
   await store.prepare(
     `DELETE FROM mcp_events WHERE rowid IN(SELECT e.rowid FROM mcp_events e
        JOIN mcp_operations o ON o.id=e.operation_id JOIN mcp_sessions s ON s.id=o.session_id
-       WHERE s.active=0 OR s.expires_at<=? OR s.absolute_expires_at<=? LIMIT 1000)`, time, time,
+       WHERE ${expiredSession} LIMIT 1000)`, time, time,
   ).run();
   await store.prepare(
     `DELETE FROM mcp_operations WHERE rowid IN(SELECT o.rowid FROM mcp_operations o
-       JOIN mcp_sessions s ON s.id=o.session_id WHERE (s.active=0 OR s.expires_at<=? OR s.absolute_expires_at<=?)
+       JOIN mcp_sessions s ON s.id=o.session_id WHERE (${expiredSession})
        AND o.state!='executing' AND NOT EXISTS(SELECT 1 FROM mcp_events e WHERE e.operation_id=o.id) LIMIT 1000)`, time, time,
   ).run();
   await store.prepare(
     `DELETE FROM mcp_streams WHERE rowid IN(SELECT st.rowid FROM mcp_streams st
-       JOIN mcp_sessions s ON s.id=st.session_id WHERE (s.active=0 OR s.expires_at<=? OR s.absolute_expires_at<=?)
+       JOIN mcp_sessions s ON s.id=st.session_id WHERE (${expiredSession})
        AND NOT EXISTS(SELECT 1 FROM mcp_operations o WHERE o.stream_id=st.id) LIMIT 1000)`, time, time,
   ).run();
   await store.prepare(
     `DELETE FROM mcp_sessions WHERE rowid IN(SELECT s.rowid FROM mcp_sessions s
-       WHERE (s.active=0 OR s.expires_at<=? OR s.absolute_expires_at<=?)
+       WHERE (${expiredSession})
        AND NOT EXISTS(SELECT 1 FROM mcp_payload_chunks p WHERE p.session_id=s.id)
        AND NOT EXISTS(SELECT 1 FROM mcp_streams st WHERE st.session_id=s.id)
        AND NOT EXISTS(SELECT 1 FROM mcp_operations o WHERE o.session_id=s.id) LIMIT 1000)`, time, time,

@@ -1,22 +1,25 @@
 import {
   Fragment,
   type AnchorHTMLAttributes,
-  type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { LockSimple } from "@phosphor-icons/react";
 import {
   getService,
   serviceHref,
+  type ServiceCatalogItem,
   type ServiceId,
   type WorkContext,
 } from "@service-arito/brand";
 import { ServiceGlyph } from "./primitives.js";
-import type {
-  UnavailableServiceHandler,
-  UnavailableServices,
-} from "./service-navigation.js";
+
+/** Services the person cannot open in the current workspace, each with the reason shown to them. */
+export type UnavailableServices = Partial<Record<ServiceId, string>>;
+/** Called when an unavailable service is chosen; the caller shows the reason (e.g. as a toast). */
+export type UnavailableServiceHandler = (
+  service: ServiceCatalogItem,
+  reason: string,
+) => void;
 
 /** `overview` is the work page in account; the rest are the services that work with the same work. */
 export type WorkTabId = "overview" | Exclude<ServiceId, "account" | "comic">;
@@ -45,49 +48,21 @@ function serviceOf(tab: WorkTabId): ServiceId {
   return tab === "overview" ? "account" : tab;
 }
 
-/** The label the item shows: icon+text in sidebar/menu/mobile, mark in header, text in bar. */
-function tabLabel(
-  tab: (typeof TABS)[number],
-  variant: "bar" | "mobile" | "header" | "menu" | "sidebar",
-) {
-  if (variant === "header")
-    return (
-      <>
-        <ServiceGlyph icon={getService(serviceOf(tab.id)).icon} size={20} />
-        <span className="vh">{tab.label}</span>
-      </>
-    );
-  if (variant === "sidebar" || variant === "menu")
-    return (
-      <>
-        <ServiceGlyph icon={getService(serviceOf(tab.id)).icon} size={20} />
-        <span className="wtabs__label">{tab.label}</span>
-      </>
-    );
-  if (variant === "mobile")
-    return (
-      <>
-        <ServiceGlyph icon={getService(serviceOf(tab.id)).icon} size={20} />
-        {tab.shortLabel ? (
-          <>
-            <span className="wtabs__mobile-label" aria-hidden="true">{tab.shortLabel}</span>
-            <span className="vh">{tab.label}</span>
-          </>
-        ) : (
-          <span className="wtabs__mobile-label">{tab.label}</span>
-        )}
-      </>
-    );
-  return <span>{tab.label}</span>;
+type TabVariant = "sidebar" | "mobile";
+
+function tabLabel(tab: (typeof TABS)[number], variant: TabVariant) {
+  const short = variant === "mobile" && tab.shortLabel;
+  return (
+    <>
+      <ServiceGlyph icon={getService(serviceOf(tab.id)).icon} size={20} />
+      <span className={variant === "mobile" ? "wtabs__mobile-label" : "wtabs__label"} aria-hidden={short ? true : undefined}>
+        {short || tab.label}
+      </span>
+      {short && <span className="vh">{tab.label}</span>}
+    </>
+  );
 }
 
-/**
- * The work workspace switcher: 概要 / リンク / バナー / 更新履歴 / エラー監視, each carrying the same circle and work.
- * `sidebar` is the unified vertical service list (with optional inline `subNavigation` under the active service),
- * `mobile` is the bottom bar with icon + label, `header` / `bar` / `menu` remain supported for compact contexts.
- * Services in `unavailable` stay in place as locked buttons.
- * `inboxCount` is the only count: it belongs to エラー監視 and is never repeated on another tab.
- */
 export function WorkTabs({
   current,
   context,
@@ -95,8 +70,8 @@ export function WorkTabs({
   variant,
   unavailable,
   onUnavailableSelect,
+  onPrefetch,
   renderLink,
-  inboxCount,
   subNavigation,
   hasActiveChild = false,
 }: {
@@ -104,52 +79,24 @@ export function WorkTabs({
   context: WorkContext;
   /** The service the links are leaving from, used for the `from` query. */
   source: ServiceId;
-  variant: "bar" | "mobile" | "header" | "menu" | "sidebar";
+  variant: TabVariant;
   unavailable?: UnavailableServices;
   onUnavailableSelect?: UnavailableServiceHandler;
+  onPrefetch?: (tab: WorkTabItem) => void;
   renderLink?: WorkTabLinkRenderer;
-  inboxCount?: number | null;
-  /** Inline sub-navigation rendered directly under the active service in `sidebar` / `menu` variants. */
+  /** Inline sub-navigation rendered directly under the active service in `sidebar`. */
   subNavigation?: ReactNode;
   /** True when a child item in `subNavigation` is the current page; keeps the parent as text-only bold. */
   hasActiveChild?: boolean;
 }) {
   const selectedId = current === "account" ? "overview" : current;
-  const rovingIndex = Math.max(
-    0,
-    TABS.findIndex((tab) => tab.id === selectedId),
-  );
-  const itemTabIndex = (index: number) =>
-    variant === "header" ? (index === rovingIndex ? 0 : -1) : undefined;
-  function moveHeaderFocus(event: KeyboardEvent<HTMLElement>) {
-    if (variant !== "header") return;
-    const { key } = event;
-    if (key !== "ArrowRight" && key !== "ArrowLeft" && key !== "Home" && key !== "End")
-      return;
-    const focused = (event.target as HTMLElement).closest<HTMLElement>(".wtabs__item");
-    if (!focused) return;
-    const items = [
-      ...event.currentTarget.querySelectorAll<HTMLElement>(".wtabs__item"),
-    ].filter((item) => item.getClientRects().length > 0);
-    const index = items.indexOf(focused);
-    if (index === -1) return;
-    const next =
-      key === "Home"
-        ? 0
-        : key === "End"
-          ? items.length - 1
-          : (index + (key === "ArrowRight" ? 1 : -1) + items.length) % items.length;
-    event.preventDefault();
-    items[next]?.focus();
-  }
-  const showSub = (variant === "sidebar" || variant === "menu") && Boolean(subNavigation);
+  const showSub = (variant === "sidebar") && Boolean(subNavigation);
   return (
     <nav
       className={`wtabs wtabs--${variant}`}
       aria-label="サービス"
-      {...(variant === "header" ? { onKeyDown: moveHeaderFocus } : {})}
     >
-      {TABS.map((tab, index) => {
+      {TABS.map((tab) => {
         const serviceId = serviceOf(tab.id);
         const selected = tab.id === selectedId;
         const reason = selected ? undefined : unavailable?.[serviceId];
@@ -160,10 +107,6 @@ export function WorkTabs({
           ...(tab.shortLabel ? { shortLabel: tab.shortLabel } : {}),
           href,
         };
-        const count =
-          tab.id === "clip" && inboxCount !== undefined && inboxCount !== null && inboxCount > 0
-            ? inboxCount
-            : null;
         if (reason)
           return (
             <div key={tab.id} className="wtabs__group">
@@ -171,7 +114,6 @@ export function WorkTabs({
                 type="button"
                 className="wtabs__item is-locked"
                 aria-disabled="true"
-                tabIndex={itemTabIndex(index)}
                 aria-description={reason}
                 title={`${tab.label}：${reason}`}
                 onClick={() => onUnavailableSelect?.(getService(serviceId), reason)}
@@ -188,22 +130,13 @@ export function WorkTabs({
           className: `wtabs__item${stateClass}`,
           href,
           title: variant === "sidebar" ? tab.label : undefined,
-          tabIndex: itemTabIndex(index),
           "aria-current": isCurrentLeaf ? "page" : undefined,
-          children: (
-            <>
-              {tabLabel(tab, variant)}
-              {count !== null && (
-                <span className="wtabs__count">
-                  <span aria-hidden="true">{count > 99 ? "99+" : count}</span>
-                  <span className="vh">未処理 {count}件</span>
-                </span>
-              )}
-            </>
-          ),
+          onPointerEnter: selected ? undefined : () => onPrefetch?.(item),
+          onFocus: selected ? undefined : () => onPrefetch?.(item),
+          children: tabLabel(tab, variant),
         };
         const link = renderLink ? renderLink(item, props, selected) : <a {...props} />;
-        if (variant === "sidebar" || variant === "menu") {
+        if (variant === "sidebar") {
           return (
             <div key={tab.id} className="wtabs__group">
               {link}
@@ -213,13 +146,7 @@ export function WorkTabs({
             </div>
           );
         }
-        return (
-          <Fragment key={tab.id}>
-            {variant === "header"
-              ? <Tooltip content={tab.label} placement="below">{link}</Tooltip>
-              : link}
-          </Fragment>
-        );
+        return <Fragment key={tab.id}>{link}</Fragment>;
       })}
     </nav>
   );

@@ -19,5 +19,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "shared", "worker", "vite.config.ts", "worker-configuration.d.ts"]
+  "include": ["shared", "worker", "vite.config.ts", "worker-configuration.d.ts"]
 }

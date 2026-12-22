@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Li1ApiError } from "./http";
-import { listLinksByIds, type ManagedLink } from "./links";
+import { circleWithPermission, listLinksByIds, type ManagedLink } from "./links";
 import type { Li1AuthorizationContext, Li1Runtime } from "./runtime";
 
 export const CLEF_MODEL = "clef";
@@ -82,14 +82,6 @@ function clefResponseSchema(keys: string[]) {
   });
 }
 
-function currentMonth(): string {
-  return new Date().toISOString().slice(0, 7);
-}
-
-function currentDay(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
 function estimateInputTokens(query: string, candidates: CandidateRow[]): number {
   let chars = query.length;
   for (const candidate of candidates) {
@@ -107,8 +99,8 @@ async function reserveBudget(
   if (!Number.isSafeInteger(monthlyLimit) || monthlyLimit <= 0 || !Number.isSafeInteger(dailyLimit) || dailyLimit <= 0) {
     throw new Li1ApiError(409, "AI_PROVIDER_UNCONFIGURED", "AI検索の利用上限が設定されていません。");
   }
-  const day = currentDay();
-  const month = currentMonth();
+  const day = new Date().toISOString().slice(0, 10);
+  const month = new Date().toISOString().slice(0, 7);
   const results = await runtime.db.batch([
     runtime.db.prepare("INSERT OR IGNORE INTO ai_search_daily_usage (day, input_tokens) VALUES (?, 0)").bind(day),
     runtime.db.prepare("INSERT OR IGNORE INTO ai_search_usage (month, input_tokens) VALUES (?, 0)").bind(month),
@@ -125,7 +117,6 @@ async function reserveBudget(
        WHERE month = ?1 AND changes() = 1`,
     ).bind(month, estimatedTokens),
     runtime.db.prepare("SELECT input_tokens FROM ai_search_daily_usage WHERE day = ?").bind(day),
-    runtime.db.prepare("SELECT input_tokens FROM ai_search_usage WHERE month = ?").bind(month),
   ]);
   const dailyUpdate = results[2];
   if (!dailyUpdate || dailyUpdate.meta.changes !== 1) {
@@ -171,6 +162,7 @@ async function askClef(runtime: Li1Runtime, query: string, candidates: Candidate
     criteria[keys[index]!] = `memo: ${candidate.memo || "(no memo)"} / destination: ${modelDestination(candidate.destination_url)}`;
   });
   criteria.none = "No candidate plausibly matches the request, or the request is too ambiguous to decide.";
+  const timeoutError = () => new Li1ApiError(503, "AI_TIMEOUT", "AI検索の応答が時間内に得られませんでした。通常の検索をご利用ください。");
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let body: unknown;
@@ -192,12 +184,12 @@ async function askClef(runtime: Li1Runtime, query: string, candidates: Candidate
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
-          reject(new Li1ApiError(503, "AI_TIMEOUT", "AI検索の応答が時間内に得られませんでした。通常の検索をご利用ください。"));
+          reject(timeoutError());
         }, CLEF_TIMEOUT_MS);
       }),
     ]);
   } catch (error) {
-    if (controller.signal.aborted) throw new Li1ApiError(503, "AI_TIMEOUT", "AI検索の応答が時間内に得られませんでした。通常の検索をご利用ください。");
+    if (controller.signal.aborted) throw timeoutError();
     console.error(JSON.stringify({ message: "clef request failed" }));
     throw new Li1ApiError(503, "AI_PROVIDER_UNAVAILABLE", "AI検索を利用できませんでした。通常の検索をご利用ください。");
   } finally {
@@ -213,38 +205,22 @@ export async function assistLinkSearch(
   authorization: Li1AuthorizationContext,
   input: { circleId: string; workId?: string; query: string },
 ): Promise<AssistResult> {
-  const circle = authorization.circles.find((item) => item.id === input.circleId);
-  if (!circle || !circle.permissions.includes("link.view")) {
-    throw new Li1ApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。", { permission: "link.view" });
-  }
+  const circle = circleWithPermission(authorization, input.circleId, "link.view");
   if (input.workId !== undefined && !circle.works.some((work) => work.id === input.workId)) {
     throw new Li1ApiError(422, "WORK_NOT_FOUND", "このサークルの作品が見つかりません。", { workId: input.workId });
   }
   if (!linkAssistEnabled(runtime)) throw new Li1ApiError(409, "AI_PROVIDER_UNCONFIGURED", "AI検索は有効になっていません。");
   await runtime.limitAiSearch(`actor:${authorization.account.id}`);
   const started = Date.now();
-  let scannedRows: CandidateRow[];
-  if (input.workId === undefined && circle.workScoped) {
-    const allowedWorkIds = circle.works.map((work) => work.id);
-    if (allowedWorkIds.length === 0) {
-      console.log(JSON.stringify({
-        message: "link assist", outcome: "no_candidates", scanned: 0, candidates: 0, inputTokens: 0, latencyMs: Date.now() - started,
-      }));
-      return { outcome: "no_candidates", links: [], candidates: 0 };
-    }
-    const rows = await runtime.db.prepare(
-      `SELECT id, memo, destination_url FROM links
-       WHERE circle_id = ?1 AND work_id IN (SELECT value FROM json_each(?2))
-       ORDER BY created_at DESC, id DESC LIMIT ?3`,
-    ).bind(input.circleId, JSON.stringify(allowedWorkIds), SCAN_LIMIT).all<CandidateRow>();
-    scannedRows = rows.results;
-  } else {
-    const rows = await runtime.db.prepare(
-      `SELECT id, memo, destination_url FROM links WHERE circle_id = ?1 AND (?2 IS NULL OR work_id = ?2)
-       ORDER BY created_at DESC, id DESC LIMIT ?3`,
-    ).bind(input.circleId, input.workId ?? null, SCAN_LIMIT).all<CandidateRow>();
-    scannedRows = rows.results;
-  }
+  const scoped = input.workId === undefined && circle.workScoped;
+  const workFilter = scoped ? "work_id IN (SELECT value FROM json_each(?2))" : "(?2 IS NULL OR work_id = ?2)";
+  const scannedRows = scoped && !circle.works.length
+    ? []
+    : (await runtime.db.prepare(
+        `SELECT id, memo, destination_url FROM links WHERE circle_id = ?1 AND ${workFilter}
+         ORDER BY created_at DESC, id DESC LIMIT ?3`,
+      ).bind(input.circleId, scoped ? JSON.stringify(circle.works.map(work => work.id)) : input.workId ?? null,
+        SCAN_LIMIT).all<CandidateRow>()).results;
   const candidates = lexicalCandidates(input.query, scannedRows);
   const log = (outcome: AssistResult["outcome"], inputTokens: number) => console.log(JSON.stringify({
     message: "link assist", outcome, scanned: scannedRows.length, candidates: candidates.length, inputTokens, latencyMs: Date.now() - started,

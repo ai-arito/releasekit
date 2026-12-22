@@ -1,3 +1,4 @@
+import { authorizationStatements, type loadAuthorizationRows } from "./service-access";
 import type { Context, MiddlewareHandler } from "hono";
 import type { AppEnv, AuthenticationMethod, Bindings, SessionRow, UserRow } from "../types";
 import { now, randomToken, sha256 } from "./crypto";
@@ -72,12 +73,14 @@ function toSession(row: AuthJoinRow): SessionRow {
   };
 }
 
-export async function resolveSession(c: Context<AppEnv>): Promise<{ user: UserRow; session: SessionRow } | null> {
+type ServiceRows = Awaited<ReturnType<typeof loadAuthorizationRows>>;
+
+export async function resolveSession(c: Context<AppEnv>, withAccess = false): Promise<{ user: UserRow; session: SessionRow } | null> {
   const rawToken = readCookie(c, SESSION_COOKIE);
   if (!rawToken) return null;
   const tokenHash = await sha256(rawToken);
   const current = now();
-  const row = await c.env.DB.prepare(
+  const statement = c.env.DB.prepare(
     `SELECT
       u.*,
       s.id AS session_id,
@@ -99,7 +102,27 @@ export async function resolveSession(c: Context<AppEnv>): Promise<{ user: UserRo
        AND s.expires_at > ?
        AND s.absolute_expires_at > ?
        AND u.status = 'active'`,
-  ).bind(tokenHash, current, current).first<AuthJoinRow>();
+  ).bind(tokenHash, current, current);
+  let row: AuthJoinRow | null;
+  if (withAccess) {
+    const workId = /^\/api\/v1\/(?:clip\/projects|banner\/works)\/([a-f0-9-]+)(?:\/|$)/iu.exec(c.req.path)?.[1];
+    const circleId = /^\/api\/v1\/banner\/circles\/([a-f0-9-]+)\/note$/iu.exec(c.req.path)?.[1];
+    const [sessions, permissions, works] = await c.env.DB.batch([
+      statement,
+      ...authorizationStatements(
+        c.env.DB, { tokenHash, current }, circleId ? [circleId] : null,
+        workId ? { workId } : circleId ? "none" : "all",
+      ),
+    ]);
+    row = (sessions!.results as AuthJoinRow[])[0] ?? null;
+    if (row) c.set("serviceRows", {
+      account: row,
+      permissionRows: permissions!.results as ServiceRows["permissionRows"],
+      workRows: works!.results as ServiceRows["workRows"],
+    });
+  } else {
+    row = await statement.first<AuthJoinRow>();
+  }
   if (!row) return null;
   const session = toSession(row);
   if (current - session.last_used_at >= SESSION_TOUCH_INTERVAL_MS) {
@@ -108,8 +131,11 @@ export async function resolveSession(c: Context<AppEnv>): Promise<{ user: UserRo
   return { user: row, session };
 }
 
-export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
-  const auth = await resolveSession(c);
+export const requireAuth: MiddlewareHandler<AppEnv> = (c, next) => authenticate(c, next, false);
+export const requireServiceAuth: MiddlewareHandler<AppEnv> = (c, next) => authenticate(c, next, true);
+
+async function authenticate(c: Context<AppEnv>, next: () => Promise<void>, withAccess: boolean) {
+  const auth = await resolveSession(c, withAccess);
   if (!auth) {
     clearThemeCookie(c);
     throw new ApiError(401, "AUTHENTICATION_REQUIRED", "ログインしてください。");
@@ -117,7 +143,7 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   c.set("user", auth.user);
   c.set("session", auth.session);
   await next();
-};
+}
 
 export function deviceName(userAgent: string): string {
   if (/iPhone/u.test(userAgent)) return "iPhone";
@@ -139,11 +165,13 @@ export async function createSession(
   c: Context<AppEnv>,
   userId: string,
   authenticationMethod: AuthenticationMethod,
-  options: { pendingInvitationId?: string | null; passkeyCredentialId?: string } = {},
+  options: {
+    theme: UserRow["theme"];
+    pendingInvitationId?: string | null;
+    passkeyCredentialId?: string;
+    passkeyUse?: D1PreparedStatement;
+  },
 ): Promise<SessionRow & { theme: UserRow["theme"] }> {
-  const user = await c.env.DB.prepare("SELECT theme FROM users WHERE id = ?")
-    .bind(userId).first<{ theme: UserRow["theme"] }>();
-  if (!user) throw new ApiError(500, "ACCOUNT_NOT_FOUND", "アカウントを確認できませんでした。");
   const rawToken = randomToken(32);
   const tokenHash = await sha256(rawToken);
   const current = now();
@@ -165,7 +193,7 @@ export async function createSession(
     revoked_at: null,
     authentication_method: authenticationMethod,
   };
-  await c.env.DB.prepare(
+  const insert = c.env.DB.prepare(
     `INSERT INTO sessions
       (id, user_id, token_hash, device_name, user_agent, country, created_at, last_used_at, expires_at,
        absolute_expires_at, revoked_at, pending_invitation_id, authentication_method, passkey_credential_id)
@@ -184,15 +212,23 @@ export async function createSession(
     options.pendingInvitationId ?? null,
     authenticationMethod,
     options.passkeyCredentialId ?? null,
-  ).run();
+  );
+  if (options.passkeyUse) await c.env.DB.batch([options.passkeyUse, insert]);
+  else await insert.run();
   writeSessionCookie(c, rawToken, absoluteTtlDays * 24 * 60 * 60);
-  writeThemeCookie(c, user.theme, absoluteTtlDays * 24 * 60 * 60);
+  writeThemeCookie(c, options.theme, absoluteTtlDays * 24 * 60 * 60);
   writeLastAuthenticationMethodCookie(c, authenticationMethod);
-  return { ...session, theme: user.theme };
+  return { ...session, theme: options.theme };
 }
 
 export async function requireActiveUser(db: D1Database, userId: string): Promise<void> {
   const user = await db.prepare("SELECT id FROM users WHERE id = ? AND status = 'active'")
     .bind(userId).first<{ id: string }>();
   if (!user) throw new ApiError(401, "ACCOUNT_INACTIVE", "このアカウントは利用できません。");
+}
+
+export function sessionIdentity(c: Context<AppEnv>) {
+  const rows = c.get("serviceRows");
+  if (!rows) throw new Error("Missing service authorization");
+  return { userId: c.get("user").id, accountSessionId: c.get("session").id, rows };
 }

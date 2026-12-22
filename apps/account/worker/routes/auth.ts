@@ -1,11 +1,7 @@
+import { defaultHomePath, explicitOverviewReturnPath, type DefaultHomeService } from "../../shared/account-types";
 import type { EmailChangeState } from "../../shared/account-types";
 import { revokeOwnedSession } from "../core/session-revocation";
 import { consumePasskeyChallenge } from "../core/challenges";
-import {
-  generateAuthenticationOptions,
-  generateRegistrationOptions,
-} from "@simplewebauthn/server";
-import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { z } from "zod";
@@ -34,7 +30,6 @@ import {
 import {
   ACCOUNT_RESTORATION_COOKIE,
   ApiError,
-  appAuthConfig,
   CHALLENGE_COOKIE,
   EMAIL_VERIFICATION_COOKIE,
   OAUTH_COOKIE,
@@ -56,7 +51,6 @@ import {
   writeSignupCookie,
 } from "../core/http";
 import { parseAuthReturnPath } from "../../shared/auth-return-path";
-import { internalSsoClientForReturnPath } from "../core/internal-sso";
 import { invitationIdForToken, invitationTokenSchema } from "../core/invitations";
 import { createOAuthAuthorization, exchangeOAuthCode, fetchOAuthProfile } from "../core/oauth";
 import { provisionUserStatements } from "../core/provision";
@@ -67,9 +61,44 @@ import {
   deletesAt,
   startAccountRestoration,
 } from "../core/restoration";
-import { passkeyInsertStatement, passkeyRegistrationSupportedAlgorithmIDs, verifyPasskeyRegistration, parseAuthenticationResponse, parseRegistrationResponse, recordPasskeyUse, verifyPasskeyAssertion } from "../core/webauthn";
 
 const auth = new Hono<AppEnv>();
+
+function auditUser(c: Context<AppEnv>, userId: string, action: string, metadata: Record<string, unknown> = {}) {
+  return audit(c.env.DB, { actorUserId: userId, action, targetType: "user", targetId: userId, metadata });
+}
+
+function syncInitialWork(c: Context<AppEnv>, work: Parameters<typeof syncCreatedWorkLanguages>[1] | null) {
+  if (work) {
+    c.executionCtx.waitUntil(
+      syncCreatedWorkLanguages(c.env, work).catch((error: unknown) =>
+        console.error(JSON.stringify({ message: "initial work language sync failed", error: String(error) })),
+      ),
+    );
+  }
+}
+
+async function loginWithNotification(
+  c: Context<AppEnv>,
+  userId: string,
+  email: string,
+  authenticationMethod: AuthenticationMethod,
+  options: Parameters<typeof createSession>[3],
+) {
+  const session = await createSession(c, userId, authenticationMethod, options);
+  if (await recognizeBrowser(c, userId)) {
+    c.executionCtx.waitUntil(
+      sendLoginNotificationEmail(c.env, {
+        email,
+        authenticationMethod,
+        userAgent: session.user_agent,
+        ipAddress: requestNetworkKey(c.req.raw),
+        occurredAt: session.created_at,
+      }).catch((error: unknown) => console.error(JSON.stringify({ message: "login email failed", error: String(error) }))),
+    );
+  }
+  return session;
+}
 
 const registrationRequestSchema = z.object({
   email: z.email().max(254),
@@ -134,11 +163,10 @@ function loginReturnPath(value: string | undefined): string | null {
   if (value === undefined) return null;
   const path = parseAuthReturnPath(value);
   if (path === null) throw new ApiError(422, "INVALID_RETURN_PATH", "戻り先のアドレスが正しくありません。");
-  return path;
+  return explicitOverviewReturnPath(path);
 }
 
 async function pathAfterLogin(db: D1Database, userId: string, destination: string): Promise<string> {
-  if (await internalSsoClientForReturnPath(db, destination)) return destination;
   const passkey = await db.prepare("SELECT 1 AS present FROM passkeys WHERE user_id = ? LIMIT 1")
     .bind(userId)
     .first<{ present: number }>();
@@ -181,9 +209,9 @@ const entryQuerySchema = z.object({
 auth.get("/entry", async (c) => {
   const query = entryQuerySchema.safeParse(c.req.query());
   if (!query.success) throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。");
-  const client = await internalSsoClientForReturnPath(c.env.DB, loginReturnPath(query.data.next));
+  loginReturnPath(query.data.next);
   c.header("Cache-Control", "private, no-store");
-  return jsonData(c, { client: client ? { displayName: client.displayName } : null });
+  return jsonData(c, { client: null });
 });
 
 async function queueRegistrationConfirmationEmail(
@@ -452,21 +480,8 @@ const passkeyRegistrationOptionsSchema = z.object({
 auth.post("/passkey/registration/options", async (c) => {
   const input = await parseJson(c, passkeyRegistrationOptionsSchema);
   const signup = await getActiveSignup(c);
-  const config = appAuthConfig(c);
-  const options = await generateRegistrationOptions({
-    rpName: config.rpName,
-    rpID: config.rpId,
-    userID: isoBase64URL.toBuffer(signup.webauthn_user_id),
-    userName: signup.email,
-    userDisplayName: input.displayName,
-    supportedAlgorithmIDs: passkeyRegistrationSupportedAlgorithmIDs,
-    attestationType: "none",
-    authenticatorSelection: {
-      residentKey: "required",
-      userVerification: "required",
-    },
-    excludeCredentials: [],
-  });
+  const { registrationOptions } = await import("../core/webauthn");
+  const options = await registrationOptions(c, signup, input.displayName);
   await c.env.DB.prepare("UPDATE signup_requests SET challenge = ?, display_name = ? WHERE id = ?")
     .bind(options.challenge, input.displayName, signup.id)
     .run();
@@ -476,6 +491,8 @@ auth.post("/passkey/registration/options", async (c) => {
 auth.post("/passkey/registration/verify", async (c) => {
   const signup = await getActiveSignup(c);
   if (!signup.challenge) throw new ApiError(409, "PASSKEY_CHALLENGE_REQUIRED", "パスキー登録を最初からやり直してください。");
+  const { parseRegistrationResponse, verifyPasskeyRegistration, passkeyInsertStatement } =
+    await import("../core/webauthn");
   const response = parseRegistrationResponse(await c.req.json().catch(() => null));
   let verification;
   try {
@@ -512,15 +529,9 @@ auth.post("/passkey/registration/verify", async (c) => {
     if (message.includes("UNIQUE")) throw new ApiError(409, "ACCOUNT_ALREADY_EXISTS", "このアカウントはすでに登録されています。");
     throw error;
   }
-  if (provision.createdWork) {
-    c.executionCtx.waitUntil(
-      syncCreatedWorkLanguages(c.env, provision.createdWork).catch((error: unknown) =>
-        console.error(JSON.stringify({ message: "initial work language sync failed", error: String(error) })),
-      ),
-    );
-  }
+  syncInitialWork(c, provision.createdWork);
   clearSignupCookie(c);
-  await createSession(c, userId, "passkey", { pendingInvitationId: signup.invitation_id, passkeyCredentialId: credential.id });
+  await createSession(c, userId, "passkey", { theme: "system", pendingInvitationId: signup.invitation_id, passkeyCredentialId: credential.id });
   return jsonData(c, {
     userId,
     redirectTo: signup.invitation_id ? PENDING_INVITATION_PATH : signup.return_to ?? "/app",
@@ -529,12 +540,8 @@ auth.post("/passkey/registration/verify", async (c) => {
 
 auth.get("/passkey/login/options", async (c) => {
   await enforceBindingRateLimit(c.env.AUTH_IP_LIMITER, `passkey-login:${requestNetworkKey(c.req.raw)}`);
-  const config = appAuthConfig(c);
-  const options = await generateAuthenticationOptions({
-    rpID: config.rpId,
-    userVerification: "required",
-    allowCredentials: [],
-  });
+  const { authenticationOptions } = await import("../core/webauthn");
+  const options = await authenticationOptions(c);
   const challengeSession = randomToken(32);
   const current = now();
   await c.env.DB.prepare(
@@ -546,6 +553,8 @@ auth.get("/passkey/login/options", async (c) => {
 });
 
 type PasskeyLoginRow = {
+  theme: UserRow["theme"];
+  default_home_service: DefaultHomeService;
   credential_id: string;
   user_id: string;
   public_key: ArrayBuffer;
@@ -565,10 +574,12 @@ auth.post("/passkey/login/verify", async (c) => {
   clearChallengeCookie(c);
   if (!challenge) throw new ApiError(401, "PASSKEY_CHALLENGE_EXPIRED", "ログインを最初からやり直してください。");
 
+  const { parseAuthenticationResponse, verifyPasskeyAssertion, passkeyUseStatement } =
+    await import("../core/webauthn");
   const response = parseAuthenticationResponse(await c.req.json().catch(() => null));
   const passkey = await c.env.DB.prepare(
     `SELECT p.credential_id, p.user_id, p.public_key, p.counter, p.transports_json,
-            p.device_type, p.backed_up, u.email, u.status
+            p.device_type, p.backed_up, u.email, u.theme, u.status, u.default_home_service
      FROM passkeys p JOIN users u ON u.id = p.user_id
      WHERE p.credential_id = ? AND u.status IN ('active', 'deletion_requested')`,
   ).bind(response.id).first<PasskeyLoginRow>();
@@ -580,8 +591,9 @@ auth.post("/passkey/login/verify", async (c) => {
     throw new ApiError(401, "PASSKEY_VERIFICATION_FAILED", "パスキーを確認できませんでした。");
   }
   if (!verification.verified) throw new ApiError(401, "PASSKEY_VERIFICATION_FAILED", "パスキーを確認できませんでした。");
-  await recordPasskeyUse(c.env.DB, passkey.credential_id, verification.authenticationInfo.newCounter);
+  const passkeyUse = passkeyUseStatement(c.env.DB, passkey.credential_id, verification.authenticationInfo.newCounter);
   if (passkey.status === "deletion_requested") {
+    await passkeyUse.run();
     const redirectTo = await startAccountRestoration(c, {
       userId: passkey.user_id,
       authenticationMethod: "passkey",
@@ -590,20 +602,10 @@ auth.post("/passkey/login/verify", async (c) => {
     });
     return jsonData(c, { authenticated: false, restorationRequired: true, redirectTo });
   }
-  const session = await createSession(c, passkey.user_id, "passkey", { passkeyCredentialId: passkey.credential_id });
-  if (await recognizeBrowser(c, passkey.user_id)) {
-    c.executionCtx.waitUntil(
-      sendLoginNotificationEmail(c.env, {
-        email: passkey.email,
-        authenticationMethod: "passkey",
-        userAgent: session.user_agent,
-        ipAddress: requestNetworkKey(c.req.raw),
-        occurredAt: session.created_at,
-      })
-        .catch((error: unknown) => console.error(JSON.stringify({ message: "login email failed", error: String(error) }))),
-    );
-  }
-  return jsonData(c, { authenticated: true, redirectTo: "/app", theme: session.theme });
+  const session = await loginWithNotification(c, passkey.user_id, passkey.email, "passkey", {
+    theme: passkey.theme, passkeyCredentialId: passkey.credential_id, passkeyUse,
+  });
+  return jsonData(c, { authenticated: true, redirectTo: defaultHomePath(passkey.default_home_service), theme: session.theme });
 });
 
 const providerSchema = z.enum(["google", "discord", "github"]);
@@ -730,13 +732,7 @@ auth.get("/oauth/:provider/callback", async (c) => {
         profile.avatarUrl, current, current,
       ).run();
       if (!existingProvider) {
-        await audit(c.env.DB, {
-          actorUserId: active.user.id,
-          action: "account.identity.linked",
-          targetType: "user",
-          targetId: active.user.id,
-          metadata: { provider },
-        });
+        await auditUser(c, active.user.id, "account.identity.linked", { provider });
         c.executionCtx.waitUntil(
           sendSecurityChangeNotificationEmail(c.env, {
             email: active.user.email,
@@ -798,13 +794,7 @@ auth.get("/oauth/:provider/callback", async (c) => {
           profile.avatarUrl, current, current,
         ),
       ]);
-      if (provision.createdWork) {
-        c.executionCtx.waitUntil(
-          syncCreatedWorkLanguages(c.env, provision.createdWork).catch((error: unknown) =>
-            console.error(JSON.stringify({ message: "initial work language sync failed", error: String(error) })),
-          ),
-        );
-      }
+      syncInitialWork(c, provision.createdWork);
       user = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first<UserRow>();
     } else {
       await c.env.DB.prepare(
@@ -814,20 +804,8 @@ auth.get("/oauth/:provider/callback", async (c) => {
       ).bind(profile.email, profile.avatarUrl, current, provider, profile.providerUserId).run();
     }
     if (!user) throw new ApiError(500, "ACCOUNT_CREATION_FAILED", "アカウントを作成できませんでした。");
-    const session = await createSession(c, user.id, provider, { pendingInvitationId: flow.invitation_id });
-    if (await recognizeBrowser(c, user.id)) {
-      c.executionCtx.waitUntil(
-        sendLoginNotificationEmail(c.env, {
-          email: user.email,
-          authenticationMethod: provider,
-          userAgent: session.user_agent,
-          ipAddress: requestNetworkKey(c.req.raw),
-          occurredAt: session.created_at,
-        })
-          .catch((error: unknown) => console.error(JSON.stringify({ message: "login email failed", error: String(error) }))),
-      );
-    }
-    const destination = flow.invitation_id ? PENDING_INVITATION_PATH : flow.return_to ?? "/app";
+    await loginWithNotification(c, user.id, user.email, provider, { theme: user.theme, pendingInvitationId: flow.invitation_id });
+    const destination = flow.invitation_id ? PENDING_INVITATION_PATH : flow.return_to ?? defaultHomePath(user.default_home_service);
     const redirectPath = await pathAfterLogin(c.env.DB, user.id, destination);
     return c.redirect(`${c.env.APP_ORIGIN}${redirectPath}`, 303);
   } catch (error) {
@@ -875,7 +853,6 @@ auth.post("/email-login/request", async (c) => {
     enforceRateLimit(c.env.DB, `email-login:email:${email}`, 3, 15 * 60),
   ]);
   const returnTo = loginReturnPath(input.next);
-  const client = await internalSsoClientForReturnPath(c.env.DB, returnTo);
   const token = randomToken(32);
   await c.env.DB.prepare(
     `INSERT INTO email_login_links (token_hash, email, return_to, created_at, expires_at)
@@ -883,7 +860,7 @@ auth.post("/email-login/request", async (c) => {
   ).bind(await sha256(token), email, returnTo, now(), expiresIn(emailLoginLinkLifetimeMinutes)).run();
   const loginUrl = `${c.env.APP_ORIGIN}/login/email?token=${encodeURIComponent(token)}`;
   try {
-    await sendEmailLoginEmail(c.env, email, loginUrl, client?.displayName ?? null);
+    await sendEmailLoginEmail(c.env, email, loginUrl, null);
   } catch (error) {
     console.error(JSON.stringify({
       event: "email_login_send_failed",
@@ -932,34 +909,18 @@ auth.post("/email-login/consume", async (c) => {
       if (message.includes("UNIQUE")) throw new ApiError(409, "ACCOUNT_ALREADY_EXISTS", "このアカウントはすでに登録されています。もう一度お試しください。");
       throw error;
     }
-    if (provision.createdWork) {
-      c.executionCtx.waitUntil(
-        syncCreatedWorkLanguages(c.env, provision.createdWork).catch((error: unknown) =>
-          console.error(JSON.stringify({ message: "initial work language sync failed", error: String(error) })),
-        ),
-      );
-    }
+    syncInitialWork(c, provision.createdWork);
     user = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(userId).first<UserRow>();
     if (!user) throw new ApiError(500, "ACCOUNT_CREATION_FAILED", "アカウントを作成できませんでした。");
   }
-  const session = await createSession(c, user.id, "email");
-  if (await recognizeBrowser(c, user.id)) {
-    c.executionCtx.waitUntil(
-      sendLoginNotificationEmail(c.env, {
-        email: user.email,
-        authenticationMethod: "email",
-        userAgent: session.user_agent,
-        ipAddress: requestNetworkKey(c.req.raw),
-        occurredAt: session.created_at,
-      })
-        .catch((error: unknown) => console.error(JSON.stringify({ message: "login email failed", error: String(error) }))),
-    );
-  }
-  const redirectTo = await pathAfterLogin(c.env.DB, user.id, link.return_to ?? "/app");
+  const session = await loginWithNotification(c, user.id, user.email, "email", { theme: user.theme });
+  const redirectTo = await pathAfterLogin(c.env.DB, user.id, link.return_to ?? defaultHomePath(user.default_home_service));
   return jsonData(c, { authenticated: true, redirectTo, theme: session.theme });
 });
 
 type RestorationTicketRow = {
+  theme: UserRow["theme"];
+  default_home_service: DefaultHomeService;
   user_id: string;
   authentication_method: AuthenticationMethod;
   return_to: string | null;
@@ -974,7 +935,7 @@ async function activeRestorationTicket(c: Context<AppEnv>): Promise<{ tokenHash:
   const tokenHash = await sha256(token);
   const ticket = await c.env.DB.prepare(
     `SELECT ticket.user_id, ticket.authentication_method, ticket.return_to, ticket.invitation_id,
-            account.email, account.deletion_requested_at
+            account.email, account.theme, account.deletion_requested_at, account.default_home_service
      FROM account_restoration_tickets ticket
      JOIN users account ON account.id = ticket.user_id
      WHERE ticket.token_hash = ? AND ticket.expires_at > ? AND ticket.consumed_at IS NULL
@@ -1026,15 +987,9 @@ auth.post("/account-restoration", async (c) => {
   if (results[0]?.meta.changes !== 1 || results[2]?.meta.changes !== 1) {
     throw new ApiError(401, "RESTORATION_EXPIRED", "もう一度ログインしてください。");
   }
-  await audit(c.env.DB, {
-    actorUserId: ticket.user_id,
-    action: "account.restored",
-    targetType: "user",
-    targetId: ticket.user_id,
-    metadata: { restoredCircles: results[1]?.meta.changes ?? 0 },
-  });
+  await auditUser(c, ticket.user_id, "account.restored", { restoredCircles: results[1]?.meta.changes ?? 0 });
   const session = await createSession(c, ticket.user_id, ticket.authentication_method, {
-    pendingInvitationId: ticket.invitation_id,
+    theme: ticket.theme, pendingInvitationId: ticket.invitation_id,
   });
   c.executionCtx.waitUntil(
     sendAccountRestoredEmail(c.env, {
@@ -1048,7 +1003,7 @@ auth.post("/account-restoration", async (c) => {
   );
   const destination = ticket.invitation_id
     ? PENDING_INVITATION_PATH
-    : ticket.return_to ?? loginReturnPath(input.next) ?? "/app";
+    : ticket.return_to ?? loginReturnPath(input.next) ?? defaultHomePath(ticket.default_home_service);
   return jsonData(c, { restored: true, redirectTo: await pathAfterLogin(c.env.DB, ticket.user_id, destination) });
 });
 
@@ -1175,12 +1130,7 @@ auth.post("/email-change/confirm", async (c) => {
   const confirmed = await c.env.DB.prepare("SELECT old_email FROM email_change_requests WHERE id = ?")
     .bind(request.id).first<{ old_email: string }>();
   if (!confirmed) throw new ApiError(500, "EMAIL_CHANGE_NOT_FOUND", "メールアドレスの変更を確認できませんでした。");
-  await audit(c.env.DB, {
-    actorUserId: request.user_id,
-    action: "account.email_changed",
-    targetType: "user",
-    targetId: request.user_id,
-  });
+  await auditUser(c, request.user_id, "account.email_changed");
   const revertUrl = `${c.env.APP_ORIGIN}/email-change/cancel?token=${encodeURIComponent(revertToken)}`;
   c.executionCtx.waitUntil(
     sendEmailChangedEmail(c.env, {
@@ -1212,12 +1162,7 @@ auth.post("/email-change/cancel", async (c) => {
     ]);
     if (results[0]?.meta.changes !== 1) throw emailChangeLinkInvalid();
     clearSessionCookie(c);
-    await audit(c.env.DB, {
-      actorUserId: request.user_id,
-      action: "account.email_change.cancelled",
-      targetType: "user",
-      targetId: request.user_id,
-    });
+    await auditUser(c, request.user_id, "account.email_change.cancelled");
     return jsonData(c, { result: "cancelled" as const });
   }
   if (state !== "revertable") throw emailChangeStateError(state);
@@ -1255,12 +1200,7 @@ auth.post("/email-change/cancel", async (c) => {
   if (results[0]?.meta.changes !== 1 || results[1]?.meta.changes !== 1) throw emailChangeStateError("confirmed");
   await revokeAllUserAccess(c.env, request.user_id);
   clearSessionCookie(c);
-  await audit(c.env.DB, {
-    actorUserId: request.user_id,
-    action: "account.email_change.reverted",
-    targetType: "user",
-    targetId: request.user_id,
-  });
+  await auditUser(c, request.user_id, "account.email_change.reverted");
   c.executionCtx.waitUntil(
     sendEmailChangeRevertedEmail(c.env, {
       restoredEmail: request.old_email,
@@ -1341,12 +1281,7 @@ auth.post("/email-change/restore", async (c) => {
     throw new ApiError(409, "EMAIL_CHANGE_RESTORE_SUPERSEDED", "メールアドレスの状態が変わったため、戻し直せませんでした。このページを開き直してください。");
   }
   await revokeUserGrants(c.env, user.id);
-  await audit(c.env.DB, {
-    actorUserId: user.id,
-    action: "account.email_change.restored",
-    targetType: "user",
-    targetId: user.id,
-  });
+  await auditUser(c, user.id, "account.email_change.restored");
   c.executionCtx.waitUntil(
     sendEmailChangeRestoredEmail(c.env, { restoredEmail: request.reverted_from_email, removedEmail: request.old_email, occurredAt: current })
       .catch((error: unknown) => console.error(JSON.stringify({ message: "email change restored notice failed", error: String(error) }))),
@@ -1361,7 +1296,7 @@ export const logoutRequestSchema = z.object({
 auth.post("/logout", async (c) => {
   const input = await parseJson(c, logoutRequestSchema);
   const active = await resolveSession(c);
-  if (active && input.scope === "all") {
+  if (active) {
     await revokeOwnedSession(c.env.DB, active.user.id, active.session.id);
   }
   clearSessionCookie(c);

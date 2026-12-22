@@ -1,8 +1,9 @@
+import { DEFAULT_HOME_SERVICES, type DefaultHomeService } from "../../shared/account-types";
 import { renamePasskey, setAccountAvatar, updateAccountProfile } from "./account-operations";
 import { requestCircleDeletion, setCircleIcon, updateCircle } from "./circle-management";
 import { decodeImage, imageSchema } from "./media";
 import { createWork, deleteWork, setWorkIcon, updateWork } from "./works";
-import { leaveCircle, listCircleMembers, removeCircleMember, revokeCircleInvitation, updateCircleMember, type MemberUpdateInput } from "./circle-members";
+import { leaveCircle, readCircleMembers, removeCircleMember, revokeCircleInvitation, updateCircleMember, type MemberUpdateInput } from "./circle-members";
 import { createPermissionGroup, deletePermissionGroup, permissionGroupFieldsSchema, updatePermissionGroup, type PermissionGroupInput } from "./permission-groups";
 import type { CircleOperationContext } from "./circle-operations";
 import { createManagedIntegration, deleteManagedIntegration, integrationConfigurationFields, integrationGuideBase,
@@ -37,7 +38,6 @@ import {
 } from "./work-languages";
 import { setWorkLanguageSettings, syncCreatedWorkLanguages } from "./work-language-sync";
 
-
 type AccountToolActorBase = {
   env: Bindings;
   scopes: ReadonlySet<AccountMcpScope>;
@@ -58,189 +58,144 @@ export type AccountToolActor = AccountToolActorBase & ({
   requireUserPermissions: boolean;
 });
 
-const circleIdSchema = z.object({ circleId: z.uuid().describe("対象サークルのID") }).strict();
+const noInput = z.strictObject({});
+const circleIdField = z.uuid().describe("対象サークルのID");
+const integrationKey = z.strictObject({ circleId: z.uuid(), integrationId: z.uuid() });
+const invitationOptions = {
+  role: z.enum(["admin", "member"]).default("member").describe("参加後の役割"),
+  permissionGroupId: z.uuid().optional().describe("追加で割り当てる権限グループID"),
+  expiresInHours: z.number().int().min(1).max(24 * 30).nullable().default(24 * 7).describe("有効時間。nullは無期限"),
+};
+const circleIdSchema = z.strictObject({ circleId: circleIdField });
 const domainSchema = z.string().trim().toLowerCase().max(253)
   .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u);
-export const ACCOUNT_TOOL_INPUT_SCHEMAS = {
-  get_account: z.object({}).strict(),
-  update_account: z.object({
+
+function validateFields(schema: z.ZodType, fields: unknown, context: z.RefinementCtx) {
+  const result = schema.safeParse(fields);
+  if (result.success) return;
+  for (const issue of result.error.issues) {
+    context.addIssue({ code: "custom", path: issue.path, message: issue.message });
+  }
+}
+
+const tools = {
+  get_account: ["account.read", noInput],
+  update_account: ["account.write", z.strictObject({
     displayName: z.string().trim().min(1).max(80).optional(),
     theme: z.enum(["system", "light", "dark"]).optional(),
     developerMode: z.boolean().optional(),
-  }).strict().refine((value) => value.displayName !== undefined || value.theme !== undefined || value.developerMode !== undefined),
-  set_account_avatar: imageSchema,
-  get_account_security: z.object({}).strict(),
-  get_account_profile_action_url: z.object({ action: z.enum(["email_change", "account_delete"]) }).strict(),
-  get_account_security_action_url: z.object({
+    defaultHomeService: z.enum(DEFAULT_HOME_SERVICES).optional(),
+  }).refine((value) => value.displayName !== undefined || value.theme !== undefined || value.developerMode !== undefined || value.defaultHomeService !== undefined)],
+  set_account_avatar: ["account.write", imageSchema],
+  get_account_security: ["security.read", noInput],
+  get_account_profile_action_url: ["account.write", z.strictObject({ action: z.enum(["email_change", "account_delete"]) })],
+  get_account_security_action_url: ["security.write", z.strictObject({
     action: z.enum([
       "add_passkey", "manage_passkeys", "manage_identities",
       "link_google", "link_discord", "link_github",
     ]),
-  }).strict(),
-  rename_passkey: z.object({
+  })],
+  rename_passkey: ["security.write", z.strictObject({
     credentialId: z.string().min(1).max(1_024),
     name: z.string().trim().min(1).max(80),
-  }).strict(),
-  revoke_session: z.object({ sessionId: z.uuid() }).strict(),
-  revoke_all_sessions: z.object({}).strict(),
-  revoke_all_access: z.object({}).strict(),
-  get_account_deletion_impact: z.object({}).strict(),
-  list_account_integrations: z.object({
+  })],
+  revoke_session: ["security.write", z.strictObject({ sessionId: z.uuid() })],
+  revoke_all_sessions: ["security.write", noInput],
+  revoke_all_access: ["security.write", noInput],
+  get_account_deletion_impact: ["account.read", noInput],
+  list_account_integrations: ["account.read", z.strictObject({
     cursor: z.string().min(1).max(2_000).optional(),
-  }).strict(),
-  revoke_account_integration: z.object({
+  })],
+  revoke_account_integration: ["account.write", z.strictObject({
     source: z.enum(["remote_mcp", "circle_integration"]),
     grantId: z.string().min(1).max(500),
-  }).strict(),
-  list_circles: z.object({}).strict(),
-  create_circle: z.object({
+  })],
+  list_circles: ["circles.read", noInput],
+  create_circle: ["account.write", z.strictObject({
     name: z.string().trim().min(1).max(100),
     allowedEmailDomains: z.array(domainSchema).max(20).default([]),
-  }).strict(),
-  get_circle: circleIdSchema,
-  list_circle_members: circleIdSchema,
-  list_circle_permission_groups: circleIdSchema,
-  list_circle_invitations: circleIdSchema,
-  list_circle_works: circleIdSchema,
-  get_work: z.object({ circleId: z.uuid(), workId: z.uuid() }).strict(),
-  update_circle: z.object({
-    circleId: z.uuid().describe("対象サークルのID"),
+  })],
+  get_circle: ["circles.read", circleIdSchema],
+  list_circle_members: ["circles.read", circleIdSchema],
+  list_circle_permission_groups: ["circles.read", circleIdSchema],
+  list_circle_invitations: ["circles.read", circleIdSchema],
+  list_circle_works: ["circles.read", circleIdSchema],
+  get_work: ["circles.read", z.strictObject({ circleId: z.uuid(), workId: z.uuid() })],
+  update_circle: ["circles.write", z.strictObject({
+    circleId: circleIdField,
     name: z.string().trim().min(1).max(100).optional().describe("新しいサークル名"),
     allowedEmailDomains: z.array(domainSchema).max(20).optional().describe("参加を許可するメールドメイン。空配列は制限なし"),
-  }).strict().refine((value) => value.name !== undefined || value.allowedEmailDomains !== undefined),
-  set_circle_icon: z.object({ circleId: z.uuid(), ...imageSchema.shape }).strict(),
-  leave_circle: circleIdSchema,
-  update_circle_member: z.object({
+  }).refine((value) => value.name !== undefined || value.allowedEmailDomains !== undefined)],
+  set_circle_icon: ["circles.write", z.strictObject({ circleId: z.uuid(), ...imageSchema.shape })],
+  leave_circle: ["circles.write", circleIdSchema],
+  update_circle_member: ["circles.write", z.strictObject({
     circleId: z.uuid(),
     userId: z.uuid(),
     role: z.enum(["owner", "admin", "member"]).optional(),
     permissionGroupIds: z.array(z.uuid()).max(30).optional(),
-  }).strict().refine((value) => value.role !== undefined || value.permissionGroupIds !== undefined),
-  remove_circle_member: z.object({ circleId: z.uuid(), userId: z.uuid() }).strict(),
-  create_circle_permission_group: z.object({ circleId: z.uuid(), ...permissionGroupFieldsSchema.shape }).strict(),
-  update_circle_permission_group: z.object({
+  }).refine((value) => value.role !== undefined || value.permissionGroupIds !== undefined)],
+  remove_circle_member: ["circles.write", z.strictObject({ circleId: z.uuid(), userId: z.uuid() })],
+  create_circle_permission_group: ["circles.write", z.strictObject({ circleId: z.uuid(), ...permissionGroupFieldsSchema.shape })],
+  update_circle_permission_group: ["circles.write", z.strictObject({
     circleId: z.uuid(),
     groupId: z.uuid(),
     ...permissionGroupFieldsSchema.shape,
-  }).strict(),
-  delete_circle_permission_group: z.object({ circleId: z.uuid(), groupId: z.uuid() }).strict(),
-  create_circle_invitation: z.object({
-    circleId: z.uuid().describe("対象サークルのID"),
+  })],
+  delete_circle_permission_group: ["circles.write", z.strictObject({ circleId: z.uuid(), groupId: z.uuid() })],
+  create_circle_invitation: ["circles.write", z.strictObject({
+    circleId: circleIdField,
     targetEmail: z.email().max(254).optional().describe("招待先メールアドレス"),
-    role: z.enum(["admin", "member"]).default("member").describe("参加後の役割"),
-    permissionGroupId: z.uuid().optional().describe("追加で割り当てる権限グループID"),
-    expiresInHours: z.number().int().min(1).max(24 * 30).nullable().default(24 * 7).describe("有効時間。nullは無期限"),
+    ...invitationOptions,
     maxUses: z.number().int().min(1).max(100).nullable().default(1).describe("利用可能回数。nullは無制限"),
-  }).strict(),
-  create_circle_invitations: z.object({
-    circleId: z.uuid().describe("対象サークルのID"),
+  })],
+  create_circle_invitations: ["circles.write", z.strictObject({
+    circleId: circleIdField,
     targetEmails: z.array(z.email().max(254)).min(1).max(100).describe("招待メールの送信先。重複するアドレスは1件にまとめます。"),
-    role: z.enum(["admin", "member"]).default("member").describe("参加後の役割"),
-    permissionGroupId: z.uuid().optional().describe("追加で割り当てる権限グループID"),
-    expiresInHours: z.number().int().min(1).max(24 * 30).nullable().default(24 * 7).describe("有効時間。nullは無期限"),
+    ...invitationOptions,
     maxUses: z.number().int().min(1).max(100).nullable().default(1).describe("招待ごとの利用可能回数。nullは無制限"),
-  }).strict(),
-  revoke_circle_invitation: z.object({ circleId: z.uuid().describe("対象サークルのID"), invitationId: z.uuid().describe("無効化する招待ID") }).strict(),
-  create_work: z.object({ circleId: z.uuid().describe("対象サークルのID"), name: z.string().trim().min(1).max(100).describe("作品名") }).strict(),
-  update_work: z.object({
-    circleId: z.uuid().describe("対象サークルのID"),
+  })],
+  revoke_circle_invitation: ["circles.write", z.strictObject({ circleId: circleIdField, invitationId: z.uuid().describe("無効化する招待ID") })],
+  create_work: ["circles.write", z.strictObject({ circleId: circleIdField, name: z.string().trim().min(1).max(100).describe("作品名") })],
+  update_work: ["circles.write", z.strictObject({
+    circleId: circleIdField,
     workId: z.uuid().describe("対象作品のID"),
     name: z.string().trim().min(1).max(100).describe("新しい作品名"),
-  }).strict(),
-  set_work_languages: z.object({
-    circleId: z.uuid().describe("対象サークルのID"),
+  })],
+  set_work_languages: ["circles.write", z.strictObject({
+    circleId: circleIdField,
     workId: z.uuid().describe("対象作品のID"),
     primaryLocale: workLanguageSettingsSchema.shape.primaryLocale.describe("基準にするBCP 47形式の言語コード"),
     locales: workLanguageSettingsSchema.shape.locales.describe("作品で使用する言語コード。配列の順序を表示順として使用します"),
-  }).strict().superRefine((value, context) => {
-    const parsed = workLanguageSettingsSchema.safeParse({
-      primaryLocale: value.primaryLocale,
-      locales: value.locales,
-    });
-    if (!parsed.success) {
-      for (const issue of parsed.error.issues) {
-        context.addIssue({ code: "custom", path: issue.path, message: issue.message });
-      }
-    }
-  }),
-  set_work_icon: z.object({ circleId: z.uuid(), workId: z.uuid(), ...imageSchema.shape }).strict(),
-  delete_work: z.object({ circleId: z.uuid().describe("対象サークルのID"), workId: z.uuid().describe("削除する作品のID") }).strict(),
-  delete_circle: circleIdSchema,
-  get_circle_api_mcp_usage: circleIdSchema,
-  list_circle_integrations: circleIdSchema,
-  create_circle_integration: z.object({ circleId: z.uuid(), ...managedIntegrationSchema.shape }).strict()
+  }).superRefine(({ primaryLocale, locales }, context) => {
+    validateFields(workLanguageSettingsSchema, { primaryLocale, locales }, context);
+  })],
+  set_work_icon: ["circles.write", z.strictObject({ circleId: z.uuid(), workId: z.uuid(), ...imageSchema.shape })],
+  delete_work: ["circles.write", z.strictObject({ circleId: circleIdField, workId: z.uuid().describe("削除する作品のID") })],
+  delete_circle: ["circles.write", circleIdSchema],
+  get_circle_api_mcp_usage: ["integrations.read", circleIdSchema],
+  list_circle_integrations: ["integrations.read", circleIdSchema],
+  create_circle_integration: ["integrations.write", z.strictObject({ circleId: z.uuid(), ...managedIntegrationSchema.shape })
     .superRefine((value, context) => {
       const { circleId: _circleId, ...configuration } = value;
-      const result = managedIntegrationSchema.safeParse(configuration);
-      if (!result.success) {
-        for (const issue of result.error.issues) {
-          context.addIssue({ code: "custom", path: issue.path, message: issue.message });
-        }
-      }
-    }),
-  update_circle_integration: z.object({
-    circleId: z.uuid(),
-    integrationId: z.uuid(),
-    ...integrationConfigurationFields,
-  }).strict(),
-  set_circle_integration_status: z.object({
-    circleId: z.uuid(),
-    integrationId: z.uuid(),
+      validateFields(managedIntegrationSchema, configuration, context);
+    })],
+  update_circle_integration: ["integrations.write", integrationKey.extend(integrationConfigurationFields)],
+  set_circle_integration_status: ["integrations.write", integrationKey.extend({
     status: z.enum(["active", "disabled"]),
-  }).strict(),
-  delete_circle_integration: z.object({ circleId: z.uuid(), integrationId: z.uuid() }).strict(),
-  rotate_circle_integration_secret: z.object({ circleId: z.uuid(), integrationId: z.uuid() }).strict(),
-  get_circle_integration_guide: z.object({ circleId: z.uuid(), integrationId: z.uuid() }).strict(),
-} satisfies Record<AccountToolName, z.ZodType>;
+  })],
+  delete_circle_integration: ["integrations.write", integrationKey],
+  rotate_circle_integration_secret: ["integrations.write", integrationKey],
+  get_circle_integration_guide: ["integrations.read", integrationKey],
+} satisfies Record<AccountToolName, [AccountMcpScope, z.ZodType]>;
 
-export const ACCOUNT_TOOL_SCOPES = {
-  get_account: "account.read",
-  update_account: "account.write",
-  set_account_avatar: "account.write",
-  get_account_security: "security.read",
-  get_account_profile_action_url: "account.write",
-  get_account_security_action_url: "security.write",
-  rename_passkey: "security.write",
-  revoke_session: "security.write",
-  revoke_all_sessions: "security.write",
-  revoke_all_access: "security.write",
-  get_account_deletion_impact: "account.read",
-  list_account_integrations: "account.read",
-  revoke_account_integration: "account.write",
-  list_circles: "circles.read",
-  create_circle: "account.write",
-  get_circle: "circles.read",
-  list_circle_members: "circles.read",
-  list_circle_permission_groups: "circles.read",
-  list_circle_invitations: "circles.read",
-  list_circle_works: "circles.read",
-  get_work: "circles.read",
-  update_circle: "circles.write",
-  set_circle_icon: "circles.write",
-  leave_circle: "circles.write",
-  update_circle_member: "circles.write",
-  remove_circle_member: "circles.write",
-  create_circle_permission_group: "circles.write",
-  update_circle_permission_group: "circles.write",
-  delete_circle_permission_group: "circles.write",
-  create_circle_invitation: "circles.write",
-  create_circle_invitations: "circles.write",
-  revoke_circle_invitation: "circles.write",
-  create_work: "circles.write",
-  update_work: "circles.write",
-  set_work_languages: "circles.write",
-  set_work_icon: "circles.write",
-  delete_work: "circles.write",
-  delete_circle: "circles.write",
-  get_circle_api_mcp_usage: "integrations.read",
-  list_circle_integrations: "integrations.read",
-  create_circle_integration: "integrations.write",
-  update_circle_integration: "integrations.write",
-  set_circle_integration_status: "integrations.write",
-  delete_circle_integration: "integrations.write",
-  rotate_circle_integration_secret: "integrations.write",
-  get_circle_integration_guide: "integrations.read",
-} satisfies Record<AccountToolName, AccountMcpScope>;
+function toolColumn<Index extends 0 | 1>(index: Index) {
+  return Object.fromEntries(Object.entries(tools).map(([name, definition]) => [name, definition[index]])) as {
+    [Name in AccountToolName]: (typeof tools)[Name][Index];
+  };
+}
+
+export const ACCOUNT_TOOL_SCOPES = toolColumn(0);
+export const ACCOUNT_TOOL_INPUT_SCHEMAS = toolColumn(1);
 
 export function requiredScopeForTool(name: AccountToolName): AccountMcpScope {
   return ACCOUNT_TOOL_SCOPES[name];
@@ -263,7 +218,7 @@ function requireAllowedCircle(actor: AccountToolActor, circleId: string): void {
   }
 }
 
-function requireAllowedWork(actor: AccountToolActor, workId: string): void {
+export function requireAllowedWork(actor: AccountToolActor, workId: string): void {
   if (actor.allowedWorkIds !== null && !actor.allowedWorkIds.includes(workId)) {
     throw new ApiError(403, "WORK_NOT_GRANTED", "この連携には対象作品が許可されていません。", { workId });
   }
@@ -286,7 +241,7 @@ async function requireExternalIntegrationEntitlement(actor: AccountToolActor, ci
   }
 }
 
-async function authorizeCircle(actor: AccountToolActor, circleId: string, permission: Permission) {
+export async function authorizeCircle(actor: AccountToolActor, circleId: string, permission: Permission) {
   requireAllowedCircle(actor, circleId);
   if (actor.kind === "integration") {
     if (!actor.allowedPermissions.has(permission)) {
@@ -318,6 +273,15 @@ function auditSource(actor: AccountToolActor): Record<string, unknown> {
     : { source: "mcp" };
 }
 
+export async function authorizedIntegrationUserId(actor: Extract<AccountToolActor, { kind: "integration" }>): Promise<string> {
+  const circleId = actor.allowedCircleIds?.[0];
+  if (!actor.userId || !actor.grantClientId || !circleId) {
+    throw new ApiError(403, "ACCOUNT_SCOPE_UNAVAILABLE", "この連携ではアカウント情報を利用できません。");
+  }
+  await authorizeCircle(actor, circleId, "circle.view");
+  return actor.userId;
+}
+
 function requireDirectUser(actor: AccountToolActor): string {
   if (actor.kind !== "user") {
     throw new ApiError(403, "USER_ACCOUNT_REQUIRED", "この操作は本人が許可したReleaseKit MCPから実行してください。");
@@ -340,8 +304,6 @@ function absoluteAppUrl(env: Bindings, path: string): string {
   return new URL(path, env.APP_ORIGIN).toString();
 }
 
-
-
 function parseToolInput(name: AccountToolName, input: unknown): Record<string, unknown> {
   const result = ACCOUNT_TOOL_INPUT_SCHEMAS[name].safeParse(input);
   if (!result.success) {
@@ -358,24 +320,20 @@ export async function executeAccountTool(
   rawInput: unknown,
 ): Promise<unknown> {
   if (actor.userId !== null) await requireActiveUser(actor.env.DB, actor.userId);
+  if (name === "get_account" && actor.kind === "integration") {
+    const id = await authorizedIntegrationUserId(actor);
+    parseToolInput(name, rawInput);
+    return { id };
+  }
   requireScope(actor, name);
   const input = parseToolInput(name, rawInput);
 
   if (name === "get_account") {
-    if (actor.userId === null) {
-      throw new ApiError(403, "ACCOUNT_SCOPE_UNAVAILABLE", "この連携ではアカウント情報を利用できません。");
-    }
-    if (actor.kind === "integration") {
-      const user = await actor.env.DB.prepare(
-        "SELECT id FROM users WHERE id = ? AND status = 'active'",
-      ).bind(actor.userId).first<{ id: string }>();
-      if (!user) throw new ApiError(401, "AUTHENTICATION_REQUIRED", "アカウントを利用できません。");
-      return { id: user.id };
-    }
+    const userId = requireDirectUser(actor);
     const user = await actor.env.DB.prepare(
-      "SELECT id, email, display_name, theme, developer_mode, avatar_key, created_at, updated_at FROM users WHERE id = ? AND status = 'active'",
-    ).bind(actor.userId).first<{
-      id: string; email: string; display_name: string; theme: string; developer_mode: number; avatar_key: string | null;
+      "SELECT id, email, display_name, theme, developer_mode, default_home_service, avatar_key, created_at, updated_at FROM users WHERE id = ? AND status = 'active'",
+    ).bind(userId).first<{
+      id: string; email: string; display_name: string; theme: string; developer_mode: number; default_home_service: DefaultHomeService; avatar_key: string | null;
       created_at: number; updated_at: number;
     }>();
     if (!user) throw new ApiError(401, "AUTHENTICATION_REQUIRED", "アカウントを利用できません。");
@@ -385,6 +343,7 @@ export async function executeAccountTool(
       displayName: user.display_name,
       theme: user.theme,
       developerMode: Boolean(user.developer_mode),
+      defaultHomeService: user.default_home_service,
       avatarUrl: user.avatar_key
         ? absoluteAppUrl(actor.env, versionedMediaUrl("/api/v1/account/me/avatar", user.updated_at))
         : null,
@@ -394,7 +353,7 @@ export async function executeAccountTool(
 
   if (name === "update_account") {
     const userId = requireDirectUser(actor);
-    return updateAccountProfile(actor.env, { userId, auditMetadata: auditSource(actor) }, input as { displayName?: string; theme?: "system" | "light" | "dark"; developerMode?: boolean });
+    return updateAccountProfile(actor.env, { userId, auditMetadata: auditSource(actor) }, input as { displayName?: string; theme?: "system" | "light" | "dark"; developerMode?: boolean; defaultHomeService?: DefaultHomeService });
   }
 
   if (name === "set_account_avatar") {
@@ -409,73 +368,38 @@ export async function executeAccountTool(
 
   if (name === "get_account_security") {
     const userId = requireDirectUser(actor);
+    const { DB } = actor.env;
     const [identities, passkeys, sessions] = await Promise.all([
-      actor.env.DB.prepare(
-        `SELECT id, provider, provider_email, created_at, last_used_at
+      DB.prepare(
+        `SELECT id, provider, provider_email AS email, created_at AS createdAt, last_used_at AS lastUsedAt
          FROM external_identities WHERE user_id = ? ORDER BY provider`,
-      ).bind(userId).all<{
-        id: string; provider: "google" | "discord" | "github"; provider_email: string | null;
-        created_at: number; last_used_at: number;
-      }>(),
-      actor.env.DB.prepare(
-        `SELECT credential_id, name, device_type, backed_up, created_at, last_used_at
+      ).bind(userId).all(),
+      DB.prepare(
+        `SELECT credential_id AS id, name, device_type AS deviceType, backed_up AS backedUp,
+                created_at AS createdAt, last_used_at AS lastUsedAt
          FROM passkeys WHERE user_id = ? ORDER BY created_at`,
-      ).bind(userId).all<{
-        credential_id: string; name: string; device_type: "singleDevice" | "multiDevice";
-        backed_up: number; created_at: number; last_used_at: number | null;
-      }>(),
-      actor.env.DB.prepare(
-        `SELECT id, device_name, user_agent, country, created_at, last_used_at, expires_at
+      ).bind(userId).all(),
+      DB.prepare(
+        `SELECT id, device_name AS deviceName, user_agent AS userAgent, country,
+                created_at AS createdAt, last_used_at AS lastUsedAt, expires_at AS expiresAt
          FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
          ORDER BY last_used_at DESC`,
-      ).bind(userId, now()).all<{
-        id: string; device_name: string; user_agent: string; country: string | null;
-        created_at: number; last_used_at: number; expires_at: number;
-      }>(),
+      ).bind(userId, now()).all(),
     ]);
     return {
-      identities: identities.results.map((identity) => ({
-        id: identity.id,
-        provider: identity.provider,
-        email: identity.provider_email,
-        createdAt: identity.created_at,
-        lastUsedAt: identity.last_used_at,
-      })),
-      passkeys: passkeys.results.map((passkey) => ({
-        id: passkey.credential_id,
-        name: passkey.name,
-        deviceType: passkey.device_type,
-        backedUp: Boolean(passkey.backed_up),
-        createdAt: passkey.created_at,
-        lastUsedAt: passkey.last_used_at,
-      })),
-      sessions: sessions.results.map((session) => ({
-        id: session.id,
-        deviceName: session.device_name,
-        userAgent: session.user_agent,
-        country: session.country,
-        createdAt: session.created_at,
-        lastUsedAt: session.last_used_at,
-        expiresAt: session.expires_at,
-      })),
+      identities: identities.results,
+      passkeys: passkeys.results.map(key => ({ ...key, backedUp: Boolean(key.backedUp) })),
+      sessions: sessions.results,
     };
   }
 
-  if (name === "get_account_profile_action_url") {
+  if (name === "get_account_profile_action_url" || name === "get_account_security_action_url") {
     requireDirectUser(actor);
-    return {
-      action: input.action,
-      url: absoluteAppUrl(actor.env, `/app/account/profile?action=${encodeURIComponent(String(input.action))}`),
-      requiresBrowser: true,
-    };
-  }
-
-  if (name === "get_account_security_action_url") {
-    requireDirectUser(actor);
+    const page = name === "get_account_profile_action_url" ? "profile" : "security";
     const action = String(input.action);
     return {
       action,
-      url: absoluteAppUrl(actor.env, `/app/account/security?action=${encodeURIComponent(action)}`),
+      url: absoluteAppUrl(actor.env, `/app/account/${page}?action=${encodeURIComponent(action)}`),
       requiresBrowser: true,
     };
   }
@@ -558,15 +482,7 @@ export async function executeAccountTool(
     const circleId = await createCircle(actor.env.DB, userId, {
       name: String(input.name),
       allowedEmailDomains: input.allowedEmailDomains as string[],
-    });
-    await audit(actor.env.DB, {
-      actorUserId: userId,
-      circleId,
-      action: "circle.created",
-      targetType: "circle",
-      targetId: circleId,
-      metadata: auditSource(actor),
-    });
+    }, auditSource(actor));
     return { id: circleId, name: input.name };
   }
 
@@ -578,35 +494,24 @@ export async function executeAccountTool(
       ? " JOIN circle_entitlements ce ON ce.circle_id = c.id AND ce.external_integrations_enabled = 1"
       : "";
     const allowedValues = allowed === null ? [] : [JSON.stringify(allowed)];
-    const rows = actor.kind === "integration"
-      ? await actor.env.DB.prepare(
-        `SELECT c.id, c.name, c.created_at, NULL AS role, NULL AS joined_at
-         FROM circles c${entitlementJoin} WHERE c.status = 'active'${whereAllowed}
-         ORDER BY c.name COLLATE NOCASE`,
-      ).bind(...allowedValues).all<{
-        id: string; name: string; created_at: number;
-        role: CircleRole | null; joined_at: number | null;
-      }>()
-      : await actor.env.DB.prepare(
-        `SELECT c.id, c.name, c.created_at, m.role, m.joined_at
-         FROM circles c JOIN circle_members m ON m.circle_id = c.id${entitlementJoin}
-         WHERE m.user_id = ? AND c.status = 'active'${whereAllowed}
-         ORDER BY c.name COLLATE NOCASE`,
-      ).bind(actor.userId, ...allowedValues).all<{
-        id: string; name: string; created_at: number;
-        role: CircleRole | null; joined_at: number | null;
-      }>();
-    return rows.results.map((row) => ({
-      id: row.id,
-      name: row.name,
-      role: row.role,
-      joinedAt: row.joined_at,
-      createdAt: row.created_at,
-    }));
+    const user = actor.kind === "user";
+    const rows = await actor.env.DB.prepare(
+      `SELECT c.id, c.name, ${user ? "m.role, m.joined_at AS joinedAt" : "NULL AS role, NULL AS joinedAt"},
+              c.created_at AS createdAt
+       FROM circles c${user ? " JOIN circle_members m ON m.circle_id = c.id" : ""}${entitlementJoin}
+       WHERE ${user ? "m.user_id = ? AND " : ""}c.status = 'active'${whereAllowed}
+       ORDER BY c.name COLLATE NOCASE`,
+    ).bind(...(user ? [actor.userId] : []), ...allowedValues).all();
+    return rows.results;
   }
 
   const circleId = String(input.circleId);
   await requireExternalIntegrationEntitlement(actor, circleId);
+  async function authorizeCircleWide(permission: Permission) {
+    const authorization = await authorizeCircle(actor, circleId, permission);
+    requireCircleWideScope(actor);
+    return authorization;
+  }
 
   if (name === "get_circle") {
     requireAllowedCircle(actor, circleId);
@@ -660,15 +565,13 @@ export async function executeAccountTool(
   }
 
   if (name === "list_circle_members") {
-    const authorization = await authorizeCircle(actor, circleId, "member.view");
-    requireCircleWideScope(actor);
-    const members = await listCircleMembers(actor.env, { ...circleOperationContext(actor, circleId), authorization });
+    const authorization = await authorizeCircleWide("member.view");
+    const { items: members } = await readCircleMembers(actor.env, { ...circleOperationContext(actor, circleId), authorization });
     return members.map(member => ({ ...member, avatarUrl: member.avatarUrl ? absoluteAppUrl(actor.env, member.avatarUrl) : null }));
   }
 
   if (name === "list_circle_permission_groups") {
-    await authorizeCircle(actor, circleId, "member.view");
-    requireCircleWideScope(actor);
+    await authorizeCircleWide("member.view");
     const rows = await actor.env.DB.prepare(
       `SELECT g.id, g.name, g.description, g.is_default, g.is_system, g.created_at, g.updated_at, p.permission
        FROM permission_groups g
@@ -700,49 +603,34 @@ export async function executeAccountTool(
   }
 
   if (name === "list_circle_invitations") {
-    await authorizeCircle(actor, circleId, "member.invite");
-    requireCircleWideScope(actor);
+    await authorizeCircleWide("member.invite");
     const rows = await actor.env.DB.prepare(
-      `SELECT i.id, i.target_email, i.role, i.permission_group_id, i.max_uses, i.use_count,
-              i.expires_at, i.revoked_at, i.created_at, i.email_delivery_status,
-              u.display_name AS inviter_name
+      `SELECT i.id, i.target_email AS targetEmail, i.role, i.permission_group_id AS permissionGroupId,
+              i.max_uses AS maxUses, i.use_count AS useCount, i.expires_at AS expiresAt,
+              i.revoked_at IS NOT NULL AS revoked, i.created_at AS createdAt,
+              u.display_name AS inviterName, i.email_delivery_status AS emailDeliveryStatus
        FROM invitations i JOIN users u ON u.id = i.created_by
        WHERE i.circle_id = ? ORDER BY i.created_at DESC`,
-    ).bind(circleId).all<{
-      id: string; target_email: string | null; role: "admin" | "member"; permission_group_id: string | null;
-      max_uses: number | null; use_count: number; expires_at: number | null; revoked_at: number | null;
-      created_at: number; email_delivery_status: "queued" | "sending" | "retrying" | "sent" | "failed" | null;
-      inviter_name: string;
-    }>();
-    return rows.results.map((row) => ({
-      id: row.id,
-      targetEmail: row.target_email,
-      role: row.role,
-      permissionGroupId: row.permission_group_id,
-      maxUses: row.max_uses,
-      useCount: row.use_count,
-      expiresAt: row.expires_at,
-      revoked: row.revoked_at !== null,
-      createdAt: row.created_at,
-      inviterName: row.inviter_name,
-      emailDeliveryStatus: row.email_delivery_status,
-    }));
+    ).bind(circleId).all();
+    return rows.results.map(row => ({ ...row, revoked: Boolean(row.revoked) }));
   }
 
-  if (name === "list_circle_works") {
+  if (name === "list_circle_works" || name === "get_work") {
     await authorizeCircle(actor, circleId, "work.view");
-    const allowedWorks = actor.allowedWorkIds;
-    if (allowedWorks !== null && allowedWorks.length === 0) return [];
-    const whereAllowed = allowedWorks === null ? "" : " AND id IN (SELECT value FROM json_each(?))";
+    const workId = name === "get_work" ? String(input.workId) : null;
+    if (workId !== null) requireAllowedWork(actor, workId);
+    const ids = workId === null ? actor.allowedWorkIds : [workId];
+    if (ids?.length === 0) return [];
     const rows = await actor.env.DB.prepare(
       `SELECT id, name, icon_key, primary_locale, enabled_locales_json, created_at, updated_at FROM works
-       WHERE circle_id = ? AND status = 'active'${whereAllowed} ORDER BY name COLLATE NOCASE`,
-    ).bind(circleId, ...(allowedWorks === null ? [] : [JSON.stringify(allowedWorks)])).all<{
+       WHERE circle_id = ? AND status = 'active'${ids === null ? "" : " AND id IN (SELECT value FROM json_each(?))"}
+       ORDER BY name COLLATE NOCASE`,
+    ).bind(circleId, ...(ids === null ? [] : [JSON.stringify(ids)])).all<{
       id: string; name: string; icon_key: string | null;
       primary_locale: string | null; enabled_locales_json: string | null;
       created_at: number; updated_at: number;
     }>();
-    return rows.results.map((row) => ({
+    const works = rows.results.map(row => ({
       id: row.id,
       name: row.name,
       iconUrl: row.icon_key
@@ -752,42 +640,18 @@ export async function executeAccountTool(
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }));
-  }
-
-  if (name === "get_work") {
-    await authorizeCircle(actor, circleId, "work.view");
-    const workId = String(input.workId);
-    requireAllowedWork(actor, workId);
-    const work = await actor.env.DB.prepare(
-      `SELECT id, name, icon_key, primary_locale, enabled_locales_json, created_at, updated_at
-       FROM works WHERE id = ? AND circle_id = ? AND status = 'active'`,
-    ).bind(workId, circleId).first<{
-      id: string; name: string; icon_key: string | null;
-      primary_locale: string | null; enabled_locales_json: string | null;
-      created_at: number; updated_at: number;
-    }>();
-    if (!work) throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
-    return {
-      id: work.id,
-      name: work.name,
-      iconUrl: work.icon_key
-        ? absoluteAppUrl(actor.env, versionedMediaUrl(`/api/v1/circles/${circleId}/works/${work.id}/icon`, work.updated_at))
-        : null,
-      languageSettings: workLanguagesFromRow(work),
-      createdAt: work.created_at,
-      updatedAt: work.updated_at,
-    };
+    if (workId === null) return works;
+    if (!works[0]) throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
+    return works[0];
   }
 
   if (name === "update_circle") {
-    await authorizeCircle(actor, circleId, "circle.manage");
-    requireCircleWideScope(actor);
+    await authorizeCircleWide("circle.manage");
     return updateCircle(actor.env, circleOperationContext(actor, circleId), input as { name?: string; allowedEmailDomains?: string[] });
   }
 
   if (name === "set_circle_icon") {
-    await authorizeCircle(actor, circleId, "circle.manage");
-    requireCircleWideScope(actor);
+    await authorizeCircleWide("circle.manage");
     const result = await setCircleIcon(actor.env, circleOperationContext(actor, circleId), () => decodeImage(input));
     return { iconUrl: absoluteAppUrl(actor.env, result.iconUrl) };
   }
@@ -800,21 +664,18 @@ export async function executeAccountTool(
   }
 
   if (name === "update_circle_member") {
-    const authorization = await authorizeCircle(actor, circleId, "member.manage");
-    requireCircleWideScope(actor);
+    const authorization = await authorizeCircleWide("member.manage");
     return updateCircleMember(actor.env, { ...circleOperationContext(actor, circleId), authorization }, input as MemberUpdateInput);
   }
 
   if (name === "remove_circle_member") {
-    const authorization = await authorizeCircle(actor, circleId, "member.manage");
-    requireCircleWideScope(actor);
+    const authorization = await authorizeCircleWide("member.manage");
     if (input.userId === actor.userId) throw new ApiError(409, "USE_LEAVE_TOOL", "自分が退出する場合はleave_circleを使用してください。");
     return removeCircleMember(actor.env, { ...circleOperationContext(actor, circleId), authorization }, input as { userId: string });
   }
 
   if (name === "create_circle_permission_group" || name === "update_circle_permission_group") {
-    const authorization = await authorizeCircle(actor, circleId, "permission.manage");
-    requireCircleWideScope(actor);
+    const authorization = await authorizeCircleWide("permission.manage");
     const context = { ...circleOperationContext(actor, circleId), authorization };
     return name === "create_circle_permission_group"
       ? createPermissionGroup(actor.env, context, input as PermissionGroupInput)
@@ -822,14 +683,12 @@ export async function executeAccountTool(
   }
 
   if (name === "delete_circle_permission_group") {
-    await authorizeCircle(actor, circleId, "permission.manage");
-    requireCircleWideScope(actor);
+    await authorizeCircleWide("permission.manage");
     return deletePermissionGroup(actor.env, circleOperationContext(actor, circleId), input as { groupId: string });
   }
 
   if (name === "create_circle_invitation" || name === "create_circle_invitations") {
-    const authorization = await authorizeCircle(actor, circleId, "member.invite");
-    requireCircleWideScope(actor);
+    const authorization = await authorizeCircleWide("member.invite");
     const role = input.role as "admin" | "member";
     assertAssignableRole(authorization, role);
     const permissionGroupId = input.permissionGroupId ? String(input.permissionGroupId) : null;
@@ -862,8 +721,7 @@ export async function executeAccountTool(
   }
 
   if (name === "revoke_circle_invitation") {
-    await authorizeCircle(actor, circleId, "member.invite");
-    requireCircleWideScope(actor);
+    await authorizeCircleWide("member.invite");
     return revokeCircleInvitation(actor.env, circleOperationContext(actor, circleId), input as { invitationId: string });
   }
 
@@ -877,16 +735,20 @@ export async function executeAccountTool(
     return created;
   }
 
+  async function authorizeWork(permission: "work.update" | "work.delete") {
+    await authorizeCircle(actor, circleId, permission);
+    const workId = String(input.workId);
+    requireAllowedWork(actor, workId);
+    return workId;
+  }
+
   if (name === "update_work") {
-    await authorizeCircle(actor, circleId, "work.update");
-    requireAllowedWork(actor, String(input.workId));
+    await authorizeWork("work.update");
     return updateWork(actor.env, circleOperationContext(actor, circleId), input as { workId: string; name: string });
   }
 
   if (name === "set_work_languages") {
-    await authorizeCircle(actor, circleId, "work.update");
-    const workId = String(input.workId);
-    requireAllowedWork(actor, workId);
+    const workId = await authorizeWork("work.update");
     const settings = workLanguageSettingsSchema.parse({
       primaryLocale: input.primaryLocale,
       locales: input.locales,
@@ -899,21 +761,24 @@ export async function executeAccountTool(
   }
 
   if (name === "set_work_icon") {
-    await authorizeCircle(actor, circleId, "work.update");
-    const workId = String(input.workId);
-    requireAllowedWork(actor, workId);
+    const workId = await authorizeWork("work.update");
     const result = await setWorkIcon(actor.env, circleOperationContext(actor, circleId), workId, () => decodeImage(input));
     return { iconUrl: absoluteAppUrl(actor.env, result.iconUrl) };
   }
 
   if (name === "delete_work") {
-    await authorizeCircle(actor, circleId, "work.delete");
-    requireAllowedWork(actor, String(input.workId));
+    await authorizeWork("work.delete");
     return deleteWork(actor.env, circleOperationContext(actor, circleId), input as { workId: string });
   }
 
+  if (name === "delete_circle") {
+    await authorizeCircleWide("circle.delete");
+    return requestCircleDeletion(actor.env, circleOperationContext(actor, circleId));
+  }
+
+  const authorization = await authorizeCircle(actor, circleId, "integration.manage");
+  const context = { ...circleOperationContext(actor, circleId), authorization };
   if (name === "get_circle_api_mcp_usage") {
-    const authorization = await authorizeCircle(actor, circleId, "integration.manage");
     return circleApiMcpUsage(actor.env.DB, circleId, undefined, {
       canViewMembers: authorization.permissions.has("member.view"),
       allowedWorkIds: actor.allowedWorkIds,
@@ -922,45 +787,33 @@ export async function executeAccountTool(
   }
 
   if (name === "list_circle_integrations") {
-    const authorization = await authorizeCircle(actor, circleId, "integration.manage");
-    return listManagedIntegrations(actor.env, { ...circleOperationContext(actor, circleId), authorization });
+    return listManagedIntegrations(actor.env, context);
   }
 
   if (name === "create_circle_integration") {
-    const authorization = await authorizeCircle(actor, circleId, "integration.manage");
     const userId = await accountableUserId(actor);
     return createManagedIntegration(actor.env, { ...circleOperationContext(actor, circleId, userId), authorization }, input as ManagedIntegrationInput);
   }
 
   if (name === "update_circle_integration") {
-    const authorization = await authorizeCircle(actor, circleId, "integration.manage");
-    return updateManagedIntegration(actor.env, { ...circleOperationContext(actor, circleId), authorization }, input as ManagedIntegrationUpdateInput & { integrationId: string });
+    return updateManagedIntegration(actor.env, context, input as ManagedIntegrationUpdateInput & { integrationId: string });
   }
 
   if (name === "set_circle_integration_status") {
-    const authorization = await authorizeCircle(actor, circleId, "integration.manage");
-    return setManagedIntegrationStatus(actor.env, { ...circleOperationContext(actor, circleId), authorization }, input as { integrationId: string; status: "active" | "disabled" });
+    return setManagedIntegrationStatus(actor.env, context, input as { integrationId: string; status: "active" | "disabled" });
   }
 
   if (name === "delete_circle_integration") {
-    const authorization = await authorizeCircle(actor, circleId, "integration.manage");
-    return deleteManagedIntegration(actor.env, { ...circleOperationContext(actor, circleId), authorization }, input as { integrationId: string });
+    return deleteManagedIntegration(actor.env, context, input as { integrationId: string });
   }
 
   if (name === "rotate_circle_integration_secret") {
-    const authorization = await authorizeCircle(actor, circleId, "integration.manage");
-    return rotateManagedIntegrationSecret(actor.env, { ...circleOperationContext(actor, circleId), authorization }, input as { integrationId: string });
+    return rotateManagedIntegrationSecret(actor.env, context, input as { integrationId: string });
   }
 
   if (name === "get_circle_integration_guide") {
-    const authorization = await authorizeCircle(actor, circleId, "integration.manage");
-    return (await integrationGuideBase(actor.env, { ...circleOperationContext(actor, circleId), authorization }, String(input.integrationId))).base;
+    return (await integrationGuideBase(actor.env, context, String(input.integrationId))).base;
   }
 
-  if (name !== "delete_circle") {
-    throw new ApiError(404, "TOOL_NOT_FOUND", "操作が見つかりません。", { name });
-  }
-  await authorizeCircle(actor, circleId, "circle.delete");
-  requireCircleWideScope(actor);
-  return requestCircleDeletion(actor.env, circleOperationContext(actor, circleId));
+  throw new ApiError(404, "TOOL_NOT_FOUND", "操作が見つかりません。", { name });
 }

@@ -1,91 +1,29 @@
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
-import { CIRCLE_ID, clipRuntime, seedAccount } from "./account-fixture.mjs";
-import { build as esbuild } from "esbuild";
+import { CIRCLE_ID } from "./account-fixture.mjs";
+import {
+  PROJECT_ID,
+  PROJECT_B_ID as PROJECT_2_ID,
+  seedProjects,
+  postEnvelope,
+  repo,
+  clipWorker,
+  createImporter,
+  rawPlugins,
+  buildBinaryEnvelope,
+  startClip,
+  standardLimits,
+  loadMigrations,
+} from "./v3-harness.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, "..");
+const importTs = createImporter(null, rawPlugins);
 
-function collectEsModules(rootDir, entryPath) {
-  const entry = resolve(entryPath);
-  const files = [];
-  const walk = (dir) => {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const full = resolve(dir, d.name);
-      if (d.isDirectory()) walk(full);
-      else if (d.isFile() && full.endsWith(".js") && full !== entry) files.push(full);
-    }
-  };
-  walk(rootDir);
-  files.sort();
-  return [entry, ...files].map((path) => ({ type: "ESModule", path }));
-}
-
-const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
-const PROJECT_2_ID = "33333333-3333-4333-8333-333333333333";
 const SESSION_TOKEN = "phase1-test-session-token-1234567890";
 const TOKEN_ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
-async function importTsModule(relPath) {
-  const result = await esbuild({
-    entryPoints: [resolve(repo, relPath)],
-    bundle: true,
-    write: false,
-    format: "esm",
-    platform: "node",
-    target: "es2022",
-    plugins: [
-      {
-        name: "raw-text",
-        setup(build) {
-          build.onResolve({ filter: /\?raw$/ }, (args) => ({
-            path: resolve(args.resolveDir, args.path.replace(/\?raw$/, "")),
-            namespace: "raw-text",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "raw-text" }, async (args) => ({
-            contents: await readFile(args.path, "utf8"),
-            loader: "text",
-          }));
-        },
-      },
-      {
-        name: "stub-sentry-cf",
-        setup(build) {
-          build.onResolve({ filter: /^@sentry\/cloudflare$/ }, () => ({
-            path: "@sentry/cloudflare",
-            namespace: "stub",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-            contents: "export function captureException() {}",
-            loader: "js",
-          }));
-        },
-      },
-    ],
-  });
-  const code = result.outputFiles[0].text;
-  const dataUrl = `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`;
-  return import(dataUrl);
-}
-
-function buildBinaryEnvelope(headerObj, items) {
-  const parts = [Buffer.from(JSON.stringify(headerObj) + "\n", "utf8")];
-  for (const item of items) {
-    const payloadBuf = Buffer.isBuffer(item.payload)
-      ? item.payload
-      : Buffer.from(typeof item.payload === "string" ? item.payload : JSON.stringify(item.payload), "utf8");
-    const hdr = { ...item.header, ...(item.omitLength ? {} : { length: payloadBuf.byteLength }) };
-    parts.push(Buffer.from(JSON.stringify(hdr) + "\n", "utf8"));
-    parts.push(payloadBuf);
-    parts.push(Buffer.from("\n", "utf8"));
-  }
-  return Buffer.concat(parts);
-}
 
 function encodeVlq(value) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -112,21 +50,8 @@ function buildSampleSourceMapV3() {
   });
 }
 
-async function runMigrationSql(db, sqlText) {
-  const statements = sqlText
-    .split(/\r?\n/u)
-    .filter((line) => !line.trim().startsWith("--"))
-    .join("\n")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  for (const sql of statements) {
-    await db.prepare(sql).run();
-  }
-}
-
 test("Unit: Binary Envelope parser handles binary MDMP with newlines/NULs, attachments, and UE CrashContext XML", async () => {
-  const envMod = await importTsModule("worker/core/sentry-envelope.ts");
+  const envMod = await importTs(clipWorker);
   const fakeMinidump = Buffer.concat([
     Buffer.from("MDMP", "ascii"),
     Buffer.from([0x93, 0xa7, 0x00, 0x0a, 0x0d, 0x0a, 0x00, 0xff, 0xfe, 0x0a, 0x42]),
@@ -177,7 +102,7 @@ test("Unit: Binary Envelope parser handles binary MDMP with newlines/NULs, attac
 });
 
 test("Unit: Source Map v3 VLQ decoder restores original file, line, column, and function name", async () => {
-  const smMod = await importTsModule("worker/core/sourcemap.ts");
+  const smMod = await importTs(clipWorker);
   const parsed = smMod.parseSourceMapV3(buildSampleSourceMapV3());
   const pos = parsed.originalPositionFor(1, 20);
   assert.ok(pos);
@@ -211,8 +136,8 @@ test("Unit: Source Map v3 VLQ decoder restores original file, line, column, and 
 });
 
 test("Unit: Game Crash Taxonomy (6 categories) + Grouping v3 + AI Prompt SEC-07 & URL bound", async () => {
-  const shared = await importTsModule("shared/clip-sentry.ts");
-  const promptMod = await importTsModule("src/domain/ai-setup-prompt.ts");
+  const shared = await importTs("shared/clip-sentry.ts");
+  const promptMod = await importTs("../account/src/features/clip/lib/ai-setup-prompt.ts");
 
   assert.equal(
     shared.classifyCrashCategory({ engine: "unreal", errorName: "FatalError", message: "DXGI_ERROR_DEVICE_REMOVED on D3D12", frames: [] }),
@@ -299,10 +224,10 @@ test("Unit: Game Crash Taxonomy (6 categories) + Grouping v3 + AI Prompt SEC-07 
 });
 
 test("Unit: Security audit hardening (plugin version, session aggregate clamp, wrangler config, indirect prompt defenses)", async () => {
-  const pluginBuilder = await importTsModule("worker/core/plugin-builder.ts");
-  const envelopeMod = await importTsModule("worker/core/sentry-envelope.ts");
-  const shared = await importTsModule("shared/clip-sentry.ts");
-  const aiMod = await importTsModule("worker/core/ai-explain.ts");
+  const pluginBuilder = await importTs(clipWorker);
+  const envelopeMod = await importTs(clipWorker);
+  const shared = await importTs("shared/clip-sentry.ts");
+  const aiMod = await importTs(clipWorker);
 
   const rpgBad = pluginBuilder.renderRpgMakerPlugin({
     projectId: PROJECT_ID,
@@ -466,8 +391,72 @@ test("Unit: Security audit hardening (plugin version, session aggregate clamp, w
   assert.ok(innerPrompt.includes("\\u003c/untrusted_error_data\\u003e"));
 });
 
+test("Ingest: rate-limited envelopes return 429 without a D1 lookup", async () => {
+  const { domainBrowser } = await importTs("worker/routes/browser.ts");
+  for (const blocked of ["ip", "global"]) {
+    let prepares = 0;
+    const response = await domainBrowser.request(`/api/${PROJECT_ID}/envelope/?sentry_key=test`, {
+      method: "POST",
+    }, {
+      TOKEN_ENCRYPTION_KEY,
+      INGEST_IP_LIMITER: { limit: async () => ({ success: blocked !== "ip" }) },
+      INGEST_GLOBAL_LIMITER: { limit: async () => ({ success: blocked !== "global" }) },
+      DB: { prepare() { prepares++; throw new Error("Unexpected D1 query"); } },
+    });
+    assert.equal(response.status, 429);
+    assert.equal(prepares, 0, blocked);
+  }
+});
+
+test("Ingest: a source map uploaded before setup resolves the first JavaScript event", async () => {
+  const store = await importTs(clipWorker);
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    workers: [{
+      name: "clip-test",
+      compatibilityDate: "2026-12-01",
+      modules: true,
+      script: "export default {}",
+      d1Databases: { DB: "clip-test" },
+      r2Buckets: { CLIP_SYMBOLS: "symbols", CLIP_EVENTS: "events" },
+    }],
+  }));
+  try {
+    const db = await mf.getD1Database("DB");
+    const migrate = await loadMigrations();
+    await migrate(db);
+    const env = {
+      DB: db, TOKEN_ENCRYPTION_KEY,
+      APP_ORIGIN: "https://clip.releasekit.example.com",
+      ACCOUNT_ORIGIN: "https://releasekit.app",
+      CLIP_SYMBOLS: await mf.getR2Bucket("CLIP_SYMBOLS"),
+      CLIP_EVENTS: await mf.getR2Bucket("CLIP_EVENTS"),
+    };
+    const scope = { circleId: CIRCLE_ID, projectId: PROJECT_ID };
+    const release = "1.0.0";
+    await store.uploadSourceMap(env, scope, { rawText: buildSampleSourceMapV3(), release, objectName: "bundle.min.js" });
+    assert.equal(await db.prepare("SELECT project_id FROM project_settings").first(), null);
+    await store.getProjectSetup(env, scope);
+    const event = {
+      event_id: "ab".repeat(16), platform: "javascript", release,
+      exception: { values: [{
+        type: "TypeError", value: "Before setup",
+        stacktrace: { frames: [{ filename: "https://game.local/dist/bundle.min.js", lineno: 1, colno: 21, in_app: true }] },
+      }] },
+    };
+    await store.processSentryEnvelopeBytes(env, scope, buildBinaryEnvelope(
+      { event_id: event.event_id }, [{ header: { type: "event" }, payload: event }],
+    ));
+    const [issue] = (await store.listIssues(db, scope)).items;
+    assert.equal(issue.symbolicationStatus, "symbolized");
+    const detail = await store.getIssueDetail(db, scope, issue.id);
+    assert.equal(detail.events[0].frames[0].file, "src/combat/damage.ts");
+  } finally {
+    await mf.dispose();
+  }
+});
+
 test("Unit: Queue enqueue uses unique R2 rawKey per heavy envelope even with identical event_id, and small JSON envelopes bypass R2/Queue", async () => {
-  const storeMod = await importTsModule("worker/core/sentry-store.ts");
+  const storeMod = await importTs(clipWorker);
   const putKeys = [];
   const queuedMessages = [];
   const fakeEnv = {
@@ -514,61 +503,22 @@ test("Unit: Queue enqueue uses unique R2 rawKey per heavy envelope even with ide
 });
 
 test("Integration (Miniflare): D1 0004 preservation, gzip Envelope, Minidump, Attachments, Source Map v3, Release Health, Regression, and legacy /ingest/v1", { timeout: 120000 }, async () => {
-  const migrationsDir = resolve(repo, "database/migrations");
-  const migrationFiles = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
-  const migrationMap = new Map(
-    await Promise.all(migrationFiles.map(async (f) => [f, await readFile(resolve(migrationsDir, f), "utf8")])),
-  );
+  const migrate = await loadMigrations();
 
-  const mf = clipRuntime({
-    host: "127.0.0.1",
-    port: 0,
-    workers: [
-      {
-        name: "releasekit-clip",
-        modulesRoot: resolve(repo, "dist/clip_arito"),
-        modules: collectEsModules(resolve(repo, "dist/clip_arito"), resolve(repo, "dist/clip_arito/index.js")),
-        compatibilityDate: "2026-08-08",
-        compatibilityFlags: ["nodejs_compat"],
-        assets: {
-          directory: resolve(repo, "dist/client"),
-          binding: "ASSETS",
-          routerConfig: { has_user_worker: true },
-          assetConfig: { not_found_handling: "single-page-application" },
-        },
-        d1Databases: { DB: "clip-phase1-db" },
-        r2Buckets: {
-          CLIP_INGEST_RAW: "clip-phase1-raw",
-          CLIP_EVENTS: "clip-phase1-events",
-          CLIP_SYMBOLS: "clip-phase1-symbols",
-        },
-        ratelimits: {
-          SSO_IP_LIMITER: { namespace_id: "2001", simple: { limit: 1000, period: 60 } },
-          SSO_TOTAL_LIMITER: { namespace_id: "2002", simple: { limit: 1000, period: 60 } },
-          INGEST_IP_LIMITER: { namespace_id: "2003", simple: { limit: 1000, period: 60 } },
-          INGEST_CONNECTOR_LIMITER: { namespace_id: "2004", simple: { limit: 1000, period: 60 } },
-        },
-        bindings: {
-          APP_ORIGIN: "https://clip.releasekit.example.com",
-          ACCOUNT_ORIGIN: "https://releasekit.app",
-          SSO_CLIENT_ID: "clip",
-          SESSION_TTL_DAYS: "30",
-          TOKEN_ENCRYPTION_KEY,
-          SERVICE_EMERGENCY_STOP: "false",
-        },
-      },
-    ],
+  const mf = startClip({
+    name: "clip-phase1",
+    token: TOKEN_ENCRYPTION_KEY,
+    namespace: 2001,
+    limits: standardLimits,
   });
 
   try {
     const mfUrl = await mf.ready;
-    const accountOrigin = await seedAccount(mf, SESSION_TOKEN, [PROJECT_ID, PROJECT_2_ID]);
+    const { accountOrigin, authHeaders } = await seedProjects(mf, SESSION_TOKEN);
     const base = `http://localhost:${mfUrl.port}`;
     const db = await mf.getD1Database("DB");
 
-    for (const file of migrationFiles.filter((f) => f < "0004_")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file < "0004_");
     const nowMs = Date.now();
     const legacyIssueId = "88888888-8888-4888-8888-888888888888";
     await db.prepare(
@@ -581,10 +531,8 @@ test("Integration (Miniflare): D1 0004 preservation, gzip Envelope, Minidump, At
       ) VALUES (?, ?, ?, 'legacy-fp-1', 'rpgmaker', 'open', 'TypeError', 'legacy msg', 'TypeError: legacy msg', 'js/plugins/Old.js:1', '', '[]', '{}', '[]', 5, 2, 1, '0.9.0', '0.9.0', ?, ?, NULL, 'kept', ?, ?)`,
     ).bind(legacyIssueId, CIRCLE_ID, PROJECT_ID, nowMs - 10000, nowMs - 5000, nowMs - 10000, nowMs - 5000).run();
 
-    await runMigrationSql(db, migrationMap.get("0004_clip_v3_core.sql"));
-    for (const file of migrationFiles.filter((f) => f > "0004_clip_v3_core.sql")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, "0004_clip_v3_core.sql");
+    await migrate(db, (file) => file > "0004_clip_v3_core.sql");
 
     const preserved = await db.prepare(
       "SELECT id, grouping_version, crash_category, environment, symbolication_status, note FROM error_issues WHERE id = ?",
@@ -596,7 +544,6 @@ test("Integration (Miniflare): D1 0004 preservation, gzip Envelope, Minidump, At
     assert.equal(preserved.symbolication_status, "not_needed");
     assert.equal(preserved.note, "kept");
 
-    const authHeaders = { Cookie: `__Host-account_session=${SESSION_TOKEN}`, Origin: accountOrigin };
 
     const dsnRes = await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_ID}/dsn`, { headers: authHeaders });
     assert.equal(dsnRes.status, 200);
@@ -787,11 +734,7 @@ test("Integration (Miniflare): D1 0004 preservation, gzip Envelope, Minidump, At
       }],
     );
     assert.equal(
-      (await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-sentry-envelope" },
-        body: sameReleaseDelayedEnvelope,
-      })).status,
+      (await postEnvelope(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, sameReleaseDelayedEnvelope)).status,
       200,
     );
     const afterSameRelease = await (await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_ID}/issues/${webIssue.id}`, { headers: authHeaders })).json();
@@ -819,11 +762,7 @@ test("Integration (Miniflare): D1 0004 preservation, gzip Envelope, Minidump, At
         },
       }],
     );
-    const recurRes = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: recurEnvelope,
-    });
+    const recurRes = await postEnvelope(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, recurEnvelope);
     assert.equal(recurRes.status, 200);
 
     const afterRecurRes = await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_ID}/issues/${webIssue.id}`, { headers: authHeaders });
@@ -837,35 +776,32 @@ test("Integration (Miniflare): D1 0004 preservation, gzip Envelope, Minidump, At
     const sharedEventIdUpper = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
     const sharedEventIdLower = "aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa";
 
-    const p1ResA = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: sharedEventIdUpper }, [{
+    const p1ResA = await postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: sharedEventIdUpper }, [{
         header: { type: "event" },
         payload: { event_id: sharedEventIdUpper, message: "case variant 1" },
       }]),
-    });
+    );
     assert.equal(p1ResA.status, 200);
     assert.equal((await p1ResA.json()).id, sharedEventIdLower);
 
-    const p1ResB = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: sharedEventIdLower }, [{
+    const p1ResB = await postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: sharedEventIdLower }, [{
         header: { type: "event" },
         payload: { event_id: sharedEventIdLower, message: "case variant 2" },
       }]),
-    });
+    );
     assert.equal(p1ResB.status, 200);
 
-    const p2Res = await fetch(`${base}/api/${PROJECT_2_ID}/envelope/?sentry_key=${publicKey2}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: sharedEventIdLower }, [{
+    const p2Res = await postEnvelope(
+      `${base}/api/${PROJECT_2_ID}/envelope/?sentry_key=${publicKey2}`,
+      buildBinaryEnvelope({ event_id: sharedEventIdLower }, [{
         header: { type: "event" },
         payload: { event_id: sharedEventIdLower, message: "project 2 same event_id" },
       }]),
-    });
+    );
     assert.equal(p2Res.status, 200);
     assert.equal((await p2Res.json()).id, sharedEventIdLower);
 
@@ -874,11 +810,7 @@ test("Integration (Miniflare): D1 0004 preservation, gzip Envelope, Minidump, At
       { event_id: "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1" },
       [{ header: { type: "event" }, payload: hugeEventPayload }],
     );
-    const hugeEventRes = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: hugeEventEnv,
-    });
+    const hugeEventRes = await postEnvelope(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, hugeEventEnv);
     assert.equal(hugeEventRes.status, 413);
 
     const minidumpOnly = buildBinaryEnvelope(

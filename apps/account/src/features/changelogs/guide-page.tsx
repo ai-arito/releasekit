@@ -1,4 +1,6 @@
+import { copyText } from "../shared/clipboard";
 import { pageTitle } from "@service-arito/brand";
+import "../shared/styles.css";
 import "./styles.css";
 import { ArrowLeft, ArrowUpRight, CaretDown, Check, Copy } from "@phosphor-icons/react";
 import { buttonClass, IconButton, ServiceGlyph, Tag } from "@service-arito/ui";
@@ -39,12 +41,7 @@ function GuideCodeBlock({ label, code }: { label: string; code: string }) {
   async function handleCopy() {
     if (copyState === "copying") return;
     setCopyState("copying");
-    try {
-      await navigator.clipboard.writeText(code);
-      setCopyState("copied");
-    } catch {
-      setCopyState("failed");
-    }
+    setCopyState(await copyText(code) ? "copied" : "failed");
   }
 
   return (

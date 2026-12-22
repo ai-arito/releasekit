@@ -73,8 +73,8 @@ function reportLink(code: string | null): string {
   return `mailto:${REPORT_CONTACT}?subject=${encodeURIComponent(subject)}`;
 }
 
-const NOT_FOUND_CODE_SLOT = "LI1CODE";
-let notFoundTemplate: string | undefined;
+const CODE_SLOT = "LI1CODE";
+const pageTemplates = new Map<string, string>();
 
 function unavailablePage(request: Request, kind: UnavailableKind, headers: Record<string, string>, code: string | null = null): Response {
   const { status, title, message, error, detail } = pages[kind];
@@ -84,13 +84,14 @@ function unavailablePage(request: Request, kind: UnavailableKind, headers: Recor
       headers: { ...securityHeaders, "Content-Type": "application/json; charset=utf-8", Vary: "Accept", ...headers },
     });
   }
-  let body: string;
-  if (kind === 404 && code !== null) {
-    notFoundTemplate ??= publicPageMarkup({ title, message, kind, contactHref: reportLink(NOT_FOUND_CODE_SLOT), code: NOT_FOUND_CODE_SLOT });
-    body = notFoundTemplate.replaceAll(NOT_FOUND_CODE_SLOT, code);
-  } else {
-    body = publicPageMarkup({ title, message, kind, contactHref: reportLink(code), code });
+  const templateKey = code === null ? String(kind) : `${kind}:code`;
+  let template = pageTemplates.get(templateKey);
+  if (template === undefined) {
+    const slot = code === null ? null : CODE_SLOT;
+    template = publicPageMarkup({ title, message, kind, contactHref: reportLink(slot), code: slot });
+    pageTemplates.set(templateKey, template);
   }
+  const body = code === null ? template : template.replaceAll(CODE_SLOT, code);
   return new Response(body, {
     status,
     headers: {
@@ -105,6 +106,11 @@ function unavailablePage(request: Request, kind: UnavailableKind, headers: Recor
 
 type PublishedLink = {
   destination_url: string;
+  scheduled_url: string | null;
+  switch_at: number | null;
+  revert_at: number | null;
+  switched_at: number | null;
+  revert_url: string | null;
   forward_query: number;
   circle_id: string;
   source: "manual" | "banner" | "logset";
@@ -153,10 +159,11 @@ export async function publicRedirect(request: Request, env: Bindings): Promise<R
 
   const link = await env.DB.prepare(
     `SELECT l.destination_url, l.forward_query, l.circle_id, l.source,
+       sc.destination_url AS scheduled_url, sc.switch_at, sc.revert_at, sc.switched_at, sc.revert_url,
        EXISTS (SELECT 1 FROM suspended_circles s WHERE s.circle_id = l.circle_id) AS circle_suspended,
        EXISTS (SELECT 1 FROM link_suspensions x WHERE x.code = l.code) AS stopped,
        l.paused_at IS NOT NULL AS paused
-     FROM links l WHERE l.code = ?`,
+     FROM links l LEFT JOIN link_schedules sc ON sc.link_id = l.id WHERE l.code = ?`,
   ).bind(code).first<PublishedLink>();
   if (!link) {
     return unavailablePage(request, 404, {
@@ -170,16 +177,33 @@ export async function publicRedirect(request: Request, env: Bindings): Promise<R
   if (link.stopped) return unavailablePage(request, "stopped", { ...edgeCached, "Cache-Tag": tags }, code);
   if (link.circle_suspended) return unavailablePage(request, 410, { ...edgeCached, "Cache-Tag": tags }, code);
   if (link.paused) return unavailablePage(request, "paused", { ...edgeCached, "Cache-Tag": tags }, code);
+  let destination = link.destination_url;
+  const now = Date.now();
+  let nextChange: number | null = null;
+  if (link.switch_at !== null && link.scheduled_url !== null) {
+    if (link.switched_at === null && now < link.switch_at) {
+      nextChange = link.switch_at;
+    } else if (link.switched_at === null || destination === link.scheduled_url) {
+      if (link.revert_at !== null && now >= link.revert_at) {
+        destination = link.revert_url ?? destination;
+      } else {
+        destination = link.scheduled_url;
+        nextChange = link.revert_at;
+      }
+    }
+  }
   const location = link.forward_query === 1 && url.search
-    ? forwardedLocation(link.destination_url, url.searchParams)
-    : link.destination_url;
-  const browserTtl = link.source === "banner" || link.source === "logset" ? 300 : 60;
+    ? forwardedLocation(destination, url.searchParams)
+    : destination;
+  const edgeTtl = nextChange === null ? LINK_EDGE_TTL_SECONDS
+    : Math.min(LINK_EDGE_TTL_SECONDS, Math.floor((nextChange - now) / 1000));
+  const browserTtl = Math.min(edgeTtl, link.source === "banner" || link.source === "logset" ? 300 : 60);
   return new Response(null, {
     status: 302,
     headers: {
       ...securityHeaders,
-      "Cache-Control": `public, max-age=${browserTtl}`,
-      "Cloudflare-CDN-Cache-Control": `public, max-age=${LINK_EDGE_TTL_SECONDS}`,
+      "Cache-Control": `public, max-age=${browserTtl}, s-maxage=${edgeTtl}`,
+      "Cloudflare-CDN-Cache-Control": `public, max-age=${edgeTtl}`,
       "Cache-Tag": tags,
       Location: location,
     },

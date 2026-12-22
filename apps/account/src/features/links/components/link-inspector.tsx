@@ -1,5 +1,7 @@
-import { WorkSelect } from "./work-select";
-import { Button, Checkbox, IconButton, Input, Segments, Surface, Tag } from "@service-arito/ui";
+import { displayUrl } from "../lib/display-url";
+import { useCopy } from "./manual-copy";
+import { LinkFields, useLinkDraft } from "./link-fields";
+import { Button, Checkbox, IconButton, Segments, Surface, Tag } from "@service-arito/ui";
 import {
   ArrowSquareOut,
   CalendarBlank,
@@ -12,17 +14,16 @@ import {
   Trash,
   X,
 } from "@phosphor-icons/react";
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
-import { api, errorMessage, jsonBody } from "../lib/api";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { api } from "../lib/api";
+import { errorMessage, jsonBody } from "../../../lib/api";
 import { tokyoDateTime } from "../lib/tokyo-time";
 import type { ManagedLink, Session, UpdatedLink } from "../lib/types";
 import { Notice } from "./notice";
-import { QrCodePanel } from "./qr-code";
+import { QrCodePanel } from "./lazy-qr";
 
 type Work = Session["circles"][number]["works"][number];
 export type LinkInspectorTab = "edit" | "qr" | "history";
-
-const displayUrl = (url: string) => url.replace(/^https?:\/\//u, "");
 
 export function LinkInspector({
   link,
@@ -57,57 +58,17 @@ export function LinkInspector({
   onAuthenticationFailed: (error: unknown) => void;
   historyContent: ReactNode;
 }) {
-  const [destination, setDestination] = useState(link.destinationUrl);
-  const [memo, setMemo] = useState(link.memo);
-  const [workId, setWorkId] = useState(link.work?.id ?? "");
-  const [forwardQuery, setForwardQuery] = useState(link.forwardQuery);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-  const destId = useId();
-  const memoId = useId();
-
-  useEffect(() => {
-    setDestination(link.destinationUrl);
-    setMemo(link.memo);
-    setWorkId(link.work?.id ?? "");
-    setForwardQuery(link.forwardQuery);
-    setError(null);
-  }, [link.id, link.updatedAt]);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1_600);
-    return () => clearTimeout(timer);
-  }, [copied]);
-
-  async function copyFixedUrl() {
-    try {
-      await navigator.clipboard.writeText(link.fixedUrl);
-      setCopied(true);
-    } catch {
-      setError("固定 URL をコピーできませんでした。");
-    }
-  }
-
-  const dirty =
-    destination.trim() !== link.destinationUrl
-    || memo.trim() !== link.memo
-    || workId !== (link.work?.id ?? "")
-    || forwardQuery !== link.forwardQuery;
+  const { copied, copy } = useCopy(link.fixedUrl, () => setError("固定 URL をコピーできませんでした。"));
+  const draft = useLinkDraft(() => setError(null), link);
+  const { payload, redirectChanged } = draft;
+  const dirty = Object.keys(payload).length > 0;
+  useEffect(draft.reset, [link.id, link.updatedAt]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!ready || !editable || !dirty || busy) return;
-    const nextMemo = memo.trim();
-    const nextDestination = destination.trim();
-    const payload = {
-      ...(nextDestination !== link.destinationUrl ? { destinationUrl: nextDestination } : {}),
-      ...(forwardQuery !== link.forwardQuery ? { forwardQuery } : {}),
-      ...(nextMemo !== link.memo ? { memo: nextMemo } : {}),
-      ...(workId !== (link.work?.id ?? "") ? { workId: workId || null } : {}),
-    };
-    const redirectChanged = "destinationUrl" in payload || "forwardQuery" in payload;
     setBusy(true);
     setError(null);
     try {
@@ -124,7 +85,6 @@ export function LinkInspector({
     }
   }
 
-  const unknownWork = link.work && !works.some((item) => item.id === link.work?.id);
   return (
     <Surface padding={0} className="panel link-inspector" aria-label="リンク詳細">
       <div className="link-inspector__head">
@@ -149,7 +109,7 @@ export function LinkInspector({
           <IconButton
             label="インスペクタで固定 URL をコピー"
             title={copied ? "コピーしました" : "固定 URL をコピー"}
-            onClick={() => void copyFixedUrl()}
+            onClick={() => void copy()}
           >
             {copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
           </IconButton>
@@ -169,7 +129,7 @@ export function LinkInspector({
         </div>
       </div>
 
-      <div className="link-inspector__tabs">
+      <div className="link-inspector__tabs" {...QrCodePanel.intent}>
         <Segments
           label="詳細表示"
           block
@@ -190,52 +150,11 @@ export function LinkInspector({
           historyContent
         ) : (
           <form className="link-inspector__form" onSubmit={(event) => void submit(event)}>
-            <div className="field">
-              <label className="field__label" htmlFor={destId}>リンク先 URL</label>
-              <Input
-                id={destId}
-                className="input"
-                type="text"
-                inputMode="url"
-                autoCapitalize="none"
-                spellCheck={false}
-                required
-                maxLength={2_048}
-                value={destination}
-                disabled={!editable || busy}
-                onChange={(event) => { setDestination(event.target.value); setError(null); }}
-              />
-            </div>
-            <div className="field">
-              <label className="field__label" htmlFor={memoId}>
-                メモ <span className="field__opt">任意</span>
-              </label>
-              <Input
-                id={memoId}
-                className="input"
-                maxLength={200}
-                value={memo}
-                disabled={!editable || busy}
-                placeholder="ストアページ・告知先など"
-                onChange={(event) => { setMemo(event.target.value); setError(null); }}
-              />
-            </div>
-            {works.length > 0 && (
-              <div className="field">
-                <span className="field__label">作品</span>
-                <WorkSelect
-                  works={works}
-                  unknownWork={unknownWork ? link.work!.id : undefined}
-                  value={workId}
-                  disabled={!editable || busy}
-                  onChange={(value) => { setWorkId(value); setError(null); }}
-                />
-              </div>
-            )}
+            <LinkFields inspector draft={draft} works={works} link={link} disabled={!editable || busy} />
             <Checkbox
-              checked={forwardQuery}
+              checked={draft.value.forwardQuery}
               disabled={!editable || busy}
-              onChange={(event) => { setForwardQuery(event.target.checked); setError(null); }}
+              onChange={event => draft.change({ forwardQuery: event.target.checked })}
             >
               <span className="check__text">クエリを引き継ぐ</span>
             </Checkbox>

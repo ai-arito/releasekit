@@ -208,15 +208,6 @@ export function avatarInitials(name: string): string {
     return `${[...words[0]!][0]}${[...words[1]!][0]}`.toUpperCase();
   return [...normalized.replace(/\s+/g, "")].slice(0, 2).join("");
 }
-/** Tone 1–8 from the display name: NFKC, then FNV-1a 32-bit, modulo 8. The same name gets the same tone everywhere. */
-export function avatarTone(name: string): number {
-  let hash = 0x811c9dc5;
-  for (const byte of new TextEncoder().encode(name.normalize("NFKC"))) {
-    hash ^= byte;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return (hash % 8) + 1;
-}
 /** People are round; circles and works use `square` (25%). An image always replaces the initials. */
 export function Avatar({
   name,

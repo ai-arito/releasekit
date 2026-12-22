@@ -27,20 +27,16 @@ export async function recognizeBrowser(c: Context<AppEnv>, userId: string): Prom
   const expiresAt = current + browserRecognitionMaxAgeMilliseconds;
   let isNewBrowser: boolean;
   try {
-    const registration = await c.env.DB.prepare(
-      `INSERT INTO remembered_browsers (user_id, token_hash, expires_at)
-       VALUES (?, ?, ?)
+    const result = await c.env.DB.prepare(
+      `WITH prior AS MATERIALIZED (
+         SELECT EXISTS(SELECT 1 FROM remembered_browsers WHERE user_id = ?1 AND token_hash = ?2 AND expires_at > ?3) AS recognized
+       )
+       INSERT INTO remembered_browsers (user_id, token_hash, expires_at)
+       SELECT ?1, ?2, ?4 FROM prior WHERE true
        ON CONFLICT(user_id, token_hash) DO UPDATE SET expires_at = excluded.expires_at
-       WHERE remembered_browsers.expires_at <= ?`,
-    ).bind(userId, tokenHash, expiresAt, current).run();
-    isNewBrowser = registration.meta.changes > 0;
-
-    if (!isNewBrowser) {
-      await c.env.DB.prepare(
-        `UPDATE remembered_browsers SET expires_at = ?
-         WHERE user_id = ? AND token_hash = ? AND expires_at > ?`,
-      ).bind(expiresAt, userId, tokenHash, current).run();
-    }
+       RETURNING (SELECT recognized FROM prior) AS recognized`,
+    ).bind(userId, tokenHash, current, expiresAt).first<{ recognized: number }>();
+    isNewBrowser = !result?.recognized;
   } catch (error) {
     if (isMissingRememberedBrowsersTable(error)) return true;
     throw error;

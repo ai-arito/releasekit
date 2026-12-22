@@ -1,10 +1,9 @@
+import { existsSync } from "node:fs";
 import { cloudflare } from "@cloudflare/vite-plugin";
-import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  plugins: [react(), cloudflare()],
-  environments: { client: { build: { rolldownOptions: { input: ["index.html"] } } } },
+  plugins: [cloudflare(existsSync("wrangler.jsonc") ? {} : { configPath: "./wrangler.example.jsonc" })],
   build: {
     assetsDir: "app-assets",
     sourcemap: true,

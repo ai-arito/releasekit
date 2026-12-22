@@ -1,5 +1,5 @@
 import type { DebugFileType } from "./clip-sentry";
-import { fromBase64Url, timingSafeEqual } from "./crypto";
+import { hmacSha256Bytes, timingSafeEqual } from "./crypto";
 import { ApiError } from "./http";
 import type { ClipEnv } from "./types";
 
@@ -9,28 +9,21 @@ export const SYMBOL_UPLOAD_TOKEN_PREFIX = "clip_sym_";
 
 const UUID_PART_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
-const encoder = new TextEncoder();
+type TokenEnv = Pick<ClipEnv, "TOKEN_ENCRYPTION_KEY">;
+type UploadScope = Readonly<{ circleId: string; projectId: string; tokenRotatedAt: number }>;
 
-async function hmacSha256Hex(value: string, encodedKey: string, context: string): Promise<string> {
-  const secret = fromBase64Url(encodedKey);
-  if (secret.byteLength !== 32) {
-    throw new Error("TOKEN_ENCRYPTION_KEY must contain 32 bytes.");
-  }
-  const contextBytes = encoder.encode(context);
-  const keyMaterial = new Uint8Array(contextBytes.byteLength + 1 + secret.byteLength);
-  keyMaterial.set(contextBytes);
-  keyMaterial[contextBytes.byteLength] = 0;
-  keyMaterial.set(secret, contextBytes.byteLength + 1);
-  const derived = await crypto.subtle.digest("SHA-256", keyMaterial);
-  const key = await crypto.subtle.importKey(
-    "raw",
-    derived,
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(value)));
+async function signature(env: TokenEnv, value: string, context: string): Promise<string> {
+  const sig = await hmacSha256Bytes(value, env.TOKEN_ENCRYPTION_KEY, context);
   return Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function proxySignature(env: TokenEnv, projectId: string, expires: number) {
+  return signature(env, projectId, `clip-v3:symbol-proxy:${projectId}:${expires}`);
+}
+
+function uploadSignature(env: TokenEnv, { circleId, projectId, tokenRotatedAt }: UploadScope, expires: number) {
+  return signature(env, `${circleId}:${projectId}:${tokenRotatedAt}`,
+    `clip-v3:symbol-upload:${circleId}:${projectId}:${expires}:${tokenRotatedAt}`);
 }
 
 export async function issueSymbolProxyToken(
@@ -40,8 +33,7 @@ export async function issueSymbolProxyToken(
   nowUnixSec = Math.floor(Date.now() / 1000),
 ): Promise<string> {
   const expires = nowUnixSec + Math.max(1, Math.trunc(ttlSeconds));
-  const context = `clip-v3:symbol-proxy:${projectId}:${expires}`;
-  const sig = await hmacSha256Hex(projectId, env.TOKEN_ENCRYPTION_KEY, context);
+  const sig = await proxySignature(env, projectId, expires);
   return `${expires}.${sig}`;
 }
 
@@ -64,8 +56,7 @@ export async function verifySymbolProxyToken(
   if (!Number.isSafeInteger(expires) || expires < nowUnixSec) {
     throw new ApiError(401, "SYMBOL_TOKEN_EXPIRED", "シンボル取得トークンの有効期限が切れています。");
   }
-  const context = `clip-v3:symbol-proxy:${projectId}:${expires}`;
-  const expectedSig = await hmacSha256Hex(projectId, env.TOKEN_ENCRYPTION_KEY, context);
+  const expectedSig = await proxySignature(env, projectId, expires);
   const valid = await timingSafeEqual(providedSig, expectedSig);
   if (!valid) {
     throw new ApiError(403, "SYMBOL_TOKEN_FORBIDDEN", "この作品のシンボルへアクセスする権限がありません。");
@@ -74,7 +65,7 @@ export async function verifySymbolProxyToken(
 
 export async function issueSymbolUploadToken(
   env: Pick<ClipEnv, "TOKEN_ENCRYPTION_KEY">,
-  scope: Readonly<{ circleId: string; projectId: string; tokenRotatedAt: number }>,
+  scope: UploadScope,
   ttlSeconds = SYMBOL_UPLOAD_TOKEN_TTL_SEC,
   nowUnixSec = Math.floor(Date.now() / 1000),
 ): Promise<{ token: string; expiresAt: number }> {
@@ -83,12 +74,7 @@ export async function issueSymbolUploadToken(
   }
   const clampedTtl = Math.min(Math.max(60, Math.trunc(ttlSeconds)), 24 * 3600);
   const expires = nowUnixSec + clampedTtl;
-  const context = `clip-v3:symbol-upload:${scope.circleId}:${scope.projectId}:${expires}:${scope.tokenRotatedAt}`;
-  const sig = await hmacSha256Hex(
-    `${scope.circleId}:${scope.projectId}:${scope.tokenRotatedAt}`,
-    env.TOKEN_ENCRYPTION_KEY,
-    context,
-  );
+  const sig = await uploadSignature(env, scope, expires);
   return {
     token: `${SYMBOL_UPLOAD_TOKEN_PREFIX}${scope.circleId}.${scope.projectId}.${expires}.${scope.tokenRotatedAt}.${sig}`,
     expiresAt: expires * 1000,
@@ -108,21 +94,15 @@ export async function verifySymbolUploadToken(
   nowUnixSec = Math.floor(Date.now() / 1000),
 ): Promise<{ circleId: string; projectId: string; expiresAt: number }> {
   const trimmed = rawToken?.trim() ?? "";
-  if (!trimmed.startsWith(SYMBOL_UPLOAD_TOKEN_PREFIX)) {
-    throw new ApiError(401, "UPLOAD_TOKEN_INVALID", "シンボルアップロードトークンの形式が不正です。");
-  }
-  const rest = trimmed.slice(SYMBOL_UPLOAD_TOKEN_PREFIX.length);
-  const parts = rest.split(".");
-  if (parts.length !== 5) {
-    throw new ApiError(401, "UPLOAD_TOKEN_INVALID", "シンボルアップロードトークンの形式が不正です。");
-  }
-  const [circleId, projectId, expStr, rotatedStr, providedSig] = parts as [string, string, string, string, string];
+  const [circleId, projectId, expStr, rotatedStr, providedSig, extra] =
+    trimmed.slice(SYMBOL_UPLOAD_TOKEN_PREFIX.length).split(".", 6);
   if (
-    !UUID_PART_RE.test(circleId)
-    || !UUID_PART_RE.test(projectId)
-    || !/^\d{9,12}$/u.test(expStr)
-    || !/^\d{1,16}$/u.test(rotatedStr)
-    || !/^[a-f0-9]{64}$/u.test(providedSig)
+    !trimmed.startsWith(SYMBOL_UPLOAD_TOKEN_PREFIX) || extra !== undefined
+    || !circleId || !UUID_PART_RE.test(circleId)
+    || !projectId || !UUID_PART_RE.test(projectId)
+    || !expStr || !/^\d{9,12}$/u.test(expStr)
+    || !rotatedStr || !/^\d{1,16}$/u.test(rotatedStr)
+    || !providedSig || !/^[a-f0-9]{64}$/u.test(providedSig)
   ) {
     throw new ApiError(401, "UPLOAD_TOKEN_INVALID", "シンボルアップロードトークンの形式が不正です。");
   }
@@ -134,12 +114,7 @@ export async function verifySymbolUploadToken(
   if (!Number.isSafeInteger(tokenRotatedAt) || tokenRotatedAt < 0) {
     throw new ApiError(401, "UPLOAD_TOKEN_INVALID", "シンボルアップロードトークンの形式が不正です。");
   }
-  const context = `clip-v3:symbol-upload:${circleId}:${projectId}:${expires}:${tokenRotatedAt}`;
-  const expectedSig = await hmacSha256Hex(
-    `${circleId}:${projectId}:${tokenRotatedAt}`,
-    env.TOKEN_ENCRYPTION_KEY,
-    context,
-  );
+  const expectedSig = await uploadSignature(env, { circleId, projectId, tokenRotatedAt }, expires);
   const valid = await timingSafeEqual(providedSig, expectedSig);
   if (!valid) {
     throw new ApiError(403, "UPLOAD_TOKEN_FORBIDDEN", "シンボルアップロードトークンの署名が一致しません。");

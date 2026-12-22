@@ -24,7 +24,6 @@ export type PermissionSectionId = keyof typeof PERMISSION_GROUPS;
 export const PERMISSIONS = Object.values(PERMISSION_GROUPS).flat();
 export type Permission = (typeof PERMISSIONS)[number];
 export const CLIP_PERMISSIONS = PERMISSION_GROUPS.clip;
-export const ACTIVE_CLIP_PERMISSIONS = ["clip.view", "clip.manage"] as const satisfies readonly Permission[];
 export const LEGACY_CLIP_PERMISSIONS = [
   "clip.raw.view",
   "clip.connector.manage",
@@ -33,7 +32,6 @@ export const LEGACY_CLIP_PERMISSIONS = [
   "clip.circle.settings.manage",
 ] as const satisfies readonly Permission[];
 export const COMIC_PERMISSIONS = PERMISSION_GROUPS.comic;
-export const HIDDEN_PERMISSION_SECTIONS = ["comic"] as const satisfies readonly PermissionSectionId[];
 export const CLIP_SERVICE_PERMISSIONS = [...CLIP_PERMISSIONS] as const;
 export const SERVICE_PERMISSIONS = {
   li1: PERMISSION_GROUPS.link,

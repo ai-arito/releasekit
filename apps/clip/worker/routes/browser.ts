@@ -1,3 +1,19 @@
+import {
+  ENVELOPE_COMPRESSED_MAX_BYTES,
+  ENVELOPE_DECOMPRESSED_MAX_BYTES,
+  STORE_MAX_BYTES,
+  authenticateSentryKey,
+  enqueueOrProcessSentryPayload,
+  extractSentryAuthKey,
+  extractSymbolUploadBearerToken,
+  ingestPublicErrorEvent,
+  parseCrashpadMinidumpRequestToEnvelope,
+  parseSentryEnvelope,
+  readAndDecompressRequestBytes,
+  readBoundedJson,
+  readBoundedText,
+  type ParsedSentryEnvelope,
+} from "@service-arito/clip-core/worker";
 import * as Sentry from "@sentry/cloudflare";
 import { Hono } from "hono";
 import { secureHeaders } from "hono/secure-headers";
@@ -6,24 +22,7 @@ import {
   INGEST_BODY_MAX_BYTES,
   ingestEventSchema,
 } from "../../shared/clip-sentry";
-import { readBoundedJson, readBoundedText } from "../core/bounded-json";
 import { ApiError, requireSameOrigin } from "../core/http";
-import { extractSymbolUploadBearerToken } from "../core/symbol-proxy";
-import {
-  ENVELOPE_COMPRESSED_MAX_BYTES,
-  ENVELOPE_DECOMPRESSED_MAX_BYTES,
-  STORE_MAX_BYTES,
-  extractSentryAuthKey,
-  parseCrashpadMinidumpRequestToEnvelope,
-  parseSentryEnvelope,
-  readAndDecompressRequestBytes,
-  type ParsedSentryEnvelope,
-} from "../core/sentry-envelope";
-import {
-  authenticateSentryKey,
-  enqueueOrProcessSentryPayload,
-  ingestPublicErrorEvent,
-} from "../core/sentry-store";
 import { registerSymbolRoutes } from "./symbols";
 import type { AppEnv, Bindings } from "../types";
 
@@ -78,13 +77,25 @@ domainBrowser.use("/api/*", async (c, next) => {
 const healthPayload = { status: "ok", service: "clip.arito", model: "clip-sentry/3" };
 domainBrowser.get("/api/v3/health", (c) => c.json(healthPayload));
 
-export const domainHealth = new Hono<AppEnv>();
+const domainHealth = new Hono<AppEnv>();
 domainHealth.use("*", securityHeaders);
 domainHealth.get("/api/v3/health", (c) => {
   c.header("Cache-Control", "private, no-store");
   c.header("Cloudflare-CDN-Cache-Control", "no-store");
   return c.json(healthPayload);
 });
+
+const healthBody = JSON.stringify(healthPayload);
+let healthHeaders: Headers | undefined;
+
+export async function healthResponse(request: Request, env: Bindings, ctx: ExecutionContext) {
+  if (!healthHeaders) {
+    const response = await domainHealth.fetch(request, env, ctx);
+    if (response.ok) healthHeaders = new Headers(response.headers);
+    return response;
+  }
+  return new Response(request.method === "HEAD" ? null : healthBody, { headers: healthHeaders });
+}
 
 function redirectClipToAccount(c: import("hono").Context<AppEnv>, targetPath: string): Response {
   c.header("Cache-Control", "private, no-store");
@@ -94,30 +105,9 @@ function redirectClipToAccount(c: import("hono").Context<AppEnv>, targetPath: st
   return c.redirect(`${origin}${targetPath}${search}`, 302);
 }
 
-domainBrowser.all("/", (c, next) => {
-  if ((c.req.method === "GET" || c.req.method === "HEAD") && c.env.REDIRECT_APP_TO_ACCOUNT === "true") {
-    return redirectClipToAccount(c, "/app/clip");
-  }
-  return next();
-});
-domainBrowser.all("/index.html", (c, next) => {
-  if ((c.req.method === "GET" || c.req.method === "HEAD") && c.env.REDIRECT_APP_TO_ACCOUNT === "true") {
-    return redirectClipToAccount(c, "/app/clip");
-  }
-  return next();
-});
-domainBrowser.all("/app", (c, next) => {
-  if ((c.req.method === "GET" || c.req.method === "HEAD") && c.env.REDIRECT_APP_TO_ACCOUNT === "true") {
-    return redirectClipToAccount(c, "/app/clip");
-  }
-  return next();
-});
-domainBrowser.all("/app/*", (c, next) => {
-  if ((c.req.method === "GET" || c.req.method === "HEAD") && c.env.REDIRECT_APP_TO_ACCOUNT === "true") {
-    const projectMatch = /^\/app(\/projects\/[0-9a-f-]{36}(?:\/(?:issues|feedback|setup)(?:\/[0-9a-f-]{36})?)?)\/?$/iu.exec(c.req.path);
-    return redirectClipToAccount(c, projectMatch ? `/app/clip${projectMatch[1]}` : "/app/clip");
-  }
-  return next();
+domainBrowser.on("GET", ["/", "/index.html", "/login", "/app", "/app/*"], (c) => {
+  const projectMatch = /^\/app(\/projects\/[0-9a-f-]{36}(?:\/(?:issues|feedback|setup)(?:\/[0-9a-f-]{36})?)?)\/?$/iu.exec(c.req.path);
+  return redirectClipToAccount(c, projectMatch ? `/app/clip${projectMatch[1]}` : "/app/clip");
 });
 
 for (const path of ["/work-summary", "/navigation/search", "/account/deletions"]) {
@@ -140,12 +130,14 @@ const INGEST_CORS = {
 
 const INGEST_DRAIN_MAX_BYTES = 1024 * 1024;
 
-function ingestReply(body: unknown, status: number, extra: Record<string, string> = {}): Response {
-  return Response.json(body, {
+function corsReply(cors: Record<string, string>) {
+  return (body: unknown, status: number, extra: Record<string, string> = {}) => Response.json(body, {
     status,
-    headers: { ...INGEST_CORS, "Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store", ...extra },
+    headers: { ...cors, "Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store", ...extra },
   });
 }
+
+const ingestReply = corsReply(INGEST_CORS);
 
 async function applyLimiter(
   limiter: RateLimit | undefined,
@@ -175,9 +167,6 @@ async function handlePublicIngest(
     return ingestReply({ error: { code: "METHOD_NOT_ALLOWED", message: "POSTで送ってください。" } }, 405, { Allow: "POST, OPTIONS" });
   }
   try {
-    const network = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    await applyLimiter(env.INGEST_IP_LIMITER, network);
-    await applyLimiter(env.INGEST_GLOBAL_LIMITER, "global");
     if (env.SERVICE_EMERGENCY_STOP === "true") {
       throw new ApiError(503, "SERVICE_STOPPED", "受付を停止しています。");
     }
@@ -192,6 +181,11 @@ async function handlePublicIngest(
     if (!token) {
       throw new ApiError(401, "INGEST_TOKEN_REQUIRED", "Authorization: Bearer <送信専用トークン> を付けてください。");
     }
+    const network = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    await Promise.all([
+      applyLimiter(env.INGEST_IP_LIMITER, network),
+      applyLimiter(env.INGEST_GLOBAL_LIMITER, "global"),
+    ]);
     const declared = Number(request.headers.get("Content-Length") ?? "0");
     if (declared > INGEST_BODY_MAX_BYTES && declared <= INGEST_DRAIN_MAX_BYTES && request.body) {
       await request.body.pipeTo(new WritableStream()).catch(() => undefined);
@@ -242,61 +236,29 @@ domainBrowser.all("/ingest/v1/:projectId", (c) => {
 
 
 const SENTRY_CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  ...INGEST_CORS,
   "Access-Control-Allow-Headers": "Content-Type, Content-Encoding, X-Sentry-Auth, Authorization",
   "Access-Control-Expose-Headers": "X-Sentry-Error, X-Sentry-Rate-Limits, Retry-After",
-  "Access-Control-Max-Age": "86400",
 };
 
-function sentryReply(body: unknown, status: number, extra: Record<string, string> = {}): Response {
-  return Response.json(body, {
-    status,
-    headers: { ...SENTRY_CORS, "Cache-Control": "no-store", "Cloudflare-CDN-Cache-Control": "no-store", ...extra },
-  });
-}
+const sentryReply = corsReply(SENTRY_CORS);
 
-function isSessionOnlyParsedEnvelope(parsed: ParsedSentryEnvelope): boolean {
-  let hasSession = false;
-  for (const item of parsed.items) {
-    const t = item.header.type.toLowerCase();
-    if (t === "session" || t === "sessions") {
-      hasSession = true;
+function containsOnly(parsed: ParsedSentryEnvelope, expected: "session" | "feedback"): boolean {
+  let found = false;
+  for (const { header } of parsed.items) {
+    const type = header.type.toLowerCase();
+    const session = type === "session" || type === "sessions";
+    if (expected === "session" ? session : type === "feedback") {
+      found = true;
     } else if (
-      t === "event"
-      || t === "feedback"
-      || t === "minidump"
-      || item.header.attachment_type === "event.minidump"
-      || t === "unreal_report"
-      || item.header.attachment_type === "event.unreal_report"
-      || t === "attachment"
+      session || type === "feedback" || type === "event" || type === "attachment"
+      || type === "minidump" || header.attachment_type === "event.minidump"
+      || type === "unreal_report" || header.attachment_type === "event.unreal_report"
     ) {
       return false;
     }
   }
-  return hasSession;
-}
-
-function isFeedbackOnlyParsedEnvelope(parsed: ParsedSentryEnvelope): boolean {
-  let hasFeedback = false;
-  for (const item of parsed.items) {
-    const t = item.header.type.toLowerCase();
-    if (t === "feedback") {
-      hasFeedback = true;
-    } else if (
-      t === "event"
-      || t === "session"
-      || t === "sessions"
-      || t === "minidump"
-      || item.header.attachment_type === "event.minidump"
-      || t === "unreal_report"
-      || item.header.attachment_type === "event.unreal_report"
-      || t === "attachment"
-    ) {
-      return false;
-    }
-  }
-  return hasFeedback;
+  return found;
 }
 
 function envelopeHasFeedbackItem(parsed: ParsedSentryEnvelope): boolean {
@@ -345,9 +307,6 @@ async function handlePublicSentryWire(
     );
   }
   try {
-    const network = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    await applyLimiter(env.INGEST_IP_LIMITER, network, { sentryRateLimits: "60:default", retryAfter: "60" });
-    await applyLimiter(env.INGEST_GLOBAL_LIMITER, "global", { sentryRateLimits: "300:default", retryAfter: "60" });
     if (env.SERVICE_EMERGENCY_STOP === "true") {
       throw new ApiError(503, "SERVICE_STOPPED", "受付を停止しています。");
     }
@@ -359,8 +318,12 @@ async function handlePublicSentryWire(
     if (!authKey) {
       throw new ApiError(401, "SENTRY_AUTH_REQUIRED", "X-Sentry-Auth または sentry_key を付けてください。");
     }
+    const network = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    await Promise.all([
+      applyLimiter(env.INGEST_IP_LIMITER, network, { sentryRateLimits: "60:default", retryAfter: "60" }),
+      applyLimiter(env.INGEST_GLOBAL_LIMITER, "global", { sentryRateLimits: "300:default", retryAfter: "60" }),
+    ]);
     const scope = await authenticateSentryKey(env, parsedProjectId.data, authKey);
-
     let connectorLimiterApplied = false;
     const declaredLength = Number(request.headers.get("Content-Length") ?? "0");
     if (kind !== "sentry_envelope" || (Number.isFinite(declaredLength) && declaredLength > 64 * 1024)) {
@@ -389,12 +352,12 @@ async function handlePublicSentryWire(
       } catch (err) {
         parseErr = err;
       }
-      if (parsedEnvelope && isSessionOnlyParsedEnvelope(parsedEnvelope)) {
+      if (parsedEnvelope && containsOnly(parsedEnvelope, "session")) {
         await applyLimiter(env.INGEST_SESSION_LIMITER, parsedProjectId.data, {
           sentryRateLimits: "3600:session",
           retryAfter: "60",
         });
-      } else if (parsedEnvelope && isFeedbackOnlyParsedEnvelope(parsedEnvelope)) {
+      } else if (parsedEnvelope && containsOnly(parsedEnvelope, "feedback")) {
         await applyLimiter(env.INGEST_FEEDBACK_LIMITER, parsedProjectId.data, {
           sentryRateLimits: "60:feedback",
           retryAfter: "60",
@@ -470,43 +433,24 @@ async function handlePublicSentryWire(
   }
 }
 
-for (const path of ["/api/:projectId/envelope", "/api/:projectId/envelope/"] as const) {
-  domainBrowser.all(path, (c) => {
-    const waitUntil = (promise: Promise<unknown>) => {
+for (const [suffix, kind] of [
+  ["envelope", "sentry_envelope"],
+  ["envelope/", "sentry_envelope"],
+  ["store", "sentry_store"],
+  ["store/", "sentry_store"],
+  ["security/", "sentry_security"],
+  ["minidump", "sentry_minidump"],
+  ["minidump/", "sentry_minidump"],
+] as const) {
+  domainBrowser.all("/api/:projectId/" + suffix, (c) => {
+    return handlePublicSentryWire(c.env, c.req.raw, c.req.param("projectId") ?? "", kind, (promise) => {
       try {
         c.executionCtx.waitUntil(promise);
       } catch {
       }
-    };
-    return handlePublicSentryWire(c.env, c.req.raw, c.req.param("projectId") ?? "", "sentry_envelope", waitUntil);
+    });
   });
 }
-
-for (const path of ["/api/:projectId/store", "/api/:projectId/store/", "/api/:projectId/security/"] as const) {
-  domainBrowser.all(path, (c) => {
-    const waitUntil = (promise: Promise<unknown>) => {
-      try {
-        c.executionCtx.waitUntil(promise);
-      } catch {
-      }
-    };
-    const kind = path.endsWith("/security/") ? "sentry_security" : "sentry_store";
-    return handlePublicSentryWire(c.env, c.req.raw, c.req.param("projectId") ?? "", kind, waitUntil);
-  });
-}
-
-for (const path of ["/api/:projectId/minidump", "/api/:projectId/minidump/"] as const) {
-  domainBrowser.all(path, (c) => {
-    const waitUntil = (promise: Promise<unknown>) => {
-      try {
-        c.executionCtx.waitUntil(promise);
-      } catch {
-      }
-    };
-    return handlePublicSentryWire(c.env, c.req.raw, c.req.param("projectId") ?? "", "sentry_minidump", waitUntil);
-  });
-}
-
 
 function assertNotStopped(env: Bindings) {
   if (env.SERVICE_EMERGENCY_STOP === "true") {
@@ -538,5 +482,6 @@ domainBrowser.notFound(async (c) => {
   if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/ingest/") || c.req.path.startsWith("/internal/")) {
     return c.json({ error: { code: "NOT_FOUND", message: "処理が見つかりません。" } }, 404);
   }
-  return c.env.ASSETS.fetch(c.req.raw);
+  const asset = await c.env.ASSETS.fetch(c.req.raw);
+  return new Response(asset.body, asset);
 });

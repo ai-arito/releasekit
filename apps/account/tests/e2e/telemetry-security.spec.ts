@@ -1,80 +1,13 @@
+import { workerModules } from './support/worker-modules';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { inflateRawSync, inflateSync } from 'node:zlib';
+import { parseSentryEnvelope, decodeReplayRecordingEvents } from './support/telemetry';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { expect, test } from './support/fixtures';
 import { sanitizeSentryEvent } from '../../shared/tracking';
 
-type ParsedSentryEnvelopeItem = {
-  header: { type?: string; length?: number };
-  payload: Buffer;
-};
-
-function parseSentryEnvelope(envelope: Buffer): ParsedSentryEnvelopeItem[] {
-  const firstLineEnd = envelope.indexOf(0x0a);
-  if (firstLineEnd === -1) return [];
-  let offset = firstLineEnd + 1;
-  const items: ParsedSentryEnvelopeItem[] = [];
-  while (offset < envelope.length) {
-    const headerEnd = envelope.indexOf(0x0a, offset);
-    if (headerEnd === -1) break;
-    const headerLine = envelope.subarray(offset, headerEnd).toString('utf8').trim();
-    offset = headerEnd + 1;
-    if (!headerLine) continue;
-    const header = JSON.parse(headerLine) as { type?: string; length?: number };
-    let payload: Buffer;
-    if (typeof header.length === 'number') {
-      payload = envelope.subarray(offset, offset + header.length);
-      offset += header.length;
-      if (envelope[offset] === 0x0a) offset += 1;
-    } else {
-      const payloadEnd = envelope.indexOf(0x0a, offset);
-      if (payloadEnd === -1) {
-        payload = envelope.subarray(offset);
-        offset = envelope.length;
-      } else {
-        payload = envelope.subarray(offset, payloadEnd);
-        offset = payloadEnd + 1;
-      }
-    }
-    items.push({ header, payload });
-  }
-  return items;
-}
-
-function decodeReplayRecordingEvents(payload: Buffer): Array<Record<string, unknown>> {
-  const newlineIndex = payload.indexOf(0x0a);
-  const body = newlineIndex === -1 ? payload : payload.subarray(newlineIndex + 1);
-  if (body.length === 0) return [];
-  let jsonText: string;
-  if (body[0] === 0x5b) {
-    jsonText = body.toString('utf8');
-  } else {
-    try {
-      jsonText = inflateSync(body).toString('utf8');
-    } catch {
-      jsonText = inflateRawSync(body).toString('utf8');
-    }
-  }
-  return JSON.parse(jsonText) as Array<Record<string, unknown>>;
-}
-
-function collectEsModules(rootDir: string, entryPath: string) {
-  const entry = path.resolve(entryPath);
-  const files: string[] = [];
-  const walk = (dir: string) => {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const full = path.resolve(dir, d.name);
-      if (d.isDirectory()) walk(full);
-      else if (d.isFile() && full.endsWith('.js') && full !== entry) files.push(full);
-    }
-  };
-  walk(rootDir);
-  files.sort();
-  return [entry, ...files].map((filePath) => ({ type: 'ESModule' as const, path: filePath }));
-}
 
 function contentTypeForExt(filePath: string): string {
   if (filePath.endsWith('.html')) return 'text/html; charset=utf-8';
@@ -137,7 +70,7 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
       {
         name: 'test-gateway',
         modules: true,
-        compatibilityDate: '2026-08-08',
+        compatibilityDate: '2026-12-01',
         serviceBindings: {
           ACCOUNT: 'releasekit-account',
           LI1: 'releasekit-li1',
@@ -157,7 +90,7 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
       {
         name: 'sentry-sink',
         modules: true,
-        compatibilityDate: '2026-08-08',
+        compatibilityDate: '2026-12-01',
         script: `
           const envelopes = [];
           export default {
@@ -180,9 +113,8 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
       },
       {
         name: 'releasekit-account',
-        scriptPath: path.resolve('dist/releasekit_account/index.js'),
-        modules: true,
-        compatibilityDate: '2026-08-08',
+        ...workerModules(),
+        compatibilityDate: '2026-12-01',
         compatibilityFlags: ['nodejs_compat'],
         outboundService: 'sentry-sink',
         bindings: {
@@ -206,18 +138,13 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
       {
         name: 'releasekit-li1',
         outboundService: 'sentry-sink',
-        modulesRoot: path.resolve('../li1/dist/li1_arito'),
-        modules: collectEsModules(
-          path.resolve('../li1/dist/li1_arito'),
-          path.resolve('../li1/dist/li1_arito/index.js'),
-        ),
-        compatibilityDate: '2026-08-08',
+        ...workerModules('../li1/dist/li1_arito'),
+        compatibilityDate: '2026-12-01',
         compatibilityFlags: ['nodejs_compat'],
         assets: {
           directory: path.resolve('../li1/dist/client'),
           binding: 'ASSETS',
           routerConfig: { has_user_worker: true },
-          assetConfig: { not_found_handling: 'single-page-application' },
         },
         d1Databases: { DB: 'unmigrated-li1-db' },
         bindings: {
@@ -225,17 +152,9 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
           SHORT_ORIGIN: 'https://links.releasekit.example.com',
           ACCOUNT_ORIGIN: 'https://releasekit.app',
           REDIRECT_APP_TO_ACCOUNT: 'true',
-          SSO_CLIENT_ID: 'li1',
-          SESSION_TTL_DAYS: '30',
-          SESSION_MAX_LIFETIME_DAYS: '90',
         },
         ratelimits: {
-          SSO_IP_LIMITER: { namespace_id: '7', simple: { limit: 100, period: 60 } },
-          SSO_TOTAL_LIMITER: { namespace_id: '8', simple: { limit: 100, period: 60 } },
-          OPERATION_LIMITER: { namespace_id: '9', simple: { limit: 100, period: 60 } },
-          PUBLIC_REDIRECT_LIMITER: { namespace_id: '10', simple: { limit: 100, period: 60 } },
-          READ_LIMITER: { namespace_id: '11', simple: { limit: 100, period: 60 } },
-          AI_SEARCH_LIMITER: { namespace_id: '12', simple: { limit: 100, period: 60 } },
+          PUBLIC_REDIRECT_LIMITER: { namespace_id: '7', simple: { limit: 100, period: 60 } },
         },
       },
     ],
@@ -297,7 +216,28 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
         },
       },
     );
-    expect(li1ErrRes.status).toBe(500);
+    expect(li1ErrRes.status).toBe(404);
+    expect(await li1ErrRes.json()).toMatchObject({ error: { code: 'ROUTE_NOT_FOUND' } });
+
+    // Trigger a real Account error with the same sensitive callback values on the unmigrated DB.
+    const callbackError = await mf.dispatchFetch(
+      `https://releasekit.app/integration/v1/token?code=${ssoCodeSecret}&state=${ssoStateSecret}`,
+      {
+        method: 'POST',
+        headers: {
+          'CF-Connecting-IP': '198.51.100.43',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: `__Host-li1_session=${li1CookieSecret}`,
+          Referer: `https://releasekit.app/authorize?code=${ssoCodeSecret}&state=${ssoStateSecret}`,
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code', client_id: 'li1', code: ssoCodeSecret,
+          client_secret: tokenSecret, code_verifier: 'a'.repeat(43),
+          redirect_uri: 'https://li1.releasekit.example.com/api/v1/auth/callback',
+        }).toString(),
+      },
+    );
+    expect(callbackError.status).toBe(500);
 
     await expect.poll(async () => (await readSinkEnvelopes()).length, { timeout: 10_000 }).toBeGreaterThan(accountEnvelopeCount);
     const allCaptured = await readSinkEnvelopes();
@@ -307,6 +247,7 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
         .map((item) => JSON.parse(item.payload.toString('utf8')) as Record<string, unknown>),
     );
     const allJson = JSON.stringify(allEvents);
+    expect(allJson).not.toContain(tokenSecret);
     expect(allJson).not.toContain(ssoCodeSecret);
     expect(allJson).not.toContain(ssoStateSecret);
     expect(allJson).not.toContain(li1CookieSecret);
@@ -376,7 +317,7 @@ test('Account omits browser-direct CSP report-to endpoints on token-bearing and 
   }
 });
 
-test('li1 /index.html runs through Worker redirect and CSP, and li1/banner/logset Session Replay masks private DOM text', async ({ browser }) => {
+test('li1 /index.html runs through Worker redirect and CSP, and Account Session Replay masks private DOM text', async ({ browser }) => {
   const li1WranglerRaw = readFileSync(path.resolve('../li1/wrangler.jsonc'), 'utf8')
     .replace(/^\s*\/\/.*$/gmu, '');
   const li1Wrangler = JSON.parse(li1WranglerRaw) as {
@@ -387,21 +328,14 @@ test('li1 /index.html runs through Worker redirect and CSP, and li1/banner/logse
     workers: [
       {
         name: 'releasekit-li1',
-        modulesRoot: path.resolve('../li1/dist/li1_arito'),
-        modules: collectEsModules(
-          path.resolve('../li1/dist/li1_arito'),
-          path.resolve('../li1/dist/li1_arito/index.js'),
-        ),
-        compatibilityDate: '2026-08-08',
+        ...workerModules('../li1/dist/li1_arito'),
+        compatibilityDate: '2026-12-01',
         compatibilityFlags: ['nodejs_compat'],
         assets: {
           directory: path.resolve('../li1/dist/client'),
           binding: 'ASSETS',
           run_worker_first: li1Wrangler.assets?.run_worker_first,
           routerConfig: { has_user_worker: true },
-          assetConfig: {
-            not_found_handling: 'single-page-application',
-          },
         },
         d1Databases: { DB: 'li1-index-bypass-db' },
         bindings: {
@@ -409,17 +343,9 @@ test('li1 /index.html runs through Worker redirect and CSP, and li1/banner/logse
           SHORT_ORIGIN: 'https://links.releasekit.example.com',
           ACCOUNT_ORIGIN: 'https://releasekit.app',
           REDIRECT_APP_TO_ACCOUNT: 'true',
-          SSO_CLIENT_ID: 'li1',
-          SESSION_TTL_DAYS: '30',
-          SESSION_MAX_LIFETIME_DAYS: '90',
         },
         ratelimits: {
-          SSO_IP_LIMITER: { namespace_id: '13', simple: { limit: 100, period: 60 } },
-          SSO_TOTAL_LIMITER: { namespace_id: '14', simple: { limit: 100, period: 60 } },
-          OPERATION_LIMITER: { namespace_id: '15', simple: { limit: 100, period: 60 } },
-          PUBLIC_REDIRECT_LIMITER: { namespace_id: '16', simple: { limit: 100, period: 60 } },
-          READ_LIMITER: { namespace_id: '17', simple: { limit: 100, period: 60 } },
-          AI_SEARCH_LIMITER: { namespace_id: '18', simple: { limit: 100, period: 60 } },
+          PUBLIC_REDIRECT_LIMITER: { namespace_id: '8', simple: { limit: 100, period: 60 } },
         },
       },
     ],
@@ -437,8 +363,9 @@ test('li1 /index.html runs through Worker redirect and CSP, and li1/banner/logse
     await mf.dispose();
   }
 
-  for (const appName of ['li1', 'banner', 'logset'] as const) {
-    const clientDir = path.resolve(`../${appName}/dist/client`);
+  {
+    const appName = 'account';
+    const clientDir = path.resolve('dist/client');
     const secretText = `PrivateDomSecret_${appName}_998877`;
     const querySecret = `CallbackCodeSecret_${appName}_554433`;
     const envelopes: Buffer[] = [];

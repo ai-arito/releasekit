@@ -104,8 +104,7 @@
   .profile-email { min-width: 0; font-size: var(--text-md); overflow-wrap: anywhere; }
   .provider-mark { background: var(--prov-bg); }
   .provider-row__end { min-height: var(--ctl-h-sm); }
-  .row__sub { min-width: 0; overflow-wrap: anywhere; }
-  .row__sub > * { min-width: 0; overflow-wrap: anywhere; }
+  .row__sub, .row__sub > * { min-width: 0; overflow-wrap: anywhere; }
   body { line-break: strict; }
 
   .grant-card + .grant-card { box-shadow: inset 0 1px 0 var(--rule); }
@@ -170,14 +169,12 @@
 }
 
 @layer pages {
-  .table-scroll__hint { display: none; }
   .table-scroll { scrollbar-width: auto; }
 
   .support-filter [role="combobox"] { min-height: 44px; }
   .support-filter [role="combobox"]:focus-visible { outline: 2px solid var(--focus) !important; outline-offset: 2px; }
 
   @media (max-width: 820px) {
-    .table-scroll__hint { display: block; margin: 0 0 var(--space-2); color: var(--ink-2); font-size: var(--text-xs); }
     .table-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   }
 }

@@ -1,4 +1,4 @@
-import { waitUntil } from "cloudflare:workers";
+import { schedulePurge } from "./public-cache";
 import {
   BannerApiError,
   flushCachePurgesWithPurger,
@@ -46,24 +46,7 @@ function flushBannerPublicCacheInBackground(env: Bindings, options?: BannerCache
         ? flushCachePurgesWithPurger(env.BANNER_DB, (tags) => edge.purgeTags(tags))
         : null;
   if (!runPromise) return;
-  const run = runPromise.then(
-    (result) => {
-      if (result.outcome !== "idle") {
-        console.log(JSON.stringify({ message: "banner public cache purge flushed from account", ...result }));
-      }
-    },
-    (error: unknown) => {
-      console.error(JSON.stringify({
-        message: "banner public cache purge from account threw",
-        error: error instanceof Error ? error.message : String(error),
-      }));
-    },
-  );
-  if (options?.waitUntil) {
-    options.waitUntil(run);
-    return;
-  }
-  waitUntil(run);
+  schedulePurge("banner", runPromise, options);
 }
 
 export function createAccountBannerRuntime(env: Bindings): BannerRuntime {

@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "name": "@service-arito/brand",
-  "version": "5.3.0",
-  "sourceIntegrity": "ef75cb2f110eddedb503144cf9350c9c404b87779899c9ff243516c58cc956a7",
+  "version": "5.3.1",
+  "sourceIntegrity": "6a5f73dc6fbd7a86081d3f57f16518a6960c298f7a7209c5254891ec9e5bc2ae",
   "files": {
     "assets/account.svg": "273f967ff0ebc0a34ab8ad33e525d084753d33d96b7e6413db4131ad4e216dba",
     "assets/banner.svg": "24494817efb747c62895146c8371b107ac9510e3bb2778d43f5c8ead95953bcb",
@@ -11,7 +11,7 @@
     "assets/li1.svg": "85eb9d96ec7507fc3fc27e6dc9d4b884b928d15b53f20deff995c6fb0ff6a894",
     "assets/logset.svg": "a0d02a7856a8b2a583da29d598adc7d6471076ef8c335c01da5984751f5304f7",
     "icon-outlines.json": "7e4be95c4e9eca2684708353e41ed15f0c3c3328a801deb65026730b37d48633",
-    "package.json": "c4508f49d6727faf85b518d46a738e512603a8cb64c5944c2343ae22d405d41d",
+    "package.json": "1fb526b7f424e945a0a4b488b709a9c35a969693ad41e0d626f37d7ef3162b9f",
     "src/context.ts": "067735a6b0a3f0ffac85b6e52e217bad30e3122e91504d28bf1023d7f90b68b5",
     "src/contracts.ts": "ca62608f7dfac7d98ca34c26914abb08c2c078174418259eb55f6c297bb4e370",
     "src/index.ts": "736676104d0c42741baa52fa33f953dd4d2b5b98d6c8af3af0a685614fcf5e9b",

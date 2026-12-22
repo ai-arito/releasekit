@@ -19,11 +19,21 @@ export type IntegrationGrant = {
   lastUsedAt?: number;
 };
 
+const usageIntervalMs = 5 * 60_000;
+const lastUsage = new Map<string, number>();
+
 export async function recordIntegrationClientUse(db: D1Database, userId: string, source: IntegrationGrantSource, clientId: string): Promise<void> {
+  const key = JSON.stringify([userId, source, clientId]);
+  const current = now();
+  const previous = lastUsage.get(key);
+  if (previous !== undefined && current - previous < usageIntervalMs) return;
   await db.prepare(`INSERT INTO integration_client_last_usage(user_id, source, client_id, last_used_at)
     VALUES (?, ?, ?, ?) ON CONFLICT(user_id, source, client_id) DO UPDATE
-    SET last_used_at = MAX(integration_client_last_usage.last_used_at, excluded.last_used_at)`)
-    .bind(userId, source, clientId, now()).run();
+    SET last_used_at = excluded.last_used_at
+    WHERE excluded.last_used_at >= integration_client_last_usage.last_used_at + ?`)
+    .bind(userId, source, clientId, current, usageIntervalMs).run();
+  if (lastUsage.size >= 4096) lastUsage.clear();
+  lastUsage.set(key, current);
 }
 
 export const INTEGRATION_GRANTS_PAGE_SIZE = 100;
@@ -54,8 +64,10 @@ export function serializeRemoteMcpGrant(grant: GrantSummary): IntegrationGrant {
   };
 }
 
-async function circleIntegrationGrants(db: D1Database, userId: string): Promise<IntegrationGrant[]> {
-  const rows = await db.prepare(
+async function grantDetails(db: D1Database, userId: string, includeManaged: boolean) {
+  const usage = db.prepare("SELECT source, client_id, last_used_at FROM integration_client_last_usage WHERE user_id = ?")
+    .bind(userId);
+  const managed = db.prepare(
     `SELECT user_grant.id, integration.client_id, integration.name AS client_name,
             circle.name AS circle_name, user_grant.created_at,
             MAX(token.expires_at) AS expires_at,
@@ -69,20 +81,26 @@ async function circleIntegrationGrants(db: D1Database, userId: string): Promise<
      WHERE user_grant.user_id = ? AND user_grant.revoked_at IS NULL
      GROUP BY user_grant.id, integration.client_id, integration.name, circle.name, user_grant.created_at
      ORDER BY user_grant.created_at DESC`,
-  ).bind(userId).all<{
+  ).bind(userId);
+  const [uses, rows] = await db.batch(includeManaged ? [usage, managed] : [usage]);
+  const usageRows = uses!.results as { source: IntegrationGrantSource; client_id: string; last_used_at: number }[];
+  const grants = (rows?.results ?? []) as {
     id: string; client_id: string; client_name: string; circle_name: string;
     created_at: number; expires_at: number | null; permissions: string;
-  }>();
-  return rows.results.map((grant) => ({
-    source: "circle_integration",
-    id: grant.id,
-    clientId: grant.client_id,
-    clientName: grant.client_name,
-    circleNames: [grant.circle_name],
-    scopes: grant.permissions.split(",").filter(isPermission),
-    createdAt: grant.created_at,
-    expiresAt: grant.expires_at,
-  }));
+  }[];
+  return {
+    byClient: new Map(usageRows.map(row => [`${row.source}:${row.client_id}`, row.last_used_at])),
+    managed: grants.map((grant): IntegrationGrant => ({
+      source: "circle_integration",
+      id: grant.id,
+      clientId: grant.client_id,
+      clientName: grant.client_name,
+      circleNames: [grant.circle_name],
+      scopes: grant.permissions.split(",").filter(isPermission),
+      createdAt: grant.created_at,
+      expiresAt: grant.expires_at,
+    })),
+  };
 }
 
 export async function listIntegrationGrants(
@@ -90,17 +108,14 @@ export async function listIntegrationGrants(
   userId: string,
   cursor: string | null,
 ): Promise<{ grants: IntegrationGrant[]; nextCursor: string | null }> {
-  const [remote, managed] = await Promise.all([
+  const [remote, { managed, byClient }] = await Promise.all([
     env.OAUTH_PROVIDER.listUserGrants(userId, {
       limit: INTEGRATION_GRANTS_PAGE_SIZE,
       ...(cursor === null ? {} : { cursor }),
     }),
-    cursor === null ? circleIntegrationGrants(env.DB, userId) : Promise.resolve([]),
+    grantDetails(env.DB, userId, cursor === null),
   ]);
   const remoteGrants = remote.items.map(serializeRemoteMcpGrant).sort((left, right) => right.createdAt - left.createdAt);
-  const usage = await env.DB.prepare("SELECT source, client_id, last_used_at FROM integration_client_last_usage WHERE user_id = ?")
-    .bind(userId).all<{ source: IntegrationGrantSource; client_id: string; last_used_at: number }>();
-  const byClient = new Map(usage.results.map(row => [`${row.source}:${row.client_id}`, row.last_used_at]));
   return {
     grants: [...managed, ...remoteGrants].map(grant => {
       const lastUsedAt = byClient.get(`${grant.source}:${grant.clientId}`);

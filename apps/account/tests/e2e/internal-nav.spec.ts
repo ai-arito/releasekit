@@ -1,4 +1,6 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readBuiltVars, sha256Base64Url } from './support/account-worker';
+import { workerModules } from './support/worker-modules';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
@@ -20,17 +22,6 @@ function openSqliteInDir(directory: string): DatabaseSync {
   return db;
 }
 
-function sha256Base64Url(value: string): string {
-  return createHash('sha256').update(value).digest('base64url');
-}
-
-function readBuiltVars(): Record<string, string> {
-  const builtConfig = JSON.parse(
-    readFileSync(path.resolve('dist/releasekit_account/wrangler.json'), 'utf8'),
-  ) as { vars: Record<string, string> };
-  return builtConfig.vars;
-}
-
 async function createInternalNavMiniflare(
   stateDir: string,
   extraEnv: Partial<Record<'INTERNAL_STAFF_CIRCLE_ID' | 'INTERNAL_NAV_ITEMS_JSON', string>>,
@@ -48,9 +39,8 @@ async function createInternalNavMiniflare(
     workers: [
       {
         name: 'releasekit-account',
-        scriptPath: path.resolve('dist/releasekit_account/index.js'),
-        modules: true,
-        compatibilityDate: '2026-08-08',
+        ...workerModules(),
+        compatibilityDate: '2026-12-01',
         compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
         bindings: {
           ...builtVars,
@@ -67,32 +57,23 @@ async function createInternalNavMiniflare(
           OAUTH_REGISTER_IP_LIMITER: { namespace_id: '2', simple: { limit: 5, period: 60 } },
           OAUTH_REGISTER_GLOBAL_LIMITER: { namespace_id: '3', simple: { limit: 60, period: 60 } },
           SSO_TOKEN_IP_LIMITER: { namespace_id: '4', simple: { limit: 120, period: 60 } },
-          INTEGRATION_TOKEN_IP_LIMITER: { namespace_id: '5', simple: { limit: 10, period: 60 } },
-          INTENT_NAV_USER_LIMITER: { namespace_id: '6', simple: { limit: 10, period: 60 } },
+          LI1_READ_LIMITER: { namespace_id: '5', simple: { limit: 120, period: 60 } },
+          INTEGRATION_TOKEN_IP_LIMITER: { namespace_id: '6', simple: { limit: 10, period: 60 } },
+          INTENT_NAV_USER_LIMITER: { namespace_id: '7', simple: { limit: 10, period: 60 } },
         },
       },
       {
         name: 'internal-rpc-bridge',
         modules: true,
-        compatibilityDate: '2026-08-08',
+        compatibilityDate: '2026-12-01',
         routes: ['bridge.internal/*'],
         serviceBindings: {
-          LI1: { name: 'releasekit-account', entrypoint: 'Li1InternalApi' },
           BANNER: { name: 'releasekit-account', entrypoint: 'BannerInternalApi' },
-          LOGSET: { name: 'releasekit-account', entrypoint: 'LogsetInternalApi' },
-          CLIP: { name: 'releasekit-account', entrypoint: 'ClipInternalApi' },
         },
         script: `
           export default {
             async fetch(request, env) {
-              const url = new URL(request.url);
-              const parts = url.pathname.split('/').filter(Boolean);
-              const target = parts[0];
-              const path = '/' + parts.slice(1).join('/');
-              const bindings = { li1: env.LI1, banner: env.BANNER, logset: env.LOGSET, clip: env.CLIP };
-              const binding = bindings[target];
-              if (!binding) return new Response('Unknown target', { status: 404 });
-              return binding.fetch(new Request('https://' + target + '.internal' + path, request));
+              return env.BANNER.fetch(request);
             }
           };
         `,
@@ -101,10 +82,34 @@ async function createInternalNavMiniflare(
         name: 'account-e2e-sister-services',
         scriptPath: path.resolve('tests/e2e/sister-services/worker.js'),
         modules: true,
-        compatibilityDate: '2026-08-08',
+        compatibilityDate: '2026-12-01',
       },
     ],
   }));
+}
+
+const sessionRoutes = ['li1/session', 'banner/session', 'logset/me', 'clip/session', 'banner-rpc'] as const;
+
+function serviceAuthorization(
+  mf: Miniflare,
+  origin: string,
+  route: typeof sessionRoutes[number],
+  seeded: SeededFixtures,
+  actor: 'staff' | 'nonMember' | 'inactive',
+) {
+  if (route === 'banner-rpc') {
+    return mf.dispatchFetch('https://bridge.internal/authorization', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: seeded[`${actor}UserId`],
+        accountSessionId: seeded[`${actor}SessionId`],
+      }),
+    });
+  }
+  return mf.dispatchFetch(`${origin}/api/v1/${route}`, {
+    headers: { Cookie: `__Host-account_session=${seeded[`${actor}SessionToken`]}` },
+  });
 }
 
 type SeededFixtures = {
@@ -477,24 +482,16 @@ test('dynamic internal navigation is returned only to active staff circle member
     expect(inactiveBootstrap.status).toBe(401);
     assertNoStoreHeaders(inactiveBootstrap.headers);
 
-    // (b) 4 Internal RPC /authorization entrypoints — return ONLY workspaceSwitch for staff, omit both for non-staff
-    for (const service of ['li1', 'banner', 'logset', 'clip'] as const) {
-      const staffAuthRes = await mf.dispatchFetch(`https://bridge.internal/${service}/authorization`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: seeded.staffUserId, accountSessionId: seeded.staffSessionId }),
-      });
+    // (b) Service sessions and the remaining Banner RPC — return ONLY workspaceSwitch for staff, omit both for non-staff
+    for (const service of sessionRoutes) {
+      const staffAuthRes = await serviceAuthorization(mf, origin, service, seeded, 'staff');
       expect(staffAuthRes.status).toBe(200);
       assertNoStoreHeaders(staffAuthRes.headers);
       const staffAuthPayload = await staffAuthRes.json() as { data: Record<string, unknown> };
       expect(staffAuthPayload.data.workspaceSwitch).toEqual(expectedWorkspaceSwitch);
       expect('extraNavSections' in staffAuthPayload.data).toBe(false);
 
-      const nonMemberAuthRes = await mf.dispatchFetch(`https://bridge.internal/${service}/authorization`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: seeded.nonMemberUserId, accountSessionId: seeded.nonMemberSessionId }),
-      });
+      const nonMemberAuthRes = await serviceAuthorization(mf, origin, service, seeded, 'nonMember');
       expect(nonMemberAuthRes.status).toBe(200);
       assertNoStoreHeaders(nonMemberAuthRes.headers);
       const nonMemberAuthRaw = await nonMemberAuthRes.text();
@@ -504,11 +501,7 @@ test('dynamic internal navigation is returned only to active staff circle member
       expect(nonMemberAuthRaw).not.toContain('https://example.com/workspace');
       expect(nonMemberAuthRaw).not.toContain('Blocked');
 
-      const inactiveAuthRes = await mf.dispatchFetch(`https://bridge.internal/${service}/authorization`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: seeded.inactiveUserId, accountSessionId: seeded.inactiveSessionId }),
-      });
+      const inactiveAuthRes = await serviceAuthorization(mf, origin, service, seeded, 'inactive');
       expect(inactiveAuthRes.status).toBe(401);
       assertNoStoreHeaders(inactiveAuthRes.headers);
     }
@@ -596,12 +589,8 @@ test('all 3 dynamic navigation routes fail closed when env vars are unset or mal
       expect('workspaceSwitch' in bootstrapJson.data).toBe(false);
       expect('extraNavSections' in bootstrapJson.data).toBe(false);
 
-      for (const service of ['li1', 'banner', 'logset', 'clip'] as const) {
-        const authRes = await mf.dispatchFetch(`https://bridge.internal/${service}/authorization`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: seeded.staffUserId, accountSessionId: seeded.staffSessionId }),
-        });
+      for (const service of sessionRoutes) {
+        const authRes = await serviceAuthorization(mf, origin, service, seeded, 'staff');
         expect(authRes.status).toBe(200);
         assertNoStoreHeaders(authRes.headers);
         const authJson = await authRes.json() as { data: Record<string, unknown> };

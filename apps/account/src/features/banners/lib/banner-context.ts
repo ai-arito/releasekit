@@ -1,180 +1,69 @@
-import type {
-  BannerPermission,
-  IssuedLi1Link,
-  LinkPermission,
-  ManagedBanner,
-  ManagedCircle,
-  ManagedWork,
-  MediaGuidance,
-  Session,
-} from "./types";
+import type { ManagedBanner, ManagedCircle, ManagedWork, Session } from "./types";
 
-export type BannerContext = {
-  circleId?: string;
-  workId?: string;
-  source?: string;
-};
-export type BannerTarget = {
-  mediaGuidance: MediaGuidance | null;
+export type BannerContext = { circleId?: string; workId?: string };
+export type BannerTarget = ManagedWork & {
   scope: "circle" | "work";
-  id: string;
-  circle: { id: string; name: string };
-  name: string;
-  permissions: BannerPermission[];
-  linkPermissions: LinkPermission[];
-  languages: Array<{ locale: string; isDefault: boolean }>;
-  publicUrls: Array<{
-    locale: string;
-    url: string;
-    isDefault: boolean;
-    li1Link: IssuedLi1Link | null;
-  }>;
+  linkPermissions: Session["circles"][number]["linkPermissions"];
+  languages: ManagedCircle["languages"];
 };
 export type TargetResolution =
   | { status: "ready"; target: BannerTarget; selection: string }
-  | {
-      status: "empty" | "invalid";
-      target: null;
-      selection: "";
-      message: string;
-    };
-
-const DEFAULT_LANGUAGES: Array<{ locale: string; isDefault: boolean }> = [
-  { locale: "ja", isDefault: true },
-];
-
-function defaultWorkPublicUrls(workId: string): BannerTarget["publicUrls"] {
-  return [
-    {
-      locale: "ja",
-      url: `https://banner.releasekit.example.com/public/v1/works/${encodeURIComponent(workId)}/banners.json?locale=ja`,
-      isDefault: true,
-      li1Link: null,
-    },
-  ];
-}
+  | { status: "empty" | "invalid"; target: null; selection: ""; message: string };
 
 export function resolveBannerTarget(
-  context: BannerContext,
-  works: readonly ManagedWork[],
-  circles: readonly ManagedCircle[],
-  session: Session,
+  { circleId, workId }: BannerContext,
+  { works, circles, session }: { works: ManagedWork[]; circles: ManagedCircle[]; session: Session },
 ): TargetResolution {
-  const invalid = (): TargetResolution => ({
-    status: "invalid",
-    target: null,
-    selection: "",
-    message:
-      "指定された表示範囲を利用できません。表示範囲を選び直すか、権限を確認してください。",
-  });
-  const circleTarget = (circle: ManagedCircle): TargetResolution => {
-    const membership = session.circles.find((item) => item.id === circle.id);
-    if (
-      !membership ||
-      !circle.permissions.includes("banner.view") ||
-      !membership.permissions.includes("banner.view")
-    )
-      return invalid();
-    return {
-      status: "ready",
-      selection: `circle:${circle.id}`,
-      target: {
-        scope: "circle",
-        id: circle.id,
-        circle: { id: circle.id, name: circle.name },
-        name: circle.name,
-        mediaGuidance: null,
-        permissions: circle.permissions.filter((permission) =>
-          membership.permissions.includes(permission),
-        ),
-        linkPermissions: membership.linkPermissions,
-        languages: circle.languages.length > 0 ? circle.languages : DEFAULT_LANGUAGES,
-        publicUrls: [],
-      },
-    };
+  const invalid: TargetResolution = {
+    status: "invalid", target: null, selection: "",
+    message: "指定された表示範囲を利用できません。表示範囲を選び直すか、権限を確認してください。",
   };
-  const workTarget = (work: ManagedWork): TargetResolution => {
-    const circle = circles.find((item) => item.id === work.circle.id);
-    const membership = session.circles.find(
-      (item) => item.id === work.circle.id,
-    );
-    if (
-      !circle ||
-      !membership ||
-      !membership.works.some((item) => item.id === work.id) ||
-      !work.permissions.includes("banner.view") ||
-      !circle.permissions.includes("banner.view") ||
-      !membership.permissions.includes("banner.view")
-    )
-      return invalid();
-    const publicUrls =
-      work.publicUrls.length > 0 ? work.publicUrls : defaultWorkPublicUrls(work.id);
-    return {
-      status: "ready",
-      selection: `work:${work.id}`,
-      target: {
-        scope: "work",
-        id: work.id,
-        circle: work.circle,
-        name: work.name,
-        mediaGuidance: work.mediaGuidance,
-        permissions: work.permissions.filter((permission) =>
-          membership.permissions.includes(permission),
-        ),
-        linkPermissions: membership.linkPermissions,
-        languages: publicUrls.map(({ locale, isDefault }) => ({
-          locale,
-          isDefault,
-        })),
-        publicUrls,
-      },
-    };
-  };
-  const circleId = context.circleId;
-  const workId = context.workId;
-  if (workId !== undefined) {
-    const work = works.find(
-      (item) =>
-        item.id === workId &&
-        (circleId === undefined || item.circle.id === circleId),
-    );
-    return work ? workTarget(work) : invalid();
+  function membershipFor(circle: ManagedCircle) {
+    const member = session.circles.find(item => item.id === circle.id);
+    return circle.permissions.includes("banner.view") && member?.permissions.includes("banner.view") ? member : null;
   }
-  if (circleId !== undefined) {
-    const circle = circles.find((item) => item.id === circleId);
-    return circle ? circleTarget(circle) : invalid();
+
+  let work = works.find(item => item.id === workId && (circleId === undefined || item.circle.id === circleId));
+  if (workId !== undefined && !work) return invalid;
+  if (work) circleId = work.circle.id;
+  if (circleId === undefined) {
+    const available = circles.filter(membershipFor);
+    if (available.length !== 1) return { status: "empty", target: null, selection: "", message: "" };
+    circleId = available[0]!.id;
+    const visible = works.filter(item => item.circle.id === circleId && item.permissions.includes("banner.view"));
+    if (visible.length === 1) work = visible[0];
   }
-  const viewableCircles = circles.filter((circle) => {
-    const membership = session.circles.find((item) => item.id === circle.id);
-    return Boolean(
-      membership &&
-        circle.permissions.includes("banner.view") &&
-        membership.permissions.includes("banner.view"),
-    );
-  });
-  if (viewableCircles.length === 1) {
-    const onlyCircle = viewableCircles[0]!;
-    const circleWorks = works.filter(
-      (work) =>
-        work.circle.id === onlyCircle.id &&
-        work.permissions.includes("banner.view"),
-    );
-    if (circleWorks.length === 1) {
-      return workTarget(circleWorks[0]!);
-    }
-    return circleTarget(onlyCircle);
+
+  const circle = circles.find(item => item.id === circleId);
+  if (!circle) return invalid;
+  const member = membershipFor(circle);
+  if (!member || (work && (!member.works.some(item => item.id === work?.id) || !work.permissions.includes("banner.view")))) {
+    return invalid;
   }
+  const { id, name, permissions } = work ?? circle;
+  const scope = work ? "work" : "circle";
+  const publicUrls = work ? work.publicUrls.length ? work.publicUrls : [{
+    locale: "ja", isDefault: true, li1Link: null,
+    url: `https://banner.releasekit.example.com/public/v1/works/${encodeURIComponent(id)}/banners.json?locale=ja`,
+  }] : [];
+  const languages = work ? publicUrls.map(({ locale, isDefault }) => ({ locale, isDefault })) : circle.languages;
   return {
-    status: "empty",
-    target: null,
-    selection: "",
-    message: "",
+    status: "ready",
+    selection: `${scope}:${id}`,
+    target: {
+      scope, id, name, publicUrls,
+      circle: work?.circle ?? { id, name },
+      mediaGuidance: work?.mediaGuidance ?? null,
+      permissions: permissions.filter(permission => member.permissions.includes(permission)),
+      linkPermissions: member.linkPermissions,
+      languages: languages.length ? languages : [{ locale: "ja", isDefault: true }],
+    },
   };
 }
 
 export function targetContext(
   target: BannerTarget,
-): Pick<BannerContext, "circleId" | "workId"> {
+): BannerContext {
   return {
     circleId: target.circle.id,
     ...(target.scope === "work" ? { workId: target.id } : {}),
@@ -235,12 +124,7 @@ export function nextStateChange(
   let next: number | null = null;
   for (const banner of banners) {
     for (const boundary of [banner.startsAt, banner.endsAt]) {
-      if (
-        boundary !== null &&
-        boundary > current &&
-        (next === null || boundary < next)
-      )
-        next = boundary;
+      if (boundary !== null && boundary > current && (next === null || boundary < next)) next = boundary;
     }
   }
   return next;
@@ -264,45 +148,4 @@ export function orderedLanguages<
     ...languages.filter((language) => language.isDefault),
     ...languages.filter((language) => !language.isDefault),
   ];
-}
-
-export function bannerReturnPath(url: URL): string {
-  if (!/^\/app\/?$/.test(url.pathname))
-    throw new Error("管理画面からログインし直してください。");
-  const query = new URLSearchParams();
-  for (const key of ["circle", "work", "from"])
-    for (const value of url.searchParams.getAll(key)) query.append(key, value);
-  const path = url.pathname + (query.size ? `?${query}` : "");
-  if (path.length > 2048)
-    throw new Error(
-      "作業対象の URL が長すぎます。表示範囲を選び直してください。",
-    );
-  return path;
-}
-export function bannerLoginHref(url: URL): string {
-  return `/api/v1/auth/start?${new URLSearchParams({ next: bannerReturnPath(url) })}`;
-}
-
-export function draftFingerprint(
-  name: string,
-  priority: string,
-  startsAt: string,
-  endsAt: string,
-  variants: readonly {
-    locale: string;
-    useDefaultContent: boolean;
-    destinationUrl: string;
-  }[],
-): string {
-  return JSON.stringify([
-    name,
-    priority,
-    startsAt,
-    endsAt,
-    variants.map(({ locale, useDefaultContent, destinationUrl }) => [
-      locale,
-      useDefaultContent,
-      destinationUrl,
-    ]),
-  ]);
 }

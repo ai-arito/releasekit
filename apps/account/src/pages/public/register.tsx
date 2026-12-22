@@ -146,47 +146,29 @@ export function RegisterPage() {
     };
   }, [delivery?.requestId, delivery?.status]);
 
-  function startDelivery(requestId: string, shownEmail: string, via: Delivery["via"], status: DeliveryStatus) {
-    setDelayed(false);
-    setSecondsUntilResend(resendDelaySeconds);
-    setDelivery({ requestId, email: shownEmail, via, status, requestedAt: Date.now() });
-  }
-
-  async function requestInvitationEmail(maskedEmail: string) {
-    if (!invitation) return;
+  async function requestEmail(via: Delivery["via"], targetEmail: string, emailVerificationToken?: string) {
+    if (via === "invitation" && !invitation) return;
     setBusy(true);
     setError(null);
     try {
-      const result = await api<{ requestId: string; status: "queued" }>("/auth/registration/invitation-request", {
-        method: "POST",
-        ...jsonBody({ invitationToken: invitation, ...(next ? { next } : {}) }),
-      });
-      startDelivery(result.requestId, maskedEmail, "invitation", result.status);
-    } catch (caught) {
-      setError(errorMessage(caught));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function requestConfirmationEmail(targetEmail: string, emailVerificationToken?: string) {
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await api<RegistrationResult>("/auth/registration/request", {
+      const endpoint = via === "invitation" ? "/auth/registration/invitation-request" : "/auth/registration/request";
+      const result = await api<RegistrationResult>(endpoint, {
         method: "POST",
         ...jsonBody({
-          email: targetEmail,
+          ...(via === "email" ? { email: targetEmail } : {}),
           ...(invitation ? { invitationToken: invitation } : {}),
           ...(next ? { next } : {}),
-          ...(emailVerificationToken ? { emailVerificationToken } : {}),
+          ...(via === "email" && emailVerificationToken ? { emailVerificationToken } : {}),
         }),
       });
       if (result.status === "verified") {
         window.location.assign("/register/passkey");
         return;
       }
-      startDelivery(result.requestId, targetEmail.trim(), "email", result.status);
+      const shownEmail = via === "email" ? targetEmail.trim() : targetEmail;
+      setDelayed(false);
+      setSecondsUntilResend(resendDelaySeconds);
+      setDelivery({ requestId: result.requestId, status: result.status, email: shownEmail, via, requestedAt: Date.now() });
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -197,7 +179,7 @@ export function RegisterPage() {
   async function submit(event: FormEvent) {
     event.preventDefault();
     const emailVerificationToken = emailVerificationTokenRef.current?.value.trim();
-    await requestConfirmationEmail(email, emailVerificationToken || undefined);
+    await requestEmail("email", email, emailVerificationToken);
   }
 
   function changeEmail() {
@@ -238,7 +220,7 @@ export function RegisterPage() {
             block
             busy={busy}
             disabled={!canResend}
-            onClick={() => void (delivery.via === "invitation" ? requestInvitationEmail(delivery.email) : requestConfirmationEmail(delivery.email))}
+            onClick={() => void requestEmail(delivery.via, delivery.email)}
           >
             {canResend ? "再送" : `再送 ${secondsUntilResend}秒`}
           </Button>
@@ -263,7 +245,7 @@ export function RegisterPage() {
       )}
       {(error || providerError) && <Notice announce tone="danger">{error ?? providerError}</Notice>}
       {invitedEmail && <>
-        <Button className="login-btn" block busy={busy} onClick={() => void requestInvitationEmail(invitedEmail)}>
+        <Button className="login-btn" block busy={busy} onClick={() => void requestEmail("invitation", invitedEmail)}>
           {!busy && <EnvelopeSimple size={18} aria-hidden="true" />}招待を受けたアドレスで登録
         </Button>
         <p className="auth-text">{invitedEmail} あてに確認メールを送ります。ほかのアドレスでは、この招待で参加できません。</p>

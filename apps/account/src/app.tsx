@@ -1,64 +1,59 @@
-import { lazy, Suspense } from "react";
-import { SupportEntry, SupportPage } from "./pages/app/support";
-import { SessionStatePage } from "./pages/public/session-state";
-import { Navigate, Route, Routes, useLocation } from "react-router-dom";
-import { AuthEntryRoute } from "./components/auth-entry-route";
-import { LoadingScreen } from "./components/ui";
-import { AccountProvider } from "./context/account-context";
-import { AppShell } from "./layouts/app-shell";
-import { CircleLayout } from "./layouts/circle-layout";
-import { AccountProfilePage } from "./pages/app/account-profile";
-import { AccountSecurityPage } from "./pages/app/account-security";
-import { AccountIntegrationsPage } from "./pages/app/account-integrations";
-import { CircleMembersPage } from "./pages/app/circle-members";
-import { CircleOverviewPage } from "./pages/app/circle-overview";
-import { CirclePermissionsPage } from "./pages/app/circle-permissions";
-import { CircleSettingsPage } from "./pages/app/circle-settings";
-import { CircleWorksPage } from "./pages/app/circle-works";
-import { CirclesPage } from "./pages/app/circles";
-import { AiSearchInfoPage } from "./pages/public/ai-search-info";
-import { DashboardPage } from "./pages/app/dashboard";
-import { NotFoundPage } from "./pages/not-found";
-import { InvitationPage } from "./pages/public/invitation";
-import { LandingPage } from "./pages/public/landing";
-import { ServiceLandingPage } from "./pages/public/service-landing";
+import { getService, pageTitle } from "@service-arito/brand";
 import { LegalPage } from "./pages/public/legal";
-import { CommercialTransactionsPage } from "./pages/public/commercial-transactions";
-import { LoginPage } from "./pages/public/login";
-import { EmailLoginPage } from "./pages/public/email-login";
-import { PasskeyRegisterPage } from "./pages/public/passkey-register";
-import { RegisterPage } from "./pages/public/register";
-import { RegisterVerifyPage } from "./pages/public/register-verify";
-import { AccountRestorePage } from "./pages/public/account-restore";
-import { ErrorPage } from "./pages/public/error";
-import { AuthorizePage } from "./pages/public/authorize";
-import { EmailChangeActionPage } from "./pages/public/email-change-action";
-import { IntegrationDocsPage } from "./pages/public/integration-docs";
-import { WorkContextPage } from "./pages/app/work-context";
-import { CircleIntegrationsPage } from "./pages/app/circle-integrations";
-import { IntegrationAuthorizePage } from "./pages/public/integration-authorize";
+import { Suspense } from "react";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { LoadingScreen } from "./components/route-screens";
+import { lazyPage, preloadRoute } from "./lib/routes";
 
-// Load only the requested feature's code while AccountProvider checks the session.
-function appFeature(path: string, load: () => Promise<{ default: React.ComponentType }>) {
-  const initial = window.location.pathname;
-  if (initial === path || initial.startsWith(path + "/")) {
-    // React.lazy still handles load errors when the route renders.
-    const pending = load();
-    void pending.catch(() => {});
-    return lazy(() => pending);
-  }
-  return lazy(load);
-}
+const SupportEntry = lazyPage("/app/support", () => import("./pages/app/support").then(m => ({ default: m.SupportEntry })));
+const SupportPage = lazyPage("/app/support", () => import("./pages/app/support").then(m => ({ default: m.SupportPage })));
+const SessionStatePage = lazyPage(["/signed-out", "/expired"], () => import("./pages/public/session-state").then(m => ({ default: m.SessionStatePage })));
+const AuthEntryRoute = lazyPage(["/login", "/register"], () => import("./components/auth-entry-route").then(m => ({ default: m.AuthEntryRoute })));
+const AccountRoute = lazyPage("/app/*", () => import("./layouts/account-route"));
+const CircleLayout = lazyPage("/app/circles/:circleId/*", () => import("./layouts/circle-layout").then(m => ({ default: m.CircleLayout })));
+const AccountProfilePage = lazyPage("/app/account/profile", () => import("./pages/app/account-profile").then(m => ({ default: m.AccountProfilePage })));
+const AccountSecurityPage = lazyPage("/app/account/security", () => import("./pages/app/account-security").then(m => ({ default: m.AccountSecurityPage })));
+const AccountIntegrationsPage = lazyPage("/app/account/integrations", () => import("./pages/app/account-integrations").then(m => ({ default: m.AccountIntegrationsPage })));
+const CircleMembersPage = lazyPage("/app/circles/:circleId/members", () => import("./pages/app/circle-members").then(m => ({ default: m.CircleMembersPage })));
+const CircleOverviewPage = lazyPage("/app/circles/:circleId", () => import("./pages/app/circle-overview").then(m => ({ default: m.CircleOverviewPage })));
+const CirclePermissionsPage = lazyPage("/app/circles/:circleId/permissions", () => import("./pages/app/circle-permissions").then(m => ({ default: m.CirclePermissionsPage })));
+const CircleSettingsPage = lazyPage("/app/circles/:circleId/settings", () => import("./pages/app/circle-settings").then(m => ({ default: m.CircleSettingsPage })));
+const CircleWorksPage = lazyPage("/app/circles/:circleId/works", () => import("./pages/app/circle-works").then(m => ({ default: m.CircleWorksPage })));
+const CirclesPage = lazyPage("/app/circles", () => import("./pages/app/circles").then(m => ({ default: m.CirclesPage })));
+const AiSearchInfoPage = lazyPage("/docs/ai-search", () => import("./pages/public/ai-search-info").then(m => ({ default: m.AiSearchInfoPage })));
+const AppHomeRoute = lazyPage("/app", () => import("./layouts/account-route").then(m => ({ default: m.AppHomeRoute })));
+const NotFoundPage = lazyPage([], () => import("./pages/not-found").then(m => ({ default: m.NotFoundPage })));
+const InvitationPage = lazyPage("/invite/:token", () => import("./pages/public/invitation").then(m => ({ default: m.InvitationPage })));
+const LandingPage = lazyPage("/", () => import("./pages/public/landing").then(m => ({ default: m.LandingPage })));
+const ServiceLandingPage = lazyPage(["/li1", "/banner", "/logset", "/clip"], () => import("./pages/public/service-landing").then(m => ({ default: m.ServiceLandingPage })));
+const LoginPage = lazyPage("/login", () => import("./pages/public/login").then(m => ({ default: m.LoginPage })));
+const EmailLoginPage = lazyPage("/login/email", () => import("./pages/public/email-login").then(m => ({ default: m.EmailLoginPage })));
+const PasskeyRegisterPage = lazyPage("/register/passkey", () => import("./pages/public/passkey-register").then(m => ({ default: m.PasskeyRegisterPage })));
+const RegisterPage = lazyPage("/register", () => import("./pages/public/register").then(m => ({ default: m.RegisterPage })));
+const RegisterVerifyPage = lazyPage("/register/verify", () => import("./pages/public/register-verify").then(m => ({ default: m.RegisterVerifyPage })));
+const AccountRestorePage = lazyPage("/account/restore", () => import("./pages/public/account-restore").then(m => ({ default: m.AccountRestorePage })));
+const ErrorPage = lazyPage("/error", () => import("./pages/public/error").then(m => ({ default: m.ErrorPage })));
+const AuthorizePage = lazyPage("/authorize", () => import("./pages/public/authorize").then(m => ({ default: m.AuthorizePage })));
+const EmailChangeActionPage = lazyPage("/email-change/:action", () => import("./pages/public/email-change-action").then(m => ({ default: m.EmailChangeActionPage })));
+const IntegrationDocsPage = lazyPage("/docs/integrations/:doc?", () => import("./pages/public/integration-docs").then(m => ({ default: m.IntegrationDocsPage })));
+const WorkContextPage = lazyPage("/app/circles/:circleId/works/:workId", () => import("./pages/app/work-context").then(m => ({ default: m.WorkContextPage })));
+const CircleIntegrationsPage = lazyPage("/app/circles/:circleId/integrations", () => import("./pages/app/circle-integrations").then(m => ({ default: m.CircleIntegrationsPage })));
+const IntegrationAuthorizePage = lazyPage("/integration/authorize", () => import("./pages/public/integration-authorize").then(m => ({ default: m.IntegrationAuthorizePage })));
 
-const BannersPage = appFeature("/app/banners", () => import("./features/banners/banners-page"));
-const ChangelogsPage = appFeature("/app/changelogs", () => import("./features/changelogs/changelogs-page"));
-const ChangelogsGuidePage = lazy(() => import("./features/changelogs/guide-page"));
-const ClipPage = appFeature("/app/clip", () => import("./features/clip/clip-page"));
-const LinksPage = appFeature("/app/links", () => import("./features/links/links-page"));
-const LinksEmbedGuidePage = lazy(() => import("./features/links/embed-guide-page"));
+const BannersPage = lazyPage("/app/banners", () => import("./features/banners/banners-page"));
+const ChangelogsPage = lazyPage("/app/changelogs", () => import("./features/changelogs/changelogs-page"));
+const ChangelogsGuidePage = lazyPage("/docs/changelogs/guide", () => import("./features/changelogs/guide-page"));
+const ClipPage = lazyPage("/app/clip/*", () => import("./features/clip/clip-page"));
+const LinksPage = lazyPage("/app/links", () => import("./features/links/links-page"));
+const LinksEmbedGuidePage = lazyPage("/docs/links/embed-guide", () => import("./features/links/embed-guide-page"));
+
+const initialPath = window.location.pathname;
+const service = (["li1", "banner", "logset", "clip"] as const).find(id => initialPath === "/" + id);
+if (service) document.title = pageTitle("account", getService(service).name);
+preloadRoute(initialPath);
 
 export function App() {
-  return <Routes>
+  return <Suspense fallback={<LoadingScreen label="読み込んでいます" />}><Routes>
     <Route path="/" element={<LandingPage />} />
     <Route path="/li1" element={<ServiceLandingPage service="li1" />} />
     <Route path="/banner" element={<ServiceLandingPage service="banner" />} />
@@ -80,7 +75,6 @@ export function App() {
     <Route path="/invite/:token" element={<InvitationPage />} />
     <Route path="/terms" element={<LegalPage kind="terms" />} />
     <Route path="/privacy" element={<LegalPage kind="privacy" />} />
-    <Route path="/tokushoho" element={<CommercialTransactionsPage />} />
     <Route path="/terms/:service" element={<LegalPage kind="terms" />} />
     <Route path="/privacy/:service" element={<LegalPage kind="privacy" />} />
     <Route path="/authorize" element={<AuthorizePage />} />
@@ -92,8 +86,8 @@ export function App() {
     <Route path="/docs/integrations/:doc?" element={<IntegrationDocsPage />} />
     <Route path="/docs/changelogs/guide" element={<Suspense fallback={<LoadingScreen label="ガイドを読み込んでいます" />}><ChangelogsGuidePage /></Suspense>} />
     <Route path="/docs/links/embed-guide" element={<Suspense fallback={<LoadingScreen label="ガイドを読み込んでいます" />}><LinksEmbedGuidePage /></Suspense>} />
-    <Route path="/app" element={<AccountProvider><AppShell /></AccountProvider>}>
-      <Route index element={<DashboardPage />} />
+    <Route path="/app" element={<AccountRoute />}>
+      <Route index element={<AppHomeRoute />} />
       <Route path="links" element={<Suspense fallback={<LoadingScreen label="リンクを読み込んでいます" />}><LinksPage /></Suspense>} />
       <Route path="banners" element={<Suspense fallback={<LoadingScreen label="バナーを読み込んでいます" />}><BannersPage /></Suspense>} />
       <Route path="changelogs" element={<Suspense fallback={<LoadingScreen label="更新履歴を読み込んでいます" />}><ChangelogsPage /></Suspense>} />
@@ -114,7 +108,7 @@ export function App() {
       <Route path="account/integrations" element={<AccountIntegrationsPage />} />
     </Route>
     <Route path="*" element={<NotFoundPage />} />
-  </Routes>;
+  </Routes></Suspense>;
 }
 
 function AccountSettingsRedirect() {

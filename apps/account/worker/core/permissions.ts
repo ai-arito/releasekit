@@ -103,14 +103,25 @@ export async function permissionsForUser(
   userId: string,
   circleId: string,
 ): Promise<{ role: CircleRole; permissions: Set<Permission> }> {
-  const [memberships, groups] = await db.batch([
+  return (await permissionBatch(db, userId, circleId, [])).authorization;
+}
+
+export async function permissionBatch(
+  db: D1Database, userId: string, circleId: string, reads: D1PreparedStatement[], permission?: Permission,
+) {
+  const [memberships, groups, ...results] = await db.batch([
     membershipStatement(db, userId, circleId),
     db.prepare(memberGroupPermissionsSql).bind(circleId, userId),
+    ...reads,
   ]);
   const membership = (memberships!.results as CircleMembershipRow[])[0];
   if (!membership) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
   const groupPermissions = (groups!.results as { permission: Permission }[]).map(row => row.permission);
-  return { role: membership.role, permissions: permissionsForRole(membership.role, groupPermissions) };
+  const permissions = permissionsForRole(membership.role, groupPermissions);
+  if (permission && !permissions.has(permission)) {
+    throw new ApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。", { permission });
+  }
+  return { authorization: { role: membership.role, permissions }, results };
 }
 
 export function permissionsForRole(role: CircleRole, groupPermissions: readonly Permission[]): Set<Permission> {

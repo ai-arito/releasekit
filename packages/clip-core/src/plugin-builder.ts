@@ -36,53 +36,43 @@ function cleanSingleLine(value: string, fallback = ""): string {
   return cleaned || fallback;
 }
 
-function jsStringContent(value: string): string {
-  return JSON.stringify(value).slice(1, -1);
-}
-
 function jsdocLine(value: string): string {
   return value.replace(/[*/\r\n\u0000]/gu, "").trim();
 }
 
-export function renderRpgMakerPlugin(config: PluginEmbedConfig): string {
-  const version = sanitizePluginGameVersion(config.gameVersion, "1.0.0");
-  const projectId = cleanSingleLine(config.projectId);
-  const ingestToken = cleanSingleLine(config.ingestToken);
-  const publicKey = cleanSingleLine(config.publicKey ?? "");
-  const dsn = cleanSingleLine(config.dsn ?? "");
-  const endpoint = cleanSingleLine(config.endpoint);
-  const envelopeEndpoint = cleanSingleLine(config.envelopeEndpoint ?? "");
+function renderPlugin(config: PluginEmbedConfig, engine: "rpgmaker" | "tyrano") {
+  const values = {
+    PROJECT_ID: cleanSingleLine(config.projectId),
+    INGEST_TOKEN: cleanSingleLine(config.ingestToken),
+    PUBLIC_KEY: cleanSingleLine(config.publicKey ?? ""),
+    DSN: cleanSingleLine(config.dsn ?? ""),
+    ENDPOINT: cleanSingleLine(config.endpoint),
+    ENVELOPE_ENDPOINT: cleanSingleLine(config.envelopeEndpoint ?? ""),
+    GAME_VERSION: sanitizePluginGameVersion(config.gameVersion),
+  };
+  const rpg = engine === "rpgmaker";
+  let template: string = rpg ? rpgmakerTemplate : tyranoConfigTemplate;
+  if (rpg) {
+    for (const key of ["GAME_VERSION", "PROJECT_ID", "INGEST_TOKEN"] as const) {
+      template = template.replaceAll("* @default __CLIP_" + key + "__", "* @default " + jsdocLine(values[key]));
+    }
+  }
+  for (const [key, value] of Object.entries(values)) {
+    const placeholder = "__CLIP_" + key + "__";
+    const encoded = JSON.stringify(value);
+    template = rpg
+      ? template.replaceAll(JSON.stringify(placeholder), encoded)
+      : template.replaceAll(placeholder, encoded.slice(1, -1));
+  }
+  return template;
+}
 
-  return rpgmakerTemplate
-    .replaceAll("* @default __CLIP_GAME_VERSION__", `* @default ${jsdocLine(version)}`)
-    .replaceAll("* @default __CLIP_PROJECT_ID__", `* @default ${jsdocLine(projectId)}`)
-    .replaceAll("* @default __CLIP_INGEST_TOKEN__", `* @default ${jsdocLine(ingestToken)}`)
-    .replaceAll('"__CLIP_PROJECT_ID__"', JSON.stringify(projectId))
-    .replaceAll('"__CLIP_INGEST_TOKEN__"', JSON.stringify(ingestToken))
-    .replaceAll('"__CLIP_PUBLIC_KEY__"', JSON.stringify(publicKey))
-    .replaceAll('"__CLIP_DSN__"', JSON.stringify(dsn))
-    .replaceAll('"__CLIP_ENDPOINT__"', JSON.stringify(endpoint))
-    .replaceAll('"__CLIP_ENVELOPE_ENDPOINT__"', JSON.stringify(envelopeEndpoint))
-    .replaceAll('"__CLIP_GAME_VERSION__"', JSON.stringify(version));
+export function renderRpgMakerPlugin(config: PluginEmbedConfig): string {
+  return renderPlugin(config, "rpgmaker");
 }
 
 export function renderTyranoConfig(config: PluginEmbedConfig): string {
-  const version = sanitizePluginGameVersion(config.gameVersion, "1.0.0");
-  const projectId = cleanSingleLine(config.projectId);
-  const ingestToken = cleanSingleLine(config.ingestToken);
-  const publicKey = cleanSingleLine(config.publicKey ?? "");
-  const dsn = cleanSingleLine(config.dsn ?? "");
-  const endpoint = cleanSingleLine(config.endpoint);
-  const envelopeEndpoint = cleanSingleLine(config.envelopeEndpoint ?? "");
-
-  return tyranoConfigTemplate
-    .replaceAll("__CLIP_PROJECT_ID__", jsStringContent(projectId))
-    .replaceAll("__CLIP_INGEST_TOKEN__", jsStringContent(ingestToken))
-    .replaceAll("__CLIP_PUBLIC_KEY__", jsStringContent(publicKey))
-    .replaceAll("__CLIP_DSN__", jsStringContent(dsn))
-    .replaceAll("__CLIP_ENDPOINT__", jsStringContent(endpoint))
-    .replaceAll("__CLIP_ENVELOPE_ENDPOINT__", jsStringContent(envelopeEndpoint))
-    .replaceAll("__CLIP_GAME_VERSION__", jsStringContent(version));
+  return renderPlugin(config, "tyrano");
 }
 
 export function buildTyranoArchive(config: PluginEmbedConfig): Uint8Array<ArrayBuffer> {

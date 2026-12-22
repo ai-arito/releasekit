@@ -1,122 +1,66 @@
+import "../../styles/landing.css";
 import { Heading } from "@astryxdesign/core/Heading";
-import { ArrowDown, ArrowRight, CheckCircle, Cube, Fingerprint, Question, ShieldCheck, UsersThree } from "@phosphor-icons/react";
+import { ArrowRight } from "@phosphor-icons/react";
 import { getService, pageTitle } from "@service-arito/brand";
 import { buttonClass, ServiceGlyph } from "@service-arito/ui";
-import { useCallback, useLayoutEffect, useState, type ReactNode } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { LANDING_SERVICES, LandingLayout, type LandingService } from "../../components/landing-layout";
-import { LandingFaq } from "../../components/landing-faq";
-import { LandingCallToAction, StoryPairBlock } from "../../components/landing-story-ui";
-import { ServiceStoryDemo } from "../../components/service-demos";
-import {
-  CREATOR_SERVICES,
-  ROOT_FAQ,
-  ROOT_FOUNDATION_STORIES,
-  serviceRegisterPath,
-  type FoundationStory,
-  type StoryStage,
-} from "../../lib/creator-stories";
+import { LandingLayout } from "../../components/landing-layout";
+import { LandingFaqList } from "../../components/landing-faq";
+import { LandingCallToAction } from "../../components/landing-story-ui";
+import { QrMatrix } from "../../components/service-demos";
+import { ROOT_FAQ } from "../../lib/creator-stories";
+import { STATUS_PAGE_URL } from "./legal-documents";
 
-const FOUNDATION_ICONS: Record<FoundationStory["id"], ReactNode> = {
-  "single-login": <Fingerprint size={20} aria-hidden="true" />,
-  "work-scope": <Cube size={20} aria-hidden="true" />,
-  "solo-to-circle": <UsersThree size={20} aria-hidden="true" />,
-  "role-permissions": <ShieldCheck size={20} aria-hidden="true" />,
-};
-
-function RootStoryChapter<S extends LandingService>({
-  service,
-  chapterIndex,
-}: {
-  service: S;
-  chapterIndex: number;
-}) {
-  const item = getService(service);
-  const domain = CREATOR_SERVICES[service];
-  const [activeStage, setActiveStage] = useState<StoryStage<S>>(domain.episodes[0].id);
-  const [pinned, setPinned] = useState(false);
-
-  const handleAutoAdvance = useCallback((next: StoryStage<S>) => {
-    setActiveStage(next);
-  }, []);
-
-  const handleSelectStage = useCallback((next: StoryStage<S>) => {
-    setPinned(true);
-    setActiveStage(next);
-  }, []);
-
-  const currentEpisode = domain.episodes.find((ep) => ep.id === activeStage) ?? domain.episodes[0];
-  const otherEpisodes = domain.episodes.filter((ep) => ep.id !== currentEpisode.id);
-
+function VillagePreview() {
+  const [accept, setAccept] = useState(true);
   return (
-    <article id={`story-${service}`} className="lp-chapter" aria-labelledby={`chapter-title-${service}`}>
-      <div className="lp-chapter__head">
-        <div className="lp-chapter__identity">
-          <span className="lp-episode__num">場面 {chapterIndex + 1}</span>
-          <span className="lp-eyebrow__tag">{domain.phaseLabel}</span>
-          <Heading level={3} id={`chapter-title-${service}`} className="lp-chapter__name">
-            <Link to={`/${service}`}>
-              <ServiceGlyph icon={item.icon} size={20} />
-              <span>{item.name}</span>
-            </Link>
-          </Heading>
-        </div>
-        <Link className="more-link" to={`/${service}`}>
-          {item.name}の活用ストーリー（全 3 話）
-          <ArrowRight size={14} aria-hidden="true" />
-        </Link>
-      </div>
-
-      <div className="lp-chapter__grid">
-        <div className="lp-chapter__story">
-          <StoryPairBlock
-            pain={currentEpisode.pain}
-            resolution={currentEpisode.resolution}
-            headingLevel={4}
-          />
-
-          <div className="lp-chapter__more">
-            <span className="lp-chapter__more-label">{item.name}で解決できるほかの課題</span>
-            <ul className="lp-chapter__more-list">
-              {otherEpisodes.map((ep) => (
-                <li key={ep.id}>
-                  <Link to={`/${service}#episode-${ep.id}`}>
-                    <span>{ep.pain.question}</span>
-                    <ArrowRight size={14} aria-hidden="true" />
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <div className="lp-chapter__cta">
-            <Link className={buttonClass({ variant: "secondary", size: "sm" })} to={serviceRegisterPath(service)}>
-              {item.name}を無料で試す
-            </Link>
-            <Link className={buttonClass({ variant: "ghost", size: "sm" })} to={`/${service}`}>
-              導入手順と詳細を見る
-              <ArrowRight size={14} aria-hidden="true" />
-            </Link>
+    <div className="lp-village">
+      <div className="lp-village__scene">
+        <svg viewBox="0 0 180 52" aria-hidden="true" shapeRendering="crispEdges">
+          <defs>
+            <path id="pine" d="M0 0h2v4h2v4h2v3H4v2h3v4h2v3H2v4H0v-4h-7v-3h2v-4h3v-2h-2V8h2V4h2Z" />
+            <g id="hut">
+              <path d="M0 12h3V9h3V6h3V3h3V0h4v3h3v3h3V2h3v7h1v3h3v3h-3v11H3V15H0Z"/>
+              <path fill="var(--surface-2)" d="M5 17h5v5H5zM19 17h5v5h-5zM13 19h3v7h-3zM12 10h4v3h-4zM3 14h23v1H3zM8 10h1v1H8zM19 10h1v1h-1z"/>
+            </g>
+          </defs>
+          <circle cx="111" cy="12" r="8"/>
+          <path opacity=".22" d="M0 20L20 6l19 14L61 4l40 26 35-17 15 9L180 2v50H0Z"/>
+          <path opacity=".4" d="M0 29L42 15l29 16 22-12 24 11 42-17 21 14v25H0Z"/>
+          {[4, 18, 30, 41, 64, 101, 137, 154, 172].map((x) => <use key={x} href="#pine" x={x} y={16 + x % 9} opacity=".6" />)}
+          <path fill="var(--surface-2)" d="M0 39h42v-3h48v4h42v-2h48v14H0Z"/>
+          <use href="#hut" x="45" y="16"/>
+          <use href="#hut" x="76" y="10"/>
+          <use href="#hut" x="107" y="17"/>
+          <use href="#pine" x="25" y="25"/>
+          <use href="#pine" x="148" y="26"/>
+          <use href="#pine" x="161" y="21"/>
+          <path d="M86 38h8v2h-8zm5 4h9v2h-9zm-6 5h10v2H85zM11 6h1v1h-1zm23 3h1v1h-1zm45-5h1v1h-1zm19 6h1v1h-1zm47-6h1v1h-1z"/>
+        </svg>
+        <div className="lp-dialog">
+          <strong>村長「峠を越えていくのかい？」</strong>
+          <div>
+            {[true, false].map((choice) => (
+              <button key={String(choice)} type="button" aria-pressed={choice === accept} onClick={() => setAccept(choice)}>
+                {choice ? "はい" : "いいえ"}
+              </button>
+            ))}
           </div>
         </div>
-
-        <div className="lp-chapter__visual">
-          <ServiceStoryDemo
-            service={service}
-            activeStage={activeStage}
-            pinned={pinned}
-            onAutoAdvance={handleAutoAdvance}
-            onSelectStage={handleSelectStage}
-          />
-        </div>
       </div>
-    </article>
+      <div className="lp-record" aria-live="polite">
+        <div><ServiceGlyph icon={getService("clip").icon} size={18} />エラー監視のデモ</div>
+        <strong>{accept ? "雪原の村　イベント #12" : "雪原の村　イベント #18"}</strong>
+        <span>{accept ? "村長と会話 → はい → 峠の地図の画像が見つかりません" : "村長と会話 → いいえ → 宿屋の画像が見つかりません"}</span>
+      </div>
+    </div>
   );
 }
 
 export function LandingPage() {
   useLayoutEffect(() => {
-    document.title = pageTitle("account", "ゲーム公開後の運用をノーコードで解決");
+    document.title = pageTitle("account", "ゲームのエラー監視と公開後の運用");
     return () => {
       document.title = pageTitle("account");
     };
@@ -124,110 +68,112 @@ export function LandingPage() {
 
   return (
     <LandingLayout showServiceStrip>
-      <section className="lp-hero" aria-labelledby="lp-title">
-        <div className="lp-eyebrow">
-          <span className="lp-eyebrow__tag">個人・少人数のゲーム制作向け</span>
-          <span className="lp-eyebrow__tag">全機能無料・コード不要</span>
+      <section className="lp-hero lp-hero--split lp-cover" aria-labelledby="lp-title">
+        <div className="lp-hero__copy">
+          <Heading level={1} id="lp-title">
+            ゲームが止まる<br />直前の操作を記録。
+          </Heading>
+          <p className="lp-hero__lead">
+            「村長に話しかけたら動かない」。プレイヤーが選んだ答えと、エラーが起きた場所が手元に届きます。
+          </p>
+          <div className="lp-actions">
+            <Link className={buttonClass({ variant: "primary", size: "lg" })} to="/register">
+              無料で始める <ArrowRight size={18} aria-hidden="true" />
+            </Link>
+            <Link className={buttonClass({ variant: "ghost", size: "lg" })} to="/login">ログイン</Link>
+          </div>
+          <small>全機能無料。作品やメンバーが増えても料金はかかりません。</small>
         </div>
-        <Heading level={1} id="lp-title">
-          ゲームを出したあとの「困った」を、
-          <br />
-          <span>作り直さずに解決する。</span>
+        <VillagePreview />
+      </section>
+
+      <section className="lp-section" aria-labelledby="lp-errors">
+        <Heading level={2} id="lp-errors" className="lp-section__title">
+          エラーの発生場所と直前30件の操作記録
         </Heading>
-        <p className="lp-hero__lead">
-          刷り終えた QR コードの飛び先変更、再ビルドなしのゲーム内セール告知、1 回書くだけの更新履歴ページ、発生場所つきのエラー自動収集まで。公開後の運用課題を 1 つのアカウントでまとめて解決できます。
-        </p>
-        <div className="lp-actions">
-          <Link className={buttonClass({ variant: "primary", size: "lg" })} to="/register">
-            無料で始める
-            <ArrowRight size={18} aria-hidden="true" />
-          </Link>
-          <Link className={buttonClass({ variant: "secondary", size: "lg" })} to="/login">
-            ログイン
-          </Link>
+        <div className="lp-report">
+          <div className="lp-report__bar">
+            <strong><ServiceGlyph icon={getService("clip").icon} size={18} /> エラー監視</strong>
+            <span>レポート例</span>
+          </div>
+          <div className="lp-report__body">
+            <div>
+              <p>RPGツクール MZ</p>
+              <Heading level={3}>雪原の村 · イベント #12</Heading>
+              <p>峠の地図の画像が読み込めず、会話の途中で停止しました</p>
+              <p>プレイヤーのパソコン名や個人情報は、送信前に自動で伏せられます</p>
+            </div>
+            <div>
+              <p>直前の操作（抜粋）</p>
+              <ol start={28}>
+                <li>村長と会話</li>
+                <li>「はい」を選択</li>
+                <li>峠の地図の画像が見つかりません</li>
+              </ol>
+              <strong>同じエラーを集約　10回 · 8端末</strong>
+            </div>
+          </div>
+          <div className="lp-report__bar">
+            <span>ティラノビルダー・ティラノスクリプト</span>
+            <strong>第3章・氷の分岐シーンで停止</strong>
+          </div>
         </div>
-
-        <nav className="lp-jump" aria-label="いま困っている課題から探す">
-          <p className="lp-jump__label">いま、これを課題に感じてない？</p>
-          <ul className="lp-jump__list">
-            {LANDING_SERVICES.map((id) => {
-              const item = getService(id);
-              const domain = CREATOR_SERVICES[id];
-              return (
-                <li key={id}>
-                  <a href={`#story-${id}`} className="lp-jump__card">
-                    <span className="lp-jump__pain">
-                      <Question size={14} weight="bold" aria-hidden="true" />
-                      <span>{domain.rootJumpLabel}</span>
-                    </span>
-                    <span className="lp-jump__solve">
-                      <ServiceGlyph icon={item.icon} size={15} />
-                      <span>{item.name}で解決できるよ！</span>
-                      <ArrowDown size={14} aria-hidden="true" />
-                    </span>
-                  </a>
-                </li>
-              );
-            })}
-          </ul>
-        </nav>
+        <Link className="more-link" to="/clip">エラー監視の詳細 <ArrowRight /></Link>
       </section>
 
-      <section className="lp-section" aria-labelledby="lp-stories">
-        <div className="lp-section__header">
-          <Heading level={2} id="lp-stories" className="lp-section__title">
-            作品を出したあと、こんな課題を感じていませんか？
-          </Heading>
-          <p className="lp-section__lead">
-            告知・セール・アップデート・不具合対応の 4 つの場面ごとに、ゲームの作り直しや手作業を減らす仕組みを用意しています。
-          </p>
-        </div>
-
-        <div className="lp-chapters">
-          {LANDING_SERVICES.map((id, chapterIndex) => (
-            <RootStoryChapter key={id} service={id} chapterIndex={chapterIndex} />
-          ))}
-        </div>
-      </section>
-
-      <section className="lp-section" aria-labelledby="lp-foundation">
-        <div className="lp-section__header">
-          <Heading level={2} id="lp-foundation" className="lp-section__title">
-            複数作品の管理やサークル制作の「困った」もまとめて解決
-          </Heading>
-          <p className="lp-section__lead">
-            必要な 1 ツールから始めて、作品やメンバーが増えても同じ管理画面のまま広げていけます。
-          </p>
-        </div>
-        <ul className="lp-foundation-grid">
-          {ROOT_FOUNDATION_STORIES.map((story) => (
-            <li key={story.id} className="lp-foundation-card">
-              <div className="lp-foundation-card__pain">
-                <span className="lp-kicker lp-kicker--pain">
-                  <Question size={14} weight="bold" aria-hidden="true" />
-                  これを課題に感じてない？
-                </span>
-                <p>{story.pain}</p>
+      <section className="lp-section" aria-labelledby="lp-tools">
+        <Heading level={2} id="lp-tools" className="lp-section__title">同じアカウントで、告知から共同運営まで</Heading>
+        <div className="lp-bento">
+          <article className="lp-bento__wide">
+            <Heading level={3}>印刷済みの QR の行き先を通常5分以内に変更</Heading>
+            <div className="lp-swap">
+              <QrMatrix />
+              <div>
+                <s>teaser.example.com/hoshi</s>
+                <strong>→ shop.example.com/hoshi</strong>
+                <p>印刷用 QR コードをそのまま保存</p>
               </div>
-              <div className="lp-foundation-card__solve">
-                <span className="lp-icon lp-icon--quiet">{FOUNDATION_ICONS[story.id]}</span>
-                <div>
-                  <span className="lp-kicker lp-kicker--solve">
-                    <CheckCircle size={14} weight="bold" aria-hidden="true" />
-                    これで解決できるよ！
-                  </span>
-                  <Heading level={3}>{story.resolutionTitle}</Heading>
-                  <p>{story.resolutionDetail}</p>
-                </div>
-              </div>
-            </li>
-          ))}
-        </ul>
+            </div>
+            <Link className="more-link" to="/li1">リンクの詳細 <ArrowRight /></Link>
+          </article>
+          <article>
+            <Heading level={3}>ゲーム本体を出し直さずに告知を切り替え</Heading>
+            <div>
+              <p>配信予約　12/20 〜 12/31</p>
+              <strong>日本語　冬のセール</strong>
+              <p>英語　Winter Sale</p>
+            </div>
+            <Link className="more-link" to="/banner">バナーの詳細 <ArrowRight /></Link>
+          </article>
+          <article>
+            <Heading level={3}>1つの URL で最大20言語の更新履歴を公開</Heading>
+            <div>
+              <strong>v1.2.1　公開中</strong>
+              <p>峠の地図を開くと止まる不具合を修正</p>
+              <p>v1.2.2　12/21 公開予約</p>
+            </div>
+            <Link className="more-link" to="/logset">更新履歴の詳細 <ArrowRight /></Link>
+          </article>
+          <article className="lp-bento__wide">
+            <Heading level={3}>作品ごとに編集権限を分けて共同運営</Heading>
+            <p>1回のログインで全ツールを利用。個人で始めて、後からサークルにメンバーを招待できます。</p>
+            <strong>担当作品ごとに、役割に応じた操作を許可</strong>
+          </article>
+        </div>
       </section>
 
-      <LandingFaq items={ROOT_FAQ} />
+      <section className="lp-section" aria-labelledby="lp-free">
+        <Heading level={2} id="lp-free" className="lp-section__title">全機能を無料で使える理由</Heading>
+        <div>
+          <p>シンプルな仕組みで維持費を抑えているため、作品数やメンバー数にかかわらず全機能を無料で使えます。</p>
+          <div className="lp-actions">
+            <a className="link" href={STATUS_PAGE_URL}>稼働状況</a>
+          </div>
+        </div>
+        <LandingFaqList items={ROOT_FAQ} />
+      </section>
 
-      <LandingCallToAction title="まずは今困っている 1 つの課題から、無料で解決してみませんか。" />
+      <LandingCallToAction title="最初の作品を登録する" />
     </LandingLayout>
   );
 }

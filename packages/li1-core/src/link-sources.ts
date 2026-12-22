@@ -1,4 +1,4 @@
-import type { IssuedServiceLink, LinkSourceBackfillRecord, LinkSourceBackfillRequest, LinkSourceBackfillResponse, ServiceLinkIssueRequest } from "@service-arito/brand/contracts";
+import type { IssuedServiceLink, ServiceLinkIssueRequest } from "@service-arito/brand/contracts";
 import { now, randomToken } from "./crypto";
 import { Li1ApiError } from "./http";
 import { linkCacheTag, queuePurge } from "./link-cache";
@@ -112,69 +112,4 @@ export async function issueServiceLink(
     }
   }
   throw new Li1ApiError(503, "SERVICE_UNAVAILABLE", "固定URLを発行できませんでした。");
-}
-
-type Plan = { code: string; circle_id: string; work_id: string | null; before_source: SourceRow["source"]; before_work_id: string | null; applied_at: number | null };
-const sameEvidence = (plan: Plan, record: LinkSourceBackfillRecord) => plan.code === record.code && plan.circle_id === record.circleId && plan.work_id === record.workId;
-
-export async function backfillLinkSources(db: D1Database, input: LinkSourceBackfillRequest): Promise<LinkSourceBackfillResponse> {
-  const conflicts = new Map<string, "source" | "work" | "missing">();
-  const byCode = new Map<string, LinkSourceBackfillRecord>();
-  const byEvidence = new Map<string, LinkSourceBackfillRecord>();
-  for (const record of input.records) {
-    const previous = byCode.get(record.code);
-    if (previous && previous.source !== record.source) conflicts.set(record.code, "source");
-    else if (previous && (previous.circleId !== record.circleId || previous.workId !== record.workId)) conflicts.set(record.code, "work");
-    byCode.set(record.code, record);
-    const key = `${record.source}:${record.evidenceId}`;
-    const same = byEvidence.get(key);
-    if (same && (same.code !== record.code || same.circleId !== record.circleId || same.workId !== record.workId)) {
-      conflicts.set(same.code, "source"); conflicts.set(record.code, "source");
-    }
-    byEvidence.set(key, record);
-  }
-  let matched = 0, updated = 0, unchanged = 0;
-  const pending: { record: LinkSourceBackfillRecord; row: SourceRow; plan: Plan | null }[] = [];
-  for (const record of byEvidence.values()) {
-    if (conflicts.has(record.code)) continue;
-    const row = await db.prepare("SELECT id, code, circle_id, work_id, source, destination_url FROM links WHERE code = ?").bind(record.code).first<SourceRow>();
-    if (!row) { conflicts.set(record.code, "missing"); continue; }
-    if (row.circle_id !== record.circleId || (row.work_id !== null && row.work_id !== record.workId)) { conflicts.set(record.code, "work"); continue; }
-    if (row.source !== "manual" && row.source !== record.source) { conflicts.set(record.code, "source"); continue; }
-    const codeEvidence = await db.prepare("SELECT source, circle_id, work_id FROM link_source_backfills WHERE code = ?")
-      .bind(record.code).all<{ source: string; circle_id: string; work_id: string | null }>();
-    if (codeEvidence.results.some(evidence => evidence.source !== record.source)) { conflicts.set(record.code, "source"); continue; }
-    if (codeEvidence.results.some(evidence => evidence.circle_id !== record.circleId || evidence.work_id !== record.workId)) { conflicts.set(record.code, "work"); continue; }
-    const previousEvidence = await db.prepare("SELECT code, circle_id, work_id, before_source, before_work_id, applied_at FROM link_source_backfills WHERE source = ? AND evidence_id = ?")
-      .bind(record.source, record.evidenceId).all<Plan>();
-    if (previousEvidence.results.some(plan => !sameEvidence(plan, record))) { conflicts.set(record.code, "source"); continue; }
-    const plan = await db.prepare(`SELECT code, circle_id, work_id, before_source, before_work_id, applied_at FROM link_source_backfills
-      WHERE migration_id = ? AND source = ? AND evidence_id = ?`).bind(input.migrationId, record.source, record.evidenceId).first<Plan>();
-    if (!input.dryRun && !plan) throw new Li1ApiError(409, "SOURCE_CONFLICT", "同じ移行IDと証拠でdry-runを実行してください。");
-    if (plan && !sameEvidence(plan, record)) { conflicts.set(record.code, "source"); continue; }
-    pending.push({ record, row, plan });
-  }
-  for (const { record, row, plan } of pending) {
-    matched++;
-    if (input.dryRun) {
-      await db.prepare(`INSERT INTO link_source_backfills (migration_id, source, evidence_id, code, circle_id, work_id, before_source, before_work_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (migration_id, source, evidence_id) DO NOTHING`)
-        .bind(input.migrationId, record.source, record.evidenceId, record.code, record.circleId, record.workId, row.source, row.work_id).run();
-      if (row.source === record.source && row.work_id === record.workId) unchanged++;
-      continue;
-    }
-    if (plan!.applied_at !== null || (row.source === record.source && row.work_id === record.workId)) { unchanged++; continue; }
-    if (row.source !== plan!.before_source || row.work_id !== plan!.before_work_id) { conflicts.set(record.code, "work"); continue; }
-    const nextWork = row.work_id ?? record.workId;
-    const [change] = await db.batch([
-      db.prepare(`UPDATE links SET source = ?1, work_id = ?2 WHERE code = ?3 AND circle_id = ?4 AND source = ?5 AND work_id IS ?6`)
-        .bind(record.source, nextWork, record.code, record.circleId, plan!.before_source, plan!.before_work_id),
-      db.prepare(`UPDATE link_source_backfills SET applied_at = ?1 WHERE migration_id = ?2 AND source = ?3 AND evidence_id = ?4
-        AND EXISTS (SELECT 1 FROM links WHERE code = ?5 AND circle_id = ?6 AND source = ?3 AND work_id IS ?7)`)
-        .bind(now(), input.migrationId, record.source, record.evidenceId, record.code, record.circleId, nextWork),
-    ]);
-    if (change?.meta.changes === 1) updated++;
-    else conflicts.set(record.code, "source");
-  }
-  return { matched, updated, unchanged, conflicts: [...conflicts].map(([code, reason]) => ({ code, reason })) };
 }

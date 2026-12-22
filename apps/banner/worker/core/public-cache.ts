@@ -1,4 +1,4 @@
-import { normalizeLocale } from "./banners";
+import { normalizeLocale } from "@service-arito/banner-core/worker";
 
 const PUBLIC_WORK_BANNERS_PATH = /^\/public\/v1\/works\/([^/]+)\/banners\.json$/u;
 const PUBLIC_MEDIA_PATH = /^\/public\/v2\/media\/([^/]+)\/([^/]+)$/u;

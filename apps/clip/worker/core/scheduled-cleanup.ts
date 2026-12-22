@@ -1,17 +1,18 @@
-import type { EngineContext, EngineId } from "../../shared/clip-sentry";
-import type { Bindings } from "../types";
 import {
   D1_PHYSICAL_STORAGE_LIMIT_BYTES,
+  collectEventR2DeletionEntries,
   enqueueR2DeletionStatements,
+  now,
   releaseR2Bytes,
   setD1StorageThrottled,
+  symbolicateEventWithContainer,
+  type BudgetR2Bucket,
+  type SymbolicatorEnv,
   utcDayKey,
   utcMonthKey,
-  type BudgetR2Bucket,
-} from "./budget-governor";
-import { now } from "./crypto";
-import { collectEventR2DeletionEntries } from "./sentry-store";
-import { symbolicateEventWithContainer, type SymbolicatorEnv } from "./symbolicator";
+} from "@service-arito/clip-core/worker";
+import type { EngineContext, EngineId } from "../../shared/clip-sentry";
+import type { Bindings } from "../types";
 
 const ONE_MINUTE_MS = 60_000;
 const ONE_DAY_MS = 86_400_000;
@@ -125,6 +126,14 @@ export async function drainR2DeletionQueue(
   return { deletedCount };
 }
 
+type EventStorage = {
+  r2_event_key: string | null;
+  r2_minidump_key: string | null;
+  r2_event_bytes: number | null;
+  r2_minidump_bytes: number | null;
+  attachments_json: string | null;
+};
+
 async function pruneIssuesByStatusAndCutoff(
   db: D1Database,
   statuses: readonly ("open" | "resolved" | "ignored")[],
@@ -151,13 +160,7 @@ async function pruneIssuesByStatusAndCutoff(
       `SELECT r2_event_key, r2_minidump_key, r2_event_bytes, r2_minidump_bytes, attachments_json
        FROM error_events
        WHERE issue_id IN (${placeholders})`,
-    ).bind(...chunkIds).all<{
-      r2_event_key: string | null;
-      r2_minidump_key: string | null;
-      r2_event_bytes: number | null;
-      r2_minidump_bytes: number | null;
-      attachments_json: string | null;
-    }>()).results;
+    ).bind(...chunkIds).all<EventStorage>()).results;
 
     const cleanupStmts: D1PreparedStatement[] = [
       ...enqueueR2DeletionStatements(db, collectEventR2DeletionEntries(eventRows), nowMs),
@@ -165,6 +168,7 @@ async function pruneIssuesByStatusAndCutoff(
       db.prepare(`DELETE FROM error_issue_reporters WHERE issue_id IN (${placeholders})`).bind(...chunkIds),
       db.prepare(`DELETE FROM issue_hourly_buckets WHERE issue_id IN (${placeholders})`).bind(...chunkIds),
       db.prepare(`DELETE FROM error_events WHERE issue_id IN (${placeholders})`).bind(...chunkIds),
+      db.prepare(`DELETE FROM issue_fingerprint_aliases WHERE target_issue_id IN (${placeholders})`).bind(...chunkIds),
       db.prepare(`DELETE FROM error_issues WHERE id IN (${placeholders})`).bind(...chunkIds),
     ];
     await runBatchChunked(db, cleanupStmts);
@@ -336,6 +340,15 @@ export async function retryPendingStagedMinidumps(
   return { attemptedCount, resolvedCount };
 }
 
+async function cleanupStep<T>(step: string, run: () => Promise<T>): Promise<T | null> {
+  try {
+    return await run();
+  } catch (error) {
+    logCleanupError(step, error);
+    return null;
+  }
+}
+
 export async function runScheduledCleanup(
   env: ScheduledCleanupEnv,
   scheduledTimeMs = now(),
@@ -343,18 +356,11 @@ export async function runScheduledCleanup(
   const nowMs = now();
   const nowMinute = Math.floor(nowMs / ONE_MINUTE_MS);
 
-  try {
-    await drainR2DeletionQueue(env, R2_DRAIN_LIMIT);
-  } catch (err) {
-    logCleanupError("drain_r2_deletion_queue", err);
-  }
+  await cleanupStep("drain_r2_deletion_queue", () => drainR2DeletionQueue(env, R2_DRAIN_LIMIT));
 
-  let ingestRawCleanup: Awaited<ReturnType<typeof pruneExpiredIngestRawObjects>> | null = null;
-  try {
-    ingestRawCleanup = await pruneExpiredIngestRawObjects(env, nowMs);
-  } catch (err) {
-    logCleanupError("prune_expired_ingest_raw", err);
-  }
+  const ingestRawCleanup = await cleanupStep("prune_expired_ingest_raw",
+    () => pruneExpiredIngestRawObjects(env, nowMs),
+  );
 
   // 1. Expired sessions & SSO flows & short-lived spike windows & old hourly buckets
   const thirtyDaysCutoff = nowMs - 30 * ONE_DAY_MS;
@@ -363,39 +369,35 @@ export async function runScheduledCleanup(
   const dayBudgetCutoff = utcDayKey(nowMs - 35 * ONE_DAY_MS);
   const monthBudgetCutoff = utcMonthKey(nowMs - 400 * ONE_DAY_MS);
 
-  try {
-    await env.DB.batch([
-      env.DB.prepare(
-        "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE expires_at <= ? LIMIT 1000)",
-      ).bind(nowMs),
-      env.DB.prepare(
-        "DELETE FROM sso_flows WHERE state_hash IN (SELECT state_hash FROM sso_flows WHERE expires_at <= ? LIMIT 1000)",
-      ).bind(nowMs),
-      env.DB.prepare(
-        "DELETE FROM issue_spike_windows WHERE rowid IN (SELECT rowid FROM issue_spike_windows WHERE window_minute < ? LIMIT 2000)",
-      ).bind(nowMinute - 10),
-      env.DB.prepare(
-        "DELETE FROM issue_hourly_buckets WHERE rowid IN (SELECT rowid FROM issue_hourly_buckets WHERE bucket_hour < ? LIMIT 2000)",
-      ).bind(thirtyDaysCutoff),
-      env.DB.prepare(
-        "DELETE FROM releases WHERE id IN (SELECT id FROM releases WHERE last_seen_at < ? LIMIT 500)",
-      ).bind(oneEightyDaysCutoff),
-      env.DB.prepare(
-        "DELETE FROM feedback_reports WHERE id IN (SELECT id FROM feedback_reports WHERE received_at < ? LIMIT 500)",
-      ).bind(oneEightyDaysCutoff),
-      env.DB.prepare(
-        "DELETE FROM session_dedup WHERE (project_id, sid_hash, status) IN (SELECT project_id, sid_hash, status FROM session_dedup WHERE expires_at <= ? LIMIT 2000)",
-      ).bind(nowMs),
-      env.DB.prepare(
-        "DELETE FROM resource_daily_budgets WHERE day <> 'global' AND day < ?",
-      ).bind(dayBudgetCutoff),
-      env.DB.prepare(
-        "DELETE FROM resource_monthly_budgets WHERE month < ?",
-      ).bind(monthBudgetCutoff),
-    ]);
-  } catch (err) {
-    logCleanupError("prune_ephemeral_tables", err);
-  }
+  await cleanupStep("prune_ephemeral_tables", () => env.DB.batch([
+    env.DB.prepare(
+      "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE expires_at <= ? LIMIT 1000)",
+    ).bind(nowMs),
+    env.DB.prepare(
+      "DELETE FROM sso_flows WHERE state_hash IN (SELECT state_hash FROM sso_flows WHERE expires_at <= ? LIMIT 1000)",
+    ).bind(nowMs),
+    env.DB.prepare(
+      "DELETE FROM issue_spike_windows WHERE rowid IN (SELECT rowid FROM issue_spike_windows WHERE window_minute < ? LIMIT 2000)",
+    ).bind(nowMinute - 10),
+    env.DB.prepare(
+      "DELETE FROM issue_hourly_buckets WHERE rowid IN (SELECT rowid FROM issue_hourly_buckets WHERE bucket_hour < ? LIMIT 2000)",
+    ).bind(thirtyDaysCutoff),
+    env.DB.prepare(
+      "DELETE FROM releases WHERE id IN (SELECT id FROM releases WHERE last_seen_at < ? LIMIT 500)",
+    ).bind(oneEightyDaysCutoff),
+    env.DB.prepare(
+      "DELETE FROM feedback_reports WHERE id IN (SELECT id FROM feedback_reports WHERE received_at < ? LIMIT 500)",
+    ).bind(oneEightyDaysCutoff),
+    env.DB.prepare(
+      "DELETE FROM session_dedup WHERE (project_id, sid_hash, status) IN (SELECT project_id, sid_hash, status FROM session_dedup WHERE expires_at <= ? LIMIT 2000)",
+    ).bind(nowMs),
+    env.DB.prepare(
+      "DELETE FROM resource_daily_budgets WHERE day <> 'global' AND day < ?",
+    ).bind(dayBudgetCutoff),
+    env.DB.prepare(
+      "DELETE FROM resource_monthly_budgets WHERE month < ?",
+    ).bind(monthBudgetCutoff),
+  ]));
 
   // 2. Orphan symbol upload chunks (>24h)
   try {
@@ -436,14 +438,7 @@ export async function runScheduledCleanup(
        WHERE received_at < ?
        ORDER BY received_at ASC
        LIMIT 500`,
-    ).bind(ninetyDaysCutoff).all<{
-      id: string;
-      r2_event_key: string | null;
-      r2_minidump_key: string | null;
-      r2_event_bytes: number | null;
-      r2_minidump_bytes: number | null;
-      attachments_json: string | null;
-    }>()).results;
+    ).bind(ninetyDaysCutoff).all<EventStorage & { id: string }>()).results;
 
     if (oldEvents.length > 0) {
       const enqueueStmts = enqueueR2DeletionStatements(env.DB, collectEventR2DeletionEntries(oldEvents), nowMs);
@@ -461,23 +456,17 @@ export async function runScheduledCleanup(
   }
 
   // 4. Old resolved/ignored error_issues (>90d) and stale open issues (>180d) — enqueue R2 keys BEFORE deleting rows
-  try {
-    await pruneIssuesByStatusAndCutoff(env.DB, ["resolved", "ignored"], ninetyDaysCutoff, 200, nowMs);
-  } catch (err) {
-    logCleanupError("prune_old_resolved_issues", err);
-  }
+  await cleanupStep("prune_old_resolved_issues",
+    () => pruneIssuesByStatusAndCutoff(env.DB, ["resolved", "ignored"], ninetyDaysCutoff, 200, nowMs),
+  );
 
-  try {
-    await pruneIssuesByStatusAndCutoff(
+  await cleanupStep("prune_stale_open_issues", () => pruneIssuesByStatusAndCutoff(
       env.DB,
       ["open"],
       oneEightyDaysCutoff,
       STALE_OPEN_ISSUE_PRUNE_LIMIT,
       nowMs,
-    );
-  } catch (err) {
-    logCleanupError("prune_stale_open_issues", err);
-  }
+    ));
 
   // 5. Hourly checks (minute < 15): reconcile symbol storage bytes + D1 physical size guard (2.1 GB)
   const utcMinutes = new Date(scheduledTimeMs).getUTCMinutes();
@@ -528,9 +517,7 @@ export async function runScheduledCleanup(
   }
 
   // 6. Retry up to 2 staged pending minidumps (older than 2m, within 14d retention)
-  try {
-    await retryPendingStagedMinidumps(env, nowMs, PENDING_MINIDUMP_RETRY_LIMIT);
-  } catch (err) {
-    logCleanupError("retry_pending_minidumps", err);
-  }
+  await cleanupStep("retry_pending_minidumps",
+    () => retryPendingStagedMinidumps(env, nowMs, PENDING_MINIDUMP_RETRY_LIMIT),
+  );
 }

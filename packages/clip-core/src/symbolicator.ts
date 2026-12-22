@@ -1,3 +1,4 @@
+import { fingerprintOwnerCondition } from "./issue-fingerprint";
 import {
   MAX_EVENTS_PER_ISSUE,
   buildCulprit,
@@ -509,43 +510,34 @@ export async function symbolicateEventWithContainer(
     }
   };
 
+  const unresolved = (
+    symbolicationStatus: "pending" | "failed",
+    attempted: boolean,
+    minidumpPurged = false,
+  ): SymbolicationOutcome => ({
+    attempted,
+    resolvedIssueId: target.issueId,
+    mergedIntoExisting: false,
+    symbolicationStatus,
+    missingDebugIds: [],
+    frames: [],
+    crashCategory: target.hasMinidump ? "native_crash" : "managed_error",
+    engine: target.engine,
+    errorName: target.errorName,
+    message: target.message,
+    culprit: "",
+    il2cppMappedCount: 0,
+    minidumpPurged,
+  });
+
   if (!canInvokeSymbolicator(env)) {
-    const purged = await purgeMinidumpIfNeeded();
-    return {
-      attempted: false,
-      resolvedIssueId: target.issueId,
-      mergedIntoExisting: false,
-      symbolicationStatus: "pending",
-      missingDebugIds: [],
-      frames: [],
-      crashCategory: target.hasMinidump ? "native_crash" : "managed_error",
-      engine: target.engine,
-      errorName: target.errorName,
-      message: target.message,
-      culprit: "",
-      il2cppMappedCount: 0,
-      minidumpPurged: purged,
-    };
+    return unresolved("pending", false, await purgeMinidumpIfNeeded());
   }
 
   const budgetAllowed = await reserveContainerBudget(env, scope.projectId, 60);
   if (!budgetAllowed) {
     await stageMinidumpForRetry();
-    return {
-      attempted: false,
-      resolvedIssueId: target.issueId,
-      mergedIntoExisting: false,
-      symbolicationStatus: "pending",
-      missingDebugIds: [],
-      frames: [],
-      crashCategory: target.hasMinidump ? "native_crash" : "managed_error",
-      engine: target.engine,
-      errorName: target.errorName,
-      message: target.message,
-      culprit: "",
-      il2cppMappedCount: 0,
-      minidumpPurged: false,
-    };
+    return unresolved("pending", false);
   }
 
   if (!minidumpBytes && currentR2MinidumpKey && env.CLIP_INGEST_RAW) {
@@ -559,7 +551,25 @@ export async function symbolicateEventWithContainer(
   let shouldPurgeAfter = false;
   try {
     const sources = await buildSymbolicatorSources(env, scope.projectId, usePublicSymbols);
-    let rawResponse: RawSymbolicatorResponse | null = null;
+    const options = { dif_candidates: false };
+    const request = async (path: "/minidump" | "/symbolicate", init: RequestInit) => {
+      let res: Response | null;
+      try {
+        res = await fetchSymbolicator(env, `${path}?timeout=30&scope=${encodeURIComponent(scope.projectId)}`, init);
+      } catch (err) {
+        throw new TransientSymbolicatorError(err instanceof Error ? err.message : String(err));
+      }
+      if (!res || res.status >= 500 || res.status === 429) {
+        throw new TransientSymbolicatorError(`Symbolicator ${path} unavailable (${res?.status ?? "no-response"})`);
+      }
+      if (!res.ok) {
+        const excerpt = await readSymbolicatorErrorExcerpt(res);
+        throw new Error(`Symbolicator ${path} failed (${res.status})` + (excerpt ? `: ${excerpt}` : ""));
+      }
+      return pollIfPending(env, await res.json() as RawSymbolicatorResponse);
+    };
+
+    let rawResponse: RawSymbolicatorResponse | null;
     const usedMinidump = Boolean(minidumpBytes && minidumpBytes.byteLength > 0);
 
     if (usedMinidump && minidumpBytes) {
@@ -570,25 +580,8 @@ export async function symbolicateEventWithContainer(
         "crash.dmp",
       );
       form.append("sources", JSON.stringify(sources));
-      form.append("options", JSON.stringify({ dif_candidates: false }));
-      let res: Response | null;
-      try {
-        res = await fetchSymbolicator(
-          env,
-          `/minidump?timeout=30&scope=${encodeURIComponent(scope.projectId)}`,
-          { method: "POST", body: form },
-        );
-      } catch (fetchErr) {
-        throw new TransientSymbolicatorError(fetchErr instanceof Error ? fetchErr.message : String(fetchErr));
-      }
-      if (!res || res.status >= 500 || res.status === 429) {
-        throw new TransientSymbolicatorError(`Symbolicator /minidump unavailable (${res?.status ?? "no-response"})`);
-      }
-      if (!res.ok) {
-        const excerpt = await readSymbolicatorErrorExcerpt(res);
-        throw new Error(excerpt ? `Symbolicator /minidump failed (${res.status}): ${excerpt}` : `Symbolicator /minidump failed (${res.status})`);
-      }
-      rawResponse = await pollIfPending(env, (await res.json()) as RawSymbolicatorResponse);
+      form.append("options", JSON.stringify(options));
+      rawResponse = await request("/minidump", { method: "POST", body: form });
     } else {
       const existingFull = target.existingFullEvent ?? await loadFullEvent(env.CLIP_EVENTS, target.r2EventKey);
       const rawImages = existingFull?.debugMeta?.images ?? existingFull?.modules?.map((m) => ({
@@ -625,33 +618,11 @@ export async function symbolicateEventWithContainer(
           .filter((frame): frame is NonNullable<typeof frame> => frame !== null),
       })).filter((st) => st.frames.length > 0);
 
-      let res: Response | null;
-      try {
-        res = await fetchSymbolicator(
-          env,
-          `/symbolicate?timeout=30&scope=${encodeURIComponent(scope.projectId)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sources,
-              modules: rawImages,
-              stacktraces,
-              options: { dif_candidates: false },
-            }),
-          },
-        );
-      } catch (fetchErr) {
-        throw new TransientSymbolicatorError(fetchErr instanceof Error ? fetchErr.message : String(fetchErr));
-      }
-      if (!res || res.status >= 500 || res.status === 429) {
-        throw new TransientSymbolicatorError(`Symbolicator /symbolicate unavailable (${res?.status ?? "no-response"})`);
-      }
-      if (!res.ok) {
-        const excerpt = await readSymbolicatorErrorExcerpt(res);
-        throw new Error(excerpt ? `Symbolicator /symbolicate failed (${res.status}): ${excerpt}` : `Symbolicator /symbolicate failed (${res.status})`);
-      }
-      rawResponse = await pollIfPending(env, (await res.json()) as RawSymbolicatorResponse);
+      rawResponse = await request("/symbolicate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sources, modules: rawImages, stacktraces, options }),
+      });
     }
 
     if (rawResponse?.status === "pending") {
@@ -671,21 +642,7 @@ export async function symbolicateEventWithContainer(
       }));
       shouldPurgeAfter = true;
       await markSymbolicationFailed(env.DB, target.issueId, target.eventId);
-      outcome = {
-        attempted: true,
-        resolvedIssueId: target.issueId,
-        mergedIntoExisting: false,
-        symbolicationStatus: "failed",
-        missingDebugIds: [],
-        frames: [],
-        crashCategory: target.hasMinidump ? "native_crash" : "managed_error",
-        engine: target.engine,
-        errorName: target.errorName,
-        message: target.message,
-        culprit: "",
-        il2cppMappedCount: 0,
-        minidumpPurged: false,
-      };
+      outcome = unresolved("failed", true);
     } else {
       shouldPurgeAfter = true;
       const il2cppMap = await loadProjectIl2CppMap(env, scope.projectId, target.gameVersion);
@@ -877,8 +834,8 @@ export async function symbolicateEventWithContainer(
         env.DB.prepare(
           `SELECT id, status, resolved_at, resolved_in_release, latest_version, first_version,
                   last_seen_at, first_seen_at, ai_summary_source, occurrence_count
-           FROM error_issues
-           WHERE project_id = ? AND fingerprint = ? AND id <> ?`,
+           FROM error_issues i
+           WHERE ${fingerprintOwnerCondition} AND i.id <> ?3`,
         ).bind(scope.projectId, newFingerprint, target.issueId).first<FpOwnerRow>();
 
       let resolvedIssueId = target.issueId;
@@ -886,6 +843,91 @@ export async function symbolicateEventWithContainer(
       let mergedTargetAiDone = false;
       let mergedTargetPrevOccurrences: number | undefined;
 
+      const updateEvent = (issueId?: string) => {
+        const osName = systemInfo?.osName ?? "";
+        const osVersion = systemInfo?.osVersion ?? "";
+        const destination = issueId === undefined ? [] : [issueId];
+        return env.DB.prepare(
+          `UPDATE error_events
+           SET ${destination.length ? "issue_id = ?, " : ""}engine = ?, error_name = ?, message = ?, stack = ?, frames_json = ?,
+               crash_category = ?, symbolication_status = ?, r2_event_key = ?,
+               r2_event_bytes = COALESCE(?, r2_event_bytes),
+               os_name = CASE WHEN ? <> '' THEN ? ELSE os_name END,
+               os_version = CASE WHEN ? <> '' THEN ? ELSE os_version END,
+               platform = CASE WHEN ? <> '' THEN ? ELSE platform END
+           WHERE id = ?`,
+        ).bind(
+          ...destination, effectiveEngine, refinedErrorName, refinedMessage, stack, framesJson,
+          crashCategory, symbolicationStatus, r2EventKey, nextR2EventBytes,
+          osName, osName, osVersion, osVersion, osName, osName, target.eventId,
+        );
+      };
+
+      type MovedEvent = {
+        occurrences: number;
+        occurred_at: number;
+        game_version: string;
+        reporter_hash: string;
+        os_name: string;
+        os_version: string;
+        platform: string;
+        gpu_name: string;
+      };
+
+      const registerReporter = (issueId: string, hash: string, occurredAt: number) =>
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO error_issue_reporters (issue_id, reporter_hash, first_seen_at, last_seen_at)
+           VALUES (?, ?, ?, ?)`,
+        ).bind(issueId, hash, occurredAt, occurredAt);
+
+      const decrementSource = (occurrences: number) =>
+        env.DB.prepare(
+          `UPDATE error_issues
+           SET occurrence_count = MAX(0, occurrence_count - ?),
+               event_count = MAX(0, event_count - 1),
+               updated_at = ?
+           WHERE id = ?`,
+        ).bind(occurrences, updatedAt, target.issueId);
+
+      const moveEventStats = (targetIssueId: string, row: MovedEvent | null, movedOccurredAt: number, eventOccurrences: number) => {
+        const bucketHour = Math.floor(movedOccurredAt / 3_600_000) * 3_600_000;
+        const original = {
+          osName: row?.os_name,
+          osVersion: row?.os_version,
+          platform: row?.platform,
+          gameVersion: row?.game_version || target.gameVersion || "",
+          gpuName: row?.gpu_name,
+        };
+        const sourceFacets = extractEventFacets(original);
+        const targetFacets = systemInfo?.osName ? extractEventFacets({
+          ...original,
+          osName: systemInfo.osName,
+          osVersion: systemInfo.osVersion ?? "",
+          platform: systemInfo.osName,
+        }) : sourceFacets;
+        return [
+          env.DB.prepare(
+            `INSERT INTO issue_hourly_buckets (project_id, issue_id, bucket_hour, occurrence_count, sampled_dropped_count)
+             VALUES (?, ?, ?, ?, 0)
+             ON CONFLICT(issue_id, bucket_hour) DO UPDATE SET
+               occurrence_count = issue_hourly_buckets.occurrence_count + excluded.occurrence_count`,
+          ).bind(scope.projectId, targetIssueId, bucketHour, eventOccurrences),
+          env.DB.prepare(
+            `UPDATE issue_hourly_buckets
+             SET occurrence_count = MAX(0, occurrence_count - ?)
+             WHERE issue_id = ? AND bucket_hour = ?`,
+          ).bind(eventOccurrences, target.issueId, bucketHour),
+          ...buildMoveEventFacetStatements(env.DB, {
+            projectId: scope.projectId,
+            sourceIssueId: target.issueId,
+            targetIssueId,
+            targetFacets,
+            sourceFacets,
+            occurrences: eventOccurrences,
+            occurredAt: movedOccurredAt,
+          }),
+        ];
+      };
       const mergeIntoOwner = async (owner: FpOwnerRow): Promise<void> => {
         resolvedIssueId = owner.id;
         mergedIntoExisting = true;
@@ -896,16 +938,7 @@ export async function symbolicateEventWithContainer(
           env.DB.prepare(
             `SELECT occurrences, occurred_at, game_version, reporter_hash, os_name, os_version, platform, gpu_name
              FROM error_events WHERE id = ?`,
-          ).bind(target.eventId).first<{
-            occurrences: number;
-            occurred_at: number;
-            game_version: string;
-            reporter_hash: string;
-            os_name: string;
-            os_version: string;
-            platform: string;
-            gpu_name: string;
-          }>(),
+          ).bind(target.eventId).first<MovedEvent>(),
           env.DB.prepare(
             "SELECT occurrence_count, event_count, first_seen_at, last_seen_at, first_version, latest_version FROM error_issues WHERE id = ?",
           ).bind(target.issueId).first<{
@@ -951,7 +984,6 @@ export async function symbolicateEventWithContainer(
         const newOsFacetValue = systemInfo?.osName
           ? normalizeOsFacetValue(systemInfo.osName, systemInfo.osVersion, systemInfo.osName)
           : oldOsFacetValue;
-        const evGameVersion = targetEventRow?.game_version || target.gameVersion || "";
 
         if (isWholeIssueMerge) {
           const reporterMergeRes = await env.DB.prepare(
@@ -1011,49 +1043,10 @@ export async function symbolicateEventWithContainer(
           );
         } else {
           if (targetEventRow?.reporter_hash) {
-            const reporterMergeRes = await env.DB.prepare(
-              `INSERT OR IGNORE INTO error_issue_reporters (issue_id, reporter_hash, first_seen_at, last_seen_at)
-               VALUES (?, ?, ?, ?)`,
-            ).bind(owner.id, targetEventRow.reporter_hash, movedOccurredAt, movedOccurredAt).run();
+            const reporterMergeRes = await registerReporter(owner.id, targetEventRow.reporter_hash, movedOccurredAt).run();
             newReportersDelta = Math.max(0, Number(reporterMergeRes.meta.changes ?? 0));
           }
-          const bucketHour = Math.floor(movedOccurredAt / 3_600_000) * 3_600_000;
-          const sourceFacets = extractEventFacets({
-            osName: targetEventRow?.os_name,
-            osVersion: targetEventRow?.os_version,
-            platform: targetEventRow?.platform,
-            gameVersion: evGameVersion,
-            gpuName: targetEventRow?.gpu_name,
-          });
-          const targetFacets = extractEventFacets({
-            osName: systemInfo?.osName || targetEventRow?.os_name,
-            osVersion: systemInfo?.osName ? (systemInfo.osVersion ?? "") : targetEventRow?.os_version,
-            platform: systemInfo?.osName || targetEventRow?.platform,
-            gameVersion: evGameVersion,
-            gpuName: targetEventRow?.gpu_name,
-          });
-          mergeBucketStmts.push(
-            env.DB.prepare(
-              `INSERT INTO issue_hourly_buckets (project_id, issue_id, bucket_hour, occurrence_count, sampled_dropped_count)
-               VALUES (?, ?, ?, ?, 0)
-               ON CONFLICT(issue_id, bucket_hour) DO UPDATE SET
-                 occurrence_count = issue_hourly_buckets.occurrence_count + excluded.occurrence_count`,
-            ).bind(scope.projectId, owner.id, bucketHour, eventOccurrences),
-            env.DB.prepare(
-              `UPDATE issue_hourly_buckets
-               SET occurrence_count = MAX(0, occurrence_count - ?)
-               WHERE issue_id = ? AND bucket_hour = ?`,
-            ).bind(eventOccurrences, target.issueId, bucketHour),
-            ...buildMoveEventFacetStatements(env.DB, {
-              projectId: scope.projectId,
-              sourceIssueId: target.issueId,
-              targetIssueId: owner.id,
-              targetFacets,
-              sourceFacets,
-              occurrences: eventOccurrences,
-              occurredAt: movedOccurredAt,
-            }),
-          );
+          mergeBucketStmts.push(...moveEventStats(owner.id, targetEventRow, movedOccurredAt, eventOccurrences));
         }
 
         const isResolved = owner.status === "resolved";
@@ -1065,34 +1058,7 @@ export async function symbolicateEventWithContainer(
         const nextStatus: IssueStatus = regressed ? "open" : owner.status;
 
         const mergeStmts: D1PreparedStatement[] = [
-          env.DB.prepare(
-            `UPDATE error_events
-             SET issue_id = ?, engine = ?, error_name = ?, message = ?, stack = ?, frames_json = ?,
-                 crash_category = ?, symbolication_status = ?, r2_event_key = ?,
-                 r2_event_bytes = COALESCE(?, r2_event_bytes),
-                 os_name = CASE WHEN ? <> '' THEN ? ELSE os_name END,
-                 os_version = CASE WHEN ? <> '' THEN ? ELSE os_version END,
-                 platform = CASE WHEN ? <> '' THEN ? ELSE platform END
-             WHERE id = ?`,
-          ).bind(
-            owner.id,
-            effectiveEngine,
-            refinedErrorName,
-            refinedMessage,
-            stack,
-            framesJson,
-            crashCategory,
-            symbolicationStatus,
-            r2EventKey,
-            nextR2EventBytes,
-            systemInfo?.osName ?? "",
-            systemInfo?.osName ?? "",
-            systemInfo?.osVersion ?? "",
-            systemInfo?.osVersion ?? "",
-            systemInfo?.osName ?? "",
-            systemInfo?.osName ?? "",
-            target.eventId,
-          ),
+          updateEvent(owner.id),
           ...mergeBucketStmts,
           env.DB.prepare(
             `UPDATE error_issues
@@ -1157,19 +1123,35 @@ export async function symbolicateEventWithContainer(
             updatedAt,
             owner.id,
           ),
-          isWholeIssueMerge
-            ? env.DB.prepare(
-                "DELETE FROM error_issues WHERE id = ? AND NOT EXISTS (SELECT 1 FROM error_events WHERE issue_id = ?)",
-              ).bind(target.issueId, target.issueId)
-            : env.DB.prepare(
-                `UPDATE error_issues
-                 SET occurrence_count = MAX(0, occurrence_count - ?),
-                     event_count = MAX(0, event_count - 1),
-                     updated_at = ?
-                 WHERE id = ?`,
-              ).bind(eventOccurrences, updatedAt, target.issueId),
         ];
-        for (let i = 0; i < mergeStmts.length; i += 50) {
+        if (isWholeIssueMerge) {
+          // Keep routing changes and deletion in the same batch, even with many hourly buckets.
+          mergeStmts.push(
+            env.DB.prepare(
+              `UPDATE issue_fingerprint_aliases SET target_issue_id = ?
+               WHERE project_id = ? AND target_issue_id = ?
+                 AND NOT EXISTS (SELECT 1 FROM error_events WHERE issue_id = ?)`,
+            ).bind(owner.id, scope.projectId, target.issueId, target.issueId),
+            env.DB.prepare(
+              `INSERT OR REPLACE INTO issue_fingerprint_aliases(project_id, fingerprint, target_issue_id, created_at)
+               SELECT project_id, fingerprint, ?, ? FROM error_issues
+               WHERE project_id = ? AND id = ?
+                 AND NOT EXISTS (SELECT 1 FROM error_events WHERE issue_id = ?)`,
+            ).bind(owner.id, updatedAt, scope.projectId, target.issueId, target.issueId),
+            env.DB.prepare(
+              `DELETE FROM issue_fingerprint_aliases WHERE project_id = ?
+               AND fingerprint = (SELECT fingerprint FROM error_issues WHERE id = ?)`,
+            ).bind(scope.projectId, owner.id),
+            env.DB.prepare(
+              "DELETE FROM error_issues WHERE id = ? AND NOT EXISTS (SELECT 1 FROM error_events WHERE issue_id = ?)",
+            ).bind(target.issueId, target.issueId),
+          );
+        } else {
+          mergeStmts.push(decrementSource(eventOccurrences));
+        }
+        const firstBatchSize = mergeStmts.length % 50 || 50;
+        await env.DB.batch(mergeStmts.slice(0, firstBatchSize));
+        for (let i = firstBatchSize; i < mergeStmts.length; i += 50) {
           await env.DB.batch(mergeStmts.slice(i, i + 50));
         }
 
@@ -1220,25 +1202,20 @@ export async function symbolicateEventWithContainer(
                     engine_context_json, breadcrumbs_json, level, handled, environment,
                     os_name, os_version, platform, gpu_name
              FROM error_events WHERE id = ?`,
-          ).bind(target.eventId).first<{
+          ).bind(target.eventId).first<MovedEvent & {
             symbolication_status: SymbolicationStatus;
-            occurrences: number;
-            occurred_at: number;
-            game_version: string;
-            reporter_hash: string;
             engine_context_json: string;
             breadcrumbs_json: string;
             level: string;
             handled: number;
             environment: string;
-            os_name: string;
-            os_version: string;
-            platform: string;
-            gpu_name: string;
           }>(),
           env.DB.prepare(
-            "SELECT fingerprint, environment, level, handled FROM error_issues WHERE id = ?",
-          ).bind(target.issueId).first<{
+            `SELECT fingerprint, environment, level, handled,
+                    EXISTS(SELECT 1 FROM issue_fingerprint_aliases WHERE target_issue_id = ?1 AND fingerprint = ?2) AS own_alias
+             FROM error_issues WHERE id = ?1`,
+          ).bind(target.issueId, newFingerprint).first<{
+            own_alias: number;
             fingerprint: string;
             environment: string;
             level: string;
@@ -1253,6 +1230,7 @@ export async function symbolicateEventWithContainer(
         const shouldSplitToNewIssue =
           targetEventMeta?.symbolication_status === "pending"
           && Boolean(targetIssueMeta?.fingerprint)
+          && !targetIssueMeta?.own_alias
           && targetIssueMeta!.fingerprint !== newFingerprint
           && Number(otherResolvedRow?.cnt ?? 0) > 0;
 
@@ -1269,7 +1247,6 @@ export async function symbolicateEventWithContainer(
           const movedEnvironment = targetEventMeta?.environment || targetIssueMeta?.environment || "production";
           const reporterHash = targetEventMeta?.reporter_hash || "";
           const affectedUsersCount = reporterHash ? 1 : 0;
-          const bucketHour = Math.floor(movedOccurredAt / 3_600_000) * 3_600_000;
 
           const inserted = await env.DB.prepare(
             `INSERT OR IGNORE INTO error_issues (
@@ -1321,84 +1298,11 @@ export async function symbolicateEventWithContainer(
               handledSplitOrMerge = true;
             }
           } else {
-            const splitSourceFacets = extractEventFacets({
-              osName: targetEventMeta?.os_name,
-              osVersion: targetEventMeta?.os_version,
-              platform: targetEventMeta?.platform,
-              gameVersion: movedVersion,
-              gpuName: targetEventMeta?.gpu_name,
-            });
-            const splitTargetFacets = extractEventFacets({
-              osName: systemInfo?.osName || targetEventMeta?.os_name,
-              osVersion: systemInfo?.osName ? (systemInfo.osVersion ?? "") : targetEventMeta?.os_version,
-              platform: systemInfo?.osName || targetEventMeta?.platform,
-              gameVersion: movedVersion,
-              gpuName: targetEventMeta?.gpu_name,
-            });
-            const splitStmts: D1PreparedStatement[] = [
-              env.DB.prepare(
-                `UPDATE error_events
-                 SET issue_id = ?, engine = ?, error_name = ?, message = ?, stack = ?, frames_json = ?,
-                     crash_category = ?, symbolication_status = ?, r2_event_key = ?,
-                     r2_event_bytes = COALESCE(?, r2_event_bytes),
-                     os_name = CASE WHEN ? <> '' THEN ? ELSE os_name END,
-                     os_version = CASE WHEN ? <> '' THEN ? ELSE os_version END,
-                     platform = CASE WHEN ? <> '' THEN ? ELSE platform END
-                 WHERE id = ?`,
-              ).bind(
-                newIssueId,
-                effectiveEngine,
-                refinedErrorName,
-                refinedMessage,
-                stack,
-                framesJson,
-                crashCategory,
-                symbolicationStatus,
-                r2EventKey,
-                nextR2EventBytes,
-                systemInfo?.osName ?? "",
-                systemInfo?.osName ?? "",
-                systemInfo?.osVersion ?? "",
-                systemInfo?.osVersion ?? "",
-                systemInfo?.osName ?? "",
-                systemInfo?.osName ?? "",
-                target.eventId,
-              ),
-              ...(reporterHash
-                ? [
-                    env.DB.prepare(
-                      `INSERT OR IGNORE INTO error_issue_reporters (issue_id, reporter_hash, first_seen_at, last_seen_at)
-                       VALUES (?, ?, ?, ?)`,
-                    ).bind(newIssueId, reporterHash, movedOccurredAt, movedOccurredAt),
-                  ]
-                : []),
-              env.DB.prepare(
-                `INSERT INTO issue_hourly_buckets (project_id, issue_id, bucket_hour, occurrence_count, sampled_dropped_count)
-                 VALUES (?, ?, ?, ?, 0)
-                 ON CONFLICT(issue_id, bucket_hour) DO UPDATE SET
-                   occurrence_count = issue_hourly_buckets.occurrence_count + excluded.occurrence_count`,
-              ).bind(scope.projectId, newIssueId, bucketHour, eventOccurrences),
-              env.DB.prepare(
-                `UPDATE issue_hourly_buckets
-                 SET occurrence_count = MAX(0, occurrence_count - ?)
-                 WHERE issue_id = ? AND bucket_hour = ?`,
-              ).bind(eventOccurrences, target.issueId, bucketHour),
-              ...buildMoveEventFacetStatements(env.DB, {
-                projectId: scope.projectId,
-                sourceIssueId: target.issueId,
-                targetIssueId: newIssueId,
-                targetFacets: splitTargetFacets,
-                sourceFacets: splitSourceFacets,
-                occurrences: eventOccurrences,
-                occurredAt: movedOccurredAt,
-              }),
-              env.DB.prepare(
-                `UPDATE error_issues
-                 SET occurrence_count = MAX(0, occurrence_count - ?),
-                     event_count = MAX(0, event_count - 1),
-                     updated_at = ?
-                 WHERE id = ?`,
-              ).bind(eventOccurrences, updatedAt, target.issueId),
+            const splitStmts = [
+              updateEvent(newIssueId),
+              ...(reporterHash ? [registerReporter(newIssueId, reporterHash, movedOccurredAt)] : []),
+              ...moveEventStats(newIssueId, targetEventMeta, movedOccurredAt, eventOccurrences),
+              decrementSource(eventOccurrences),
             ];
             await env.DB.batch(splitStmts);
             resolvedIssueId = newIssueId;
@@ -1425,33 +1329,7 @@ export async function symbolicateEventWithContainer(
           });
           try {
             await env.DB.batch([
-              env.DB.prepare(
-                `UPDATE error_events
-                 SET engine = ?, error_name = ?, message = ?, stack = ?, frames_json = ?,
-                     crash_category = ?, symbolication_status = ?, r2_event_key = ?,
-                     r2_event_bytes = COALESCE(?, r2_event_bytes),
-                     os_name = CASE WHEN ? <> '' THEN ? ELSE os_name END,
-                     os_version = CASE WHEN ? <> '' THEN ? ELSE os_version END,
-                     platform = CASE WHEN ? <> '' THEN ? ELSE platform END
-                 WHERE id = ?`,
-              ).bind(
-                effectiveEngine,
-                refinedErrorName,
-                refinedMessage,
-                stack,
-                framesJson,
-                crashCategory,
-                symbolicationStatus,
-                r2EventKey,
-                nextR2EventBytes,
-                systemInfo?.osName ?? "",
-                systemInfo?.osName ?? "",
-                systemInfo?.osVersion ?? "",
-                systemInfo?.osVersion ?? "",
-                systemInfo?.osName ?? "",
-                systemInfo?.osName ?? "",
-                target.eventId,
-              ),
+              updateEvent(),
               env.DB.prepare(
                 `UPDATE error_issues
                  SET engine = ?,
@@ -1471,7 +1349,7 @@ export async function symbolicateEventWithContainer(
                  WHERE id = ?`,
               ).bind(
                 effectiveEngine,
-                newFingerprint,
+                targetIssueMeta?.own_alias ? targetIssueMeta.fingerprint : newFingerprint,
                 refinedErrorName,
                 refinedMessage,
                 title,
@@ -1523,57 +1401,18 @@ export async function symbolicateEventWithContainer(
       };
     }
   } catch (err) {
-    if (err instanceof TransientSymbolicatorError) {
-      console.error(JSON.stringify({
-        event: "clip_symbolicator_transient_error",
-        projectId: scope.projectId,
-        issueId: target.issueId,
-        eventId: target.eventId,
-        error: sanitizeSymbolicatorLogText(err.message),
-      }));
-      shouldPurgeAfter = false;
-      await stageMinidumpForRetry();
-      outcome = {
-        attempted: true,
-        resolvedIssueId: target.issueId,
-        mergedIntoExisting: false,
-        symbolicationStatus: "pending",
-        missingDebugIds: [],
-        frames: [],
-        crashCategory: target.hasMinidump ? "native_crash" : "managed_error",
-        engine: target.engine,
-        errorName: target.errorName,
-        message: target.message,
-        culprit: "",
-        il2cppMappedCount: 0,
-        minidumpPurged: false,
-      };
-    } else {
-      console.error(JSON.stringify({
-        event: "clip_symbolicator_error",
-        projectId: scope.projectId,
-        issueId: target.issueId,
-        eventId: target.eventId,
-        error: sanitizeSymbolicatorLogText(err instanceof Error ? err.message : String(err)),
-      }));
-      shouldPurgeAfter = true;
-      await markSymbolicationFailed(env.DB, target.issueId, target.eventId);
-      outcome = {
-        attempted: true,
-        resolvedIssueId: target.issueId,
-        mergedIntoExisting: false,
-        symbolicationStatus: "failed",
-        missingDebugIds: [],
-        frames: [],
-        crashCategory: target.hasMinidump ? "native_crash" : "managed_error",
-        engine: target.engine,
-        errorName: target.errorName,
-        message: target.message,
-        culprit: "",
-        il2cppMappedCount: 0,
-        minidumpPurged: false,
-      };
-    }
+    const transient = err instanceof TransientSymbolicatorError;
+    console.error(JSON.stringify({
+      event: transient ? "clip_symbolicator_transient_error" : "clip_symbolicator_error",
+      projectId: scope.projectId,
+      issueId: target.issueId,
+      eventId: target.eventId,
+      error: sanitizeSymbolicatorLogText(err instanceof Error ? err.message : String(err)),
+    }));
+    shouldPurgeAfter = !transient;
+    if (transient) await stageMinidumpForRetry();
+    else await markSymbolicationFailed(env.DB, target.issueId, target.eventId);
+    outcome = unresolved(transient ? "pending" : "failed", true);
   } finally {
     if (shouldPurgeAfter) {
       const purged = await purgeMinidumpIfNeeded();
@@ -1666,35 +1505,44 @@ export async function resymbolicateIssue(
       ).bind(issueId, scope.projectId).all<ResymbolicateEventRow>()).results
     : [];
 
-  if (pendingMinidumpEvents.length > 0) {
-    let lastOutcome: SymbolicationOutcome | null = null;
-    let lastEventId = pendingMinidumpEvents[0]!.id;
-    let outcomeForOriginalIssue: SymbolicationOutcome | null = null;
-    let eventIdForOriginalIssue = pendingMinidumpEvents[0]!.id;
+  const runNative = (
+    row: ResymbolicateEventRow,
+    context: EngineContext,
+    existingFullEvent: FullEventPayload | null,
+    hasMinidump = row.has_minidump === 1,
+  ) => symbolicateEventWithContainer(env, scope, {
+    issueId,
+    eventId: row.id,
+    engine: row.engine,
+    errorName: row.error_name,
+    message: row.message,
+    gameVersion: row.game_version || issue.latest_version,
+    context,
+    hasMinidump,
+    r2MinidumpKey: row.r2_minidump_key,
+    r2EventKey: row.r2_event_key,
+    existingFullEvent,
+  });
 
+  const nativeResult = (eventId: string, outcome: SymbolicationOutcome) => ({
+    issueId: outcome.resolvedIssueId,
+    eventId,
+    symbolicationStatus: outcome.symbolicationStatus,
+    missingDebugIds: outcome.missingDebugIds,
+    frames: outcome.frames,
+    crashCategory: outcome.crashCategory,
+  });
+
+  if (pendingMinidumpEvents.length > 0) {
+    let last: ReturnType<typeof nativeResult> | undefined;
+    let original: typeof last;
     for (const pendingEv of pendingMinidumpEvents) {
       let pendingCtx: EngineContext = {};
       try { pendingCtx = JSON.parse(pendingEv.engine_context_json) as EngineContext; } catch {}
       const existingFullEvent = await loadFullEvent(env.CLIP_EVENTS, pendingEv.r2_event_key);
-      const outcome = await symbolicateEventWithContainer(env, scope, {
-        issueId,
-        eventId: pendingEv.id,
-        engine: pendingEv.engine,
-        errorName: pendingEv.error_name,
-        message: pendingEv.message,
-        gameVersion: pendingEv.game_version || issue.latest_version,
-        context: pendingCtx,
-        hasMinidump: true,
-        r2MinidumpKey: pendingEv.r2_minidump_key,
-        r2EventKey: pendingEv.r2_event_key,
-        existingFullEvent,
-      });
-      lastOutcome = outcome;
-      lastEventId = pendingEv.id;
-      if (outcome.resolvedIssueId === issueId) {
-        outcomeForOriginalIssue = outcome;
-        eventIdForOriginalIssue = pendingEv.id;
-      }
+      const outcome = await runNative(pendingEv, pendingCtx, existingFullEvent, true);
+      last = nativeResult(pendingEv.id, outcome);
+      if (last.issueId === issueId) original = last;
       if (!outcome.attempted || outcome.symbolicationStatus === "pending") {
         break;
       }
@@ -1703,26 +1551,8 @@ export async function resymbolicateIssue(
     const originalStillExists = await env.DB.prepare(
       "SELECT 1 FROM error_issues WHERE id = ?",
     ).bind(issueId).first();
-    if (originalStillExists) {
-      const chosen = outcomeForOriginalIssue ?? lastOutcome!;
-      return {
-        issueId,
-        eventId: outcomeForOriginalIssue ? eventIdForOriginalIssue : lastEventId,
-        symbolicationStatus: chosen.symbolicationStatus,
-        missingDebugIds: chosen.missingDebugIds,
-        frames: chosen.frames,
-        crashCategory: chosen.crashCategory,
-      };
-    }
-
-    return {
-      issueId: lastOutcome!.resolvedIssueId,
-      eventId: lastEventId,
-      symbolicationStatus: lastOutcome!.symbolicationStatus,
-      missingDebugIds: lastOutcome!.missingDebugIds,
-      frames: lastOutcome!.frames,
-      crashCategory: lastOutcome!.crashCategory,
-    };
+    if (!originalStillExists) return last!;
+    return original ?? { ...last!, issueId };
   }
 
   const event = await env.DB.prepare(
@@ -1740,6 +1570,32 @@ export async function resymbolicateIssue(
   try { frames = JSON.parse(event.frames_json) as StackFrame[]; } catch {}
   try { context = JSON.parse(event.engine_context_json) as EngineContext; } catch {}
 
+  const localResult = (symbolicationStatus: SymbolicationStatus, resultFrames = frames) => ({
+    issueId,
+    eventId: event.id,
+    symbolicationStatus,
+    missingDebugIds: [],
+    frames: resultFrames,
+    crashCategory: issue.crash_category,
+  });
+
+  const saveFrames = async (updatedFrames: StackFrame[], stack: string, culprit?: string) => {
+    const framesJson = JSON.stringify(updatedFrames);
+    const updateCulprit = culprit === undefined ? [] : [culprit, culprit];
+    await env.DB.batch([
+      env.DB.prepare(
+        "UPDATE error_events SET frames_json = ?, stack = ?, symbolication_status = 'symbolized' WHERE id = ?",
+      ).bind(framesJson, stack, event.id),
+      env.DB.prepare(
+        `UPDATE error_issues
+         SET sample_frames_json = ?, sample_stack = ?,
+             ${updateCulprit.length ? "culprit = CASE WHEN ? <> '' THEN ? ELSE culprit END," : ""}
+             symbolication_status = 'symbolized', missing_debug_ids_json = '[]', updated_at = ?
+         WHERE id = ?`,
+      ).bind(framesJson, stack, ...updateCulprit, now(), issueId),
+    ]);
+    return localResult("symbolized", updatedFrames);
+  };
   const hasJsFrames = frames.some((f) => /\.(?:m?js|cjs)$/iu.test(f.file.split("?", 1)[0] ?? ""));
   if (hasJsFrames && env.CLIP_SYMBOLS && event.has_minidump !== 1) {
     const sym = await symbolicateJsFrames(frames, async (lookup) => {
@@ -1766,26 +1622,7 @@ export async function resymbolicateIssue(
       const updatedFrames = sym.frames;
       const stack = `${event.error_name}: ${event.message}\n${updatedFrames.map((f) => `    at ${f.fn || "<anonymous>"} (${f.file}${f.line !== null ? `:${f.line}${f.col !== null ? `:${f.col}` : ""}` : ""})`).join("\n")}`.slice(0, 16000);
       const culprit = buildCulprit(event.engine, updatedFrames, context);
-      const framesJson = JSON.stringify(updatedFrames);
-      await env.DB.batch([
-        env.DB.prepare(
-          "UPDATE error_events SET frames_json = ?, stack = ?, symbolication_status = 'symbolized' WHERE id = ?",
-        ).bind(framesJson, stack, event.id),
-        env.DB.prepare(
-          `UPDATE error_issues
-           SET sample_frames_json = ?, sample_stack = ?, culprit = CASE WHEN ? <> '' THEN ? ELSE culprit END,
-               symbolication_status = 'symbolized', missing_debug_ids_json = '[]', updated_at = ?
-           WHERE id = ?`,
-        ).bind(framesJson, stack, culprit, culprit, now(), issueId),
-      ]);
-      return {
-        issueId,
-        eventId: event.id,
-        symbolicationStatus: "symbolized",
-        missingDebugIds: [],
-        frames: updatedFrames,
-        crashCategory: issue.crash_category,
-      };
+      return saveFrames(updatedFrames, stack, culprit);
     }
   }
 
@@ -1805,71 +1642,23 @@ export async function resymbolicateIssue(
         env.DB.prepare("UPDATE error_issues SET symbolication_status = 'missing_symbols', updated_at = ? WHERE id = ?").bind(now(), issueId),
       ]);
     }
-    return {
-      issueId,
-      eventId: event.id,
-      symbolicationStatus: "missing_symbols",
-      missingDebugIds: [],
-      frames,
-      crashCategory: issue.crash_category,
-    };
+    return localResult("missing_symbols");
   }
 
   if (hasNativeSignal && canInvokeSymbolicator(env)) {
-    const outcome = await symbolicateEventWithContainer(env, scope, {
-      issueId,
-      eventId: event.id,
-      engine: event.engine,
-      errorName: event.error_name,
-      message: event.message,
-      gameVersion: event.game_version || issue.latest_version,
-      context,
-      hasMinidump: event.has_minidump === 1,
-      r2MinidumpKey: event.r2_minidump_key,
-      r2EventKey: event.r2_event_key,
-      existingFullEvent: existingFull,
-    });
-    return {
-      issueId: outcome.resolvedIssueId,
-      eventId: event.id,
-      symbolicationStatus: outcome.symbolicationStatus,
-      missingDebugIds: outcome.missingDebugIds,
-      frames: outcome.frames,
-      crashCategory: outcome.crashCategory,
-    };
+    return nativeResult(event.id, await runNative(event, context, existingFull));
   }
 
   const il2cppMap = await loadProjectIl2CppMap(env, scope.projectId, event.game_version || issue.latest_version);
   if (il2cppMap && frames.length > 0) {
     const reversed = applyIl2CppReverseMapping(frames, il2cppMap);
     if (reversed.mappedCount > 0) {
-      const framesJson = JSON.stringify(reversed.frames);
       const stack = `${event.error_name}: ${event.message}\n${reversed.frames.map((f) => `    ${f.raw}`).join("\n")}`.slice(0, 16000);
-      await env.DB.batch([
-        env.DB.prepare("UPDATE error_events SET frames_json = ?, stack = ?, symbolication_status = 'symbolized' WHERE id = ?")
-          .bind(framesJson, stack, event.id),
-        env.DB.prepare("UPDATE error_issues SET sample_frames_json = ?, sample_stack = ?, symbolication_status = 'symbolized', missing_debug_ids_json = '[]', updated_at = ? WHERE id = ?")
-          .bind(framesJson, stack, now(), issueId),
-      ]);
-      return {
-        issueId,
-        eventId: event.id,
-        symbolicationStatus: "symbolized",
-        missingDebugIds: [],
-        frames: reversed.frames,
-        crashCategory: issue.crash_category,
-      };
+      return saveFrames(reversed.frames, stack);
     }
   }
 
-  return {
-    issueId,
-    eventId: event.id,
-    symbolicationStatus: issue.symbolication_status,
-    missingDebugIds: [],
-    frames,
-    crashCategory: issue.crash_category,
-  };
+  return localResult(issue.symbolication_status);
 }
 
 export async function listDebugFiles(

@@ -4,7 +4,7 @@ import { ArrowsClockwise } from '@phosphor-icons/react';
 import { api, ApiClientError, errorMessage, jsonBody } from '../lib/api';
 import { notePath, NOTE_BODY_MAX_LENGTH, type NoteTarget } from '../lib/notes';
 import type { Note } from '../lib/types';
-import { useOperationScope } from './banner-dialog';
+import { useOperationScope } from './banner-operations';
 import { Notice } from './notice';
 import { ReauthNotice, RetryNotice } from './reauth';
 

@@ -1,6 +1,8 @@
+import "../styles/landing-frame.css";
+import { trackFunnelEvent } from "../lib/analytics";
 import { Brand, buttonClass, ServiceGlyph } from "@service-arito/ui";
 import { getService } from "@service-arito/brand";
-import type { ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import { Link, NavLink, useLocation } from "react-router-dom";
 import { LEGAL_CONTACT, OPERATOR, STATUS_PAGE_URL } from "../pages/public/legal-documents";
 import {
@@ -10,8 +12,8 @@ import {
   serviceRegisterPath,
   type LandingService,
 } from "../lib/landing-routes";
-import { FeedbackButton } from "./feedback-button";
-import { ChangelogButton } from "./changelog-button";
+const FeedbackButton = lazy(() => import("./feedback-button").then(m => ({ default: m.FeedbackButton })));
+const ChangelogButton = lazy(() => import("./changelog-button").then(m => ({ default: m.ChangelogButton })));
 
 export { LANDING_SERVICES, type LandingService };
 
@@ -28,7 +30,15 @@ export function LandingLayout({
   const registerTo = currentService ? serviceRegisterPath(currentService) : "/register";
 
   return (
-    <div className="lp">
+    <div className="lp" onClickCapture={({ target }) => {
+      if (!(target instanceof Element) || (!currentService && pathname !== "/")) return;
+      const link = target.closest("a");
+      if (link?.pathname !== "/register") return;
+      trackFunnelEvent("lp_cta_click", {
+        surface: currentService ?? "root",
+        placement: link.closest(".lp-cta") ? "footer" : link.closest(".lp-hero, header") ? "hero" : "section",
+      });
+    }}>
       <a className="skip-link" href="#lp-main">本文へ移動</a>
       <header className="lp-header">
         <Link to="/" aria-label={getService("account").productName}><Brand service="account" /></Link>
@@ -71,9 +81,10 @@ export function LandingLayout({
         <a href={STATUS_PAGE_URL}>稼働状況</a>
         <Link to="/terms">利用規約</Link>
         <Link to="/privacy">プライバシー</Link>
-        <Link to="/tokushoho">特定商取引法に基づく表記</Link>
-        <FeedbackButton reporter={null} />
-        <ChangelogButton />
+        <Suspense fallback={null}>
+          <FeedbackButton reporter={null} />
+          <ChangelogButton />
+        </Suspense>
       </footer>
     </div>
   );

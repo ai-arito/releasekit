@@ -2,6 +2,11 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 
 const requests = [];
 export class AccountHubInternalApi extends WorkerEntrypoint {
+  async flushPublicCachePurges() {
+    requests.push({ host: 'banner', path: '/flushPublicCachePurges' });
+    return { outcome: 'idle' };
+  }
+
   async purgeTags(_tags) {
     return { success: true };
   }

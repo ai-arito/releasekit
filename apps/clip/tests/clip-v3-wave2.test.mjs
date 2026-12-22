@@ -1,110 +1,34 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { readdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { build as esbuild } from "esbuild";
-import { CIRCLE_ID, USER_ID, clipRuntime, seedAccount } from "./account-fixture.mjs";
+import { readFile, rm } from "node:fs/promises";
+import { resolve } from "node:path";
+import { CIRCLE_ID, USER_ID } from "./account-fixture.mjs";
 import { chromium } from "@playwright/test";
+import {
+  PROJECT_ID,
+  PROJECT_B_ID,
+  seedProjects,
+  postEnvelope,
+  repo,
+  clipWorker,
+  createImporter,
+  rawPlugins,
+  buildBinaryEnvelope,
+  startClip,
+  standardLimits,
+  loadMigrations,
+} from "./v3-harness.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, "..");
 const tmpDir = resolve(repo, "test-results/wave2-unit-bundles");
+const importTs = createImporter(tmpDir, rawPlugins);
 
-function collectEsModules(rootDir, entryPath) {
-  const entry = resolve(entryPath);
-  const files = [];
-  const walk = (dir) => {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const full = resolve(dir, d.name);
-      if (d.isDirectory()) walk(full);
-      else if (d.isFile() && full.endsWith(".js") && full !== entry) files.push(full);
-    }
-  };
-  walk(rootDir);
-  files.sort();
-  return [entry, ...files].map((path) => ({ type: "ESModule", path }));
-}
-
-const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
-const PROJECT_B_ID = "33333333-3333-4333-8333-333333333333";
 const SESSION_TOKEN = "wave2-session-token-value-1234567890";
 const TOKEN_ENCRYPTION_KEY = "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE";
-
-async function importTs(relPath) {
-  await mkdir(tmpDir, { recursive: true });
-  const outFile = resolve(tmpDir, `${relPath.replace(/[^a-zA-Z0-9]/g, "_")}.mjs`);
-  await esbuild({
-    entryPoints: [resolve(repo, relPath)],
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node20",
-    outfile: outFile,
-    plugins: [
-      {
-        name: "raw-text",
-        setup(build) {
-          build.onResolve({ filter: /\?raw$/ }, (args) => ({
-            path: resolve(args.resolveDir, args.path.replace(/\?raw$/, "")),
-            namespace: "raw-text",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "raw-text" }, async (args) => ({
-            contents: await readFile(args.path, "utf8"),
-            loader: "text",
-          }));
-        },
-      },
-      {
-        name: "stub-sentry-cf",
-        setup(build) {
-          build.onResolve({ filter: /^@sentry\/cloudflare$/ }, () => ({
-            path: "@sentry/cloudflare",
-            namespace: "stub",
-          }));
-          build.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
-            contents: "export function captureException() {}",
-            loader: "js",
-          }));
-        },
-      },
-    ],
-  });
-  return import(`${pathToFileURL(outFile).href}?t=${Date.now()}`);
-}
-
-function buildBinaryEnvelope(headerObj, items) {
-  const parts = [Buffer.from(`${JSON.stringify(headerObj)}\n`, "utf8")];
-  for (const item of items) {
-    const payloadBuf = Buffer.isBuffer(item.payload)
-      ? item.payload
-      : Buffer.from(typeof item.payload === "string" ? item.payload : JSON.stringify(item.payload), "utf8");
-    const itemHeader = { ...item.header, length: payloadBuf.byteLength };
-    parts.push(Buffer.from(`${JSON.stringify(itemHeader)}\n`, "utf8"));
-    parts.push(payloadBuf);
-    parts.push(Buffer.from("\n", "utf8"));
-  }
-  return Buffer.concat(parts);
-}
-
-async function runMigrationSql(db, sqlText) {
-  const statements = sqlText
-    .split(/\r?\n/u)
-    .filter((line) => !line.trim().startsWith("--"))
-    .join("\n")
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  for (const sql of statements) {
-    await db.prepare(sql).run();
-  }
-}
 
 test("Wave 2 Unit: P0-2 feedback normalization, P1-5 contexts/tags/godot_engine, P2-10 sid & release formatting", async () => {
   const shared = await importTs("shared/clip-sentry.ts");
   const tools = await importTs("shared/clip-tools.ts");
-  const envMod = await importTs("worker/core/sentry-envelope.ts");
+  const envMod = await importTs(clipWorker);
 
   assert.equal(tools.CLIP_TOOL_NAMES.length, 24);
   for (const name of ["list_feedback", "get_feedback", "update_feedback"]) {
@@ -366,60 +290,25 @@ test("Wave 2 Unit: P0-2 feedback normalization, P1-5 contexts/tags/godot_engine,
 });
 
 test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 custom contexts/tags, P2-10 sid dedup & Release Health UI", { timeout: 240000 }, async () => {
-  const migrationsDir = resolve(repo, "database/migrations");
-  const migrationFiles = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
-  const migrationMap = new Map(
-    await Promise.all(migrationFiles.map(async (f) => [f, await readFile(resolve(migrationsDir, f), "utf8")])),
-  );
+  const migrate = await loadMigrations();
 
   let mf = null;
   let browser = null;
   try {
-    mf = clipRuntime({
-      host: "127.0.0.1",
-      port: 0,
-      workers: [
-        {
-          name: "releasekit-clip",
-          modulesRoot: resolve(repo, "dist/clip_arito"),
-          modules: collectEsModules(resolve(repo, "dist/clip_arito"), resolve(repo, "dist/clip_arito/index.js")),
-          compatibilityDate: "2026-08-08",
-          compatibilityFlags: ["nodejs_compat"],
-          assets: {
-            directory: resolve(repo, "dist/client"),
-            binding: "ASSETS",
-            routerConfig: { has_user_worker: true },
-            assetConfig: { not_found_handling: "single-page-application" },
-          },
-          d1Databases: { DB: "clip-wave2-db" },
-          r2Buckets: {
-            CLIP_INGEST_RAW: "clip-wave2-raw",
-            CLIP_EVENTS: "clip-wave2-events",
-            CLIP_SYMBOLS: "clip-wave2-symbols",
-          },
-          ratelimits: {
-            SSO_IP_LIMITER: { namespace_id: "5001", simple: { limit: 1000, period: 60 } },
-            SSO_TOTAL_LIMITER: { namespace_id: "5002", simple: { limit: 1000, period: 60 } },
-            INGEST_IP_LIMITER: { namespace_id: "5003", simple: { limit: 1000, period: 60 } },
-            INGEST_CONNECTOR_LIMITER: { namespace_id: "5004", simple: { limit: 1000, period: 60 } },
-            INGEST_GLOBAL_LIMITER: { namespace_id: "5005", simple: { limit: 1000, period: 60 } },
-            INGEST_SESSION_LIMITER: { namespace_id: "5006", simple: { limit: 1000, period: 60 } },
-            INGEST_FEEDBACK_LIMITER: { namespace_id: "5007", simple: { limit: 30, period: 60 } },
-          },
-          bindings: {
-            APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://releasekit.app",
-            SSO_CLIENT_ID: "clip",
-            SESSION_TTL_DAYS: "30",
-            TOKEN_ENCRYPTION_KEY,
-            SERVICE_EMERGENCY_STOP: "false",
-          },
-        },
-      ],
+    mf = startClip({
+      name: "clip-wave2",
+      token: TOKEN_ENCRYPTION_KEY,
+      namespace: 5001,
+      limits: {
+        ...standardLimits,
+        INGEST_GLOBAL_LIMITER: 1000,
+        INGEST_SESSION_LIMITER: 1000,
+        INGEST_FEEDBACK_LIMITER: 30,
+      },
     });
 
     const mfUrl = await mf.ready;
-    const accountOrigin = await seedAccount(mf, SESSION_TOKEN, [PROJECT_ID, PROJECT_B_ID]);
+    const { accountOrigin, authHeaders } = await seedProjects(mf, SESSION_TOKEN);
     const accountDb = await mf.getD1Database("DB", "releasekit-account");
     await accountDb.prepare(
       `INSERT INTO passkeys (credential_id, user_id, webauthn_user_id, public_key, counter, device_type, backed_up, transports_json, name, created_at)
@@ -431,9 +320,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
     const r2Events = await mf.getR2Bucket("CLIP_EVENTS");
     const r2Symbols = await mf.getR2Bucket("CLIP_SYMBOLS");
 
-    for (const file of migrationFiles.filter((f) => f < "0009_")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file < "0009_");
     const nowMs = Date.now();
 
     // Seed pre-0009 error_events row to prove 0009 migration defaults are preserved without loss
@@ -453,7 +340,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
       ) VALUES ('88888888-8888-4888-8888-888888888881', '88888888-8888-4888-8888-888888888880', ?, ?, 'legacy-pre0009', 1, 'godot', '', 'Err', 'legacy', '', '[]', '0.1.0', 'Windows', '', '{}', '[]', 1, 'rh', ?, ?)`,
     ).bind(CIRCLE_ID, PROJECT_B_ID, nowMs, nowMs).run();
 
-    await runMigrationSql(db, migrationMap.get("0009_wave2_feedback_contexts_and_session_dedup.sql"));
+    await migrate(db, "0009_wave2_feedback_contexts_and_session_dedup.sql");
 
     const migratedLegacyEv = await db.prepare(
       "SELECT tags_json, custom_contexts_json FROM error_events WHERE external_id = 'legacy-pre0009'",
@@ -461,11 +348,8 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
     assert.equal(migratedLegacyEv.tags_json, "{}");
     assert.equal(migratedLegacyEv.custom_contexts_json, "{}");
 
-    for (const file of migrationFiles.filter((f) => f > "0009_wave2_feedback_contexts_and_session_dedup.sql")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file > "0009_wave2_feedback_contexts_and_session_dedup.sql");
 
-    const authHeaders = { Cookie: `__Host-account_session=${SESSION_TOKEN}`, Origin: accountOrigin };
     const dsnRes = await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_ID}/dsn`, { headers: authHeaders });
     const publicKey = new URL((await dsnRes.json()).data.dsn).username;
     const dsnBRes = await fetch(`${accountOrigin}/api/v1/clip/projects/${PROJECT_B_ID}/dsn`, { headers: authHeaders });
@@ -474,10 +358,9 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
     // P1-5: Godot error with godot_engine, os_kotone custom context, tags -> stored in D1 with 0 R2 PUTs
     const r2EventsCountBefore = (await r2Events.list()).objects.length;
     const godotEventExtId = "99999999aaaa4bbb8ccc000000000001";
-    const godotErrRes = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: godotEventExtId }, [
+    const godotErrRes = await postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: godotEventExtId }, [
         {
           header: { type: "event" },
           payload: {
@@ -505,7 +388,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
           },
         },
       ]),
-    });
+    );
     assert.equal(godotErrRes.status, 200);
     const godotStored = await db.prepare(
       "SELECT id, issue_id, engine, engine_version, tags_json, custom_contexts_json, r2_event_key FROM error_events WHERE external_id = ?",
@@ -557,10 +440,9 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
     const issuesBeforeFeedback = (await db.prepare("SELECT COUNT(*) AS cnt FROM error_issues WHERE project_id = ?").bind(PROJECT_ID).first()).cnt;
     const fbExternalId = "aaaa1111bbbb2222cccc3333dddd4444";
     const fbLongText = `プレイヤー要望:\n譜面再生がC:\\Users\\Hanako\\Music\\song.oggで止まる\n連絡先: hanako@example.com\n` + "Z".repeat(4200);
-    const fbSend = () => fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: fbExternalId }, [
+    const fbSend = () => postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: fbExternalId }, [
         {
           header: { type: "feedback" },
           payload: {
@@ -582,7 +464,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
           },
         },
       ]),
-    });
+    );
 
     const fbRes1 = await fbSend();
     assert.equal(fbRes1.status, 200);
@@ -605,10 +487,9 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
     // Send 25 more unique feedbacks to verify exemption from 20-cap and 1% spike sampling
     for (let i = 1; i <= 25; i += 1) {
       const extId = `fbflood00000000000000000000000${String(i).padStart(2, "0")}`;
-      const res = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-sentry-envelope" },
-        body: buildBinaryEnvelope({ event_id: extId }, [
+      const res = await postEnvelope(
+        `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+        buildBinaryEnvelope({ event_id: extId }, [
           {
             header: { type: "feedback" },
             payload: {
@@ -619,7 +500,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
             },
           },
         ]),
-      });
+      );
       assert.equal(res.status, 200);
     }
     const totalFbCount = (await db.prepare("SELECT COUNT(*) AS cnt FROM feedback_reports WHERE project_id = ?").bind(PROJECT_ID).first()).cnt;
@@ -665,14 +546,13 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
 
     // Multi-feedback envelope: 1st inherits header event_id, 2nd gets distinct generated external_id
     const multiHeaderId = "eeee1111222243338444555566667777";
-    const multiFbRes = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: multiHeaderId }, [
+    const multiFbRes = await postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: multiHeaderId }, [
         { header: { type: "feedback" }, payload: { contexts: { feedback: { message: "Multi feedback item 1" } } } },
         { header: { type: "feedback" }, payload: { contexts: { feedback: { message: "Multi feedback item 2" } } } },
       ]),
-    });
+    );
     assert.equal(multiFbRes.status, 200);
     const multiFbRow1 = await db.prepare(
       "SELECT external_id FROM feedback_reports WHERE project_id = ? AND message = 'Multi feedback item 1'",
@@ -685,8 +565,8 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
 
     // P0-2: Feedback limiter isolation & per-project daily feedback cap isolation
     const browserMod = await importTs("worker/routes/browser.ts");
-    const storeMod = await importTs("worker/core/sentry-store.ts");
-    const budgetMod = await importTs("worker/core/budget-governor.ts");
+    const storeMod = await importTs(clipWorker);
+    const budgetMod = await importTs(clipWorker);
     budgetMod.resetBudgetGovernorCachesForTests();
 
     const makeMockEnv = (overrides) => ({
@@ -778,13 +658,12 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
 
     // P2-10: sid deduplication across init + same status vs status transition (crashed / abnormal) & different sid
     const sendSession = (sid, attrs, extra = {}) =>
-      fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-sentry-envelope" },
-        body: buildBinaryEnvelope({ dsn: `https://${publicKey}@clip.releasekit.example.com/${PROJECT_ID}` }, [
+      postEnvelope(
+        `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+        buildBinaryEnvelope({ dsn: `https://${publicKey}@clip.releasekit.example.com/${PROJECT_ID}` }, [
           { header: { type: "session" }, payload: { sid, attrs, ...extra } },
         ]),
-      });
+      );
 
     const sid1 = "11111111-2222-4333-8444-555555550001";
     const sid2 = "11111111-2222-4333-8444-555555550002";
@@ -810,10 +689,9 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
     assert.equal(prodRel.sessions_abnormal, 1);
 
     // Seed a trial issue so the UI env dropdown includes both production and trial
-    await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: "99999999aaaa4bbb8ccc000000000002" }, [
+    await postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: "99999999aaaa4bbb8ccc000000000002" }, [
         {
           header: { type: "event" },
           payload: {
@@ -824,7 +702,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
           },
         },
       ]),
-    });
+    );
 
     // Playwright real UI verification for P0-2, P1-5, P2-10
     browser = await chromium.launch({ headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
@@ -956,13 +834,12 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
     // Live Miniflare INGEST_FEEDBACK_LIMITER (30/60s) mixed-envelope check vs pure event pass
     let hitLiveFbLimit = false;
     for (let i = 0; i < 35; i += 1) {
-      const limRes = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-sentry-envelope" },
-        body: buildBinaryEnvelope({ event_id: `fblim0000000000000000000000000${String(i).padStart(2, "0")}` }, [
+      const limRes = await postEnvelope(
+        `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+        buildBinaryEnvelope({ event_id: `fblim0000000000000000000000000${String(i).padStart(2, "0")}` }, [
           { header: { type: "feedback" }, payload: { contexts: { feedback: { message: `limiter exhaust #${i}` } } } },
         ]),
-      });
+      );
       if (limRes.status === 429) {
         assert.equal(limRes.headers.get("X-Sentry-Rate-Limits"), "60:feedback");
         hitLiveFbLimit = true;
@@ -970,23 +847,21 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
       }
     }
     assert.equal(hitLiveFbLimit, true, "Expected Miniflare INGEST_FEEDBACK_LIMITER (30/60s) to trip");
-    const liveMixedRes = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: "99999999aaaa4bbb8ccc000000000077" }, [
+    const liveMixedRes = await postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: "99999999aaaa4bbb8ccc000000000077" }, [
         { header: { type: "event" }, payload: { event_id: "99999999aaaa4bbb8ccc000000000077", message: "mixed blocked" } },
         { header: { type: "feedback" }, payload: { contexts: { feedback: { message: "mixed feedback" } } } },
       ]),
-    });
+    );
     assert.equal(liveMixedRes.status, 429);
     assert.equal(liveMixedRes.headers.get("X-Sentry-Rate-Limits"), "60:feedback");
-    const livePureErrRes = await fetch(`${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: buildBinaryEnvelope({ event_id: "99999999aaaa4bbb8ccc000000000078" }, [
+    const livePureErrRes = await postEnvelope(
+      `${base}/api/${PROJECT_ID}/envelope/?sentry_key=${publicKey}`,
+      buildBinaryEnvelope({ event_id: "99999999aaaa4bbb8ccc000000000078" }, [
         { header: { type: "event" }, payload: { event_id: "99999999aaaa4bbb8ccc000000000078", message: "pure error allowed" } },
       ]),
-    });
+    );
     assert.equal(livePureErrRes.status, 200);
 
     // P0-2 + P2-10 Cron cleanup: 180d feedback & expired session_dedup
@@ -1033,7 +908,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
 
     // Symbolicator container transient error log + Cron staged pending minidump retry + resymbolicateIssue batch
     budgetMod.resetBudgetGovernorCachesForTests();
-    const symbolicatorMod = await importTs("worker/core/symbolicator.ts");
+    const symbolicatorMod = await importTs(clipWorker);
     const makeMockSymbolicatorBinding = (handler) => ({
       idFromName: () => "default",
       get: () => ({ fetch: handler }),

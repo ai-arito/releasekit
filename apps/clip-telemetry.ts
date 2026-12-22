@@ -8,5 +8,6 @@ export function clipTelemetry(clipDsn: string) {
   return {
     dsn: sdkDsn.href,
     tunnel: `${origin}/api${pathname}/envelope/?sentry_key=${username}`,
+    enabled: true,
   };
 }

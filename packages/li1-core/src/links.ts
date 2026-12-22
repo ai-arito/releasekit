@@ -1,9 +1,11 @@
+import { blockedDestinationHost } from "./destination-host";
+import { enqueuePurgeSql, INSERT_LINK_AUDIT } from "./link-statements";
 import { z } from "zod";
 import type { LinkSource } from "@service-arito/brand/contracts";
 import { now, randomToken } from "./crypto";
 import { Li1ApiError } from "./http";
 import { circleCacheTag, linkCacheTag, queuePurge } from "./link-cache";
-import type { Li1AuthorizationContext, Li1Permission, Li1Runtime } from "./runtime";
+import type { Li1AuthorizationContext, Li1AuthorizedCircle, Li1Permission, Li1Runtime } from "./runtime";
 
 export type LinkRow = {
   id: string;
@@ -80,6 +82,9 @@ export function normalizeDestinationUrl(value: string): string {
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) {
     throw new Li1ApiError(422, "INVALID_DESTINATION_URL", "httpまたはhttpsのリンク先URLを入力してください。");
   }
+  if (blockedDestinationHost(url)) {
+    throw new Li1ApiError(422, "INVALID_DESTINATION_URL", "公開されたURLを入力してください。");
+  }
   url.hostname = url.hostname.replace(/\.+$/u, "");
   if (url.hostname === "links.releasekit.example.com" || url.hostname === "li1.releasekit.example.com") {
     throw new Li1ApiError(422, "LI1_DESTINATION_NOT_ALLOWED", "links.releasekit.example.com と li1.releasekit.example.com の URL はリンク先に指定できません。");
@@ -100,7 +105,7 @@ export function circleWithPermission(
   authorization: Li1AuthorizationContext,
   circleId: string,
   permission: Li1Permission,
-): Li1AuthorizationContext["circles"][number] {
+): Li1AuthorizedCircle {
   const circle = authorization.circles.find((item) => item.id === circleId);
   if (!circle || !circle.permissions.includes(permission)) {
     throw new Li1ApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。", { permission });
@@ -108,7 +113,7 @@ export function circleWithPermission(
   return circle;
 }
 
-function workInCircle(circle: Li1AuthorizationContext["circles"][number], workId: string): string {
+function workInCircle(circle: Li1AuthorizedCircle, workId: string): string {
   if (!circle.works.some((work) => work.id === workId)) {
     if (circle.workScoped === true) {
       throw new Li1ApiError(403, "WORK_NOT_GRANTED", "この連携では指定された作品にアクセスできません。", { workId });
@@ -119,7 +124,7 @@ function workInCircle(circle: Li1AuthorizationContext["circles"][number], workId
 }
 
 export function assertWorkScopeForExisting(
-  circle: Li1AuthorizationContext["circles"][number],
+  circle: Li1AuthorizedCircle,
   existing: Pick<LinkRow, "work_id">,
 ): void {
   if (circle.workScoped !== true) return;
@@ -191,10 +196,10 @@ export async function listLinks(
     throw new Li1ApiError(422, "VALIDATION_ERROR", "作品と「作品なし」は同時に指定できません。");
   }
   await runtime.limitRead(`actor:${authorization.account.id}`);
-  if (input.workId !== undefined) workInCircle(circleWithPermission(authorization, input.circleId!, "link.view"), input.workId);
   const circles = input.circleId !== undefined
     ? [circleWithPermission(authorization, input.circleId, "link.view")]
     : authorization.circles.filter((circle) => circle.permissions.includes("link.view"));
+  if (input.workId !== undefined) workInCircle(circles[0]!, input.workId);
   const unscopedCircles = circles.filter((circle) => circle.workScoped !== true);
   const scopedCircles = circles.filter((circle) => circle.workScoped === true && circle.works.length > 0);
   if (unscopedCircles.length === 0 && (scopedCircles.length === 0 || input.withoutWork)) {
@@ -206,65 +211,52 @@ export async function listLinks(
   const lowerNeedle = needle.toLowerCase();
   const matchedWorkIds = needle === "" ? [] : works.filter((work) => work.name.toLowerCase().includes(lowerNeedle)).map((work) => work.id);
   const workRanks = sort === "work" ? works.sort((a, b) => a.name.localeCompare(b.name, "ja")).map((work) => work.id) : [];
-  const whereParts: string[] = [];
   const whereParams: (string | number)[] = [];
-  const unscopedScope = unscopedCircles.length === 1
-    ? { clause: "circle_id = ?", params: [unscopedCircles[0]!.id] }
-    : { clause: "circle_id IN (SELECT value FROM json_each(?))", params: [JSON.stringify(unscopedCircles.map((circle) => circle.id))] };
-  const scopedScope = scopedCircles.length === 1
-    ? {
-        circleClause: "circle_id = ?",
-        workClause: "work_id IN (SELECT value FROM json_each(?))",
-        params: [scopedCircles[0]!.id, JSON.stringify(scopedCircles[0]!.works.map((work) => work.id))],
-      }
-    : {
-        circleClause: "circle_id IN (SELECT value FROM json_each(?))",
-        workClause: "(circle_id || ':' || work_id) IN (SELECT value FROM json_each(?))",
-        params: [
-          JSON.stringify(scopedCircles.map((circle) => circle.id)),
-          JSON.stringify(scopedCircles.flatMap((circle) => circle.works.map((work) => `${circle.id}:${work.id}`))),
-        ],
-      };
-  if (scopedCircles.length === 0) {
-    whereParts.push(unscopedScope.clause);
-    whereParams.push(...unscopedScope.params);
-  } else if (unscopedCircles.length === 0) {
-    whereParts.push(scopedScope.circleClause);
-    whereParams.push(scopedScope.params[0]!);
-    if (input.workId === undefined) {
-      whereParts.push(scopedScope.workClause);
-      whereParams.push(scopedScope.params[1]!);
+  function circleFilter(group: Li1AuthorizedCircle[]) {
+    if (group.length === 1) {
+      whereParams.push(group[0]!.id);
+      return "circle_id = ?";
     }
-  } else {
-    whereParts.push(`(${unscopedScope.clause} OR (${scopedScope.circleClause} AND ${scopedScope.workClause}))`);
-    whereParams.push(...unscopedScope.params, ...scopedScope.params);
+    whereParams.push(JSON.stringify(group.map(circle => circle.id)));
+    return "circle_id IN (SELECT value FROM json_each(?))";
   }
+
+  const scopes: string[] = [];
+  if (unscopedCircles.length) scopes.push(circleFilter(unscopedCircles));
+  if (scopedCircles.length) {
+    const scope = circleFilter(scopedCircles);
+    if (input.workId !== undefined) {
+      scopes.push(scope);
+    } else {
+      const single = scopedCircles.length === 1;
+      const key = single ? "work_id" : "(circle_id || ':' || work_id)";
+      whereParams.push(JSON.stringify(scopedCircles.flatMap(circle =>
+        circle.works.map(work => single ? work.id : `${circle.id}:${work.id}`),
+      )));
+      scopes.push(`${scope} AND ${key} IN (SELECT value FROM json_each(?))`);
+    }
+  }
+  const whereParts = [scopes.length === 1 ? scopes[0]! : `(${scopes.join(" OR ")})`];
   if (input.workId !== undefined) { whereParts.push("work_id = ?"); whereParams.push(input.workId); }
   if (input.withoutWork) { whereParts.push("work_id IS NULL"); }
   if (input.source !== undefined) { whereParts.push("source = ?"); whereParams.push(input.source); }
   if (needle !== "") {
-    if (matchedWorkIds.length > 0) {
-      whereParts.push("(instr(lower(code), lower(?)) > 0 OR instr(lower(destination_url), lower(?)) > 0 OR instr(lower(memo), lower(?)) > 0 OR work_id IN (SELECT value FROM json_each(?)))");
-      whereParams.push(needle, needle, needle, JSON.stringify(matchedWorkIds));
-    } else {
-      whereParts.push("(instr(lower(code), lower(?)) > 0 OR instr(lower(destination_url), lower(?)) > 0 OR instr(lower(memo), lower(?)) > 0)");
-      whereParams.push(needle, needle, needle);
+    const terms = ["code", "destination_url", "memo"].map(column => `instr(lower(${column}), lower(?)) > 0`);
+    whereParams.push(needle, needle, needle);
+    if (matchedWorkIds.length) {
+      terms.push("work_id IN (SELECT value FROM json_each(?))");
+      whereParams.push(JSON.stringify(matchedWorkIds));
     }
+    whereParts.push(`(${terms.join(" OR ")})`);
   }
   const whereSql = whereParts.join(" AND ");
-  const listSql = sort === "work"
-    ? `WITH work_order AS MATERIALIZED (SELECT value AS ranked_work_id, key AS work_rank FROM json_each(?))
-       SELECT ${LINK_SELECT}
-       FROM links LEFT JOIN work_order ON ranked_work_id = links.work_id
-       WHERE ${whereSql}
-       ORDER BY ${ORDER_BY[sort]} LIMIT ? OFFSET ?`
-    : `SELECT ${LINK_SELECT}
-       FROM links
-       WHERE ${whereSql}
-       ORDER BY ${ORDER_BY[sort]} LIMIT ? OFFSET ?`;
-  const listParams: (string | number)[] = sort === "work"
-    ? [JSON.stringify(workRanks), ...whereParams, LINK_PAGE_SIZE + 1, offset]
-    : [...whereParams, LINK_PAGE_SIZE + 1, offset];
+  const ranked = sort === "work";
+  const listSql = `
+    ${ranked ? "WITH work_order AS MATERIALIZED (SELECT value AS ranked_work_id, key AS work_rank FROM json_each(?))" : ""}
+    SELECT ${LINK_SELECT} FROM links ${ranked ? "LEFT JOIN work_order ON ranked_work_id = links.work_id" : ""}
+    WHERE ${whereSql} ORDER BY ${ORDER_BY[sort]} LIMIT ? OFFSET ?`;
+  const listParams = [...whereParams, LINK_PAGE_SIZE + 1, offset];
+  if (ranked) listParams.unshift(JSON.stringify(workRanks));
   const [rowsResult, countResult] = await runtime.db.batch([
     runtime.db.prepare(listSql).bind(...listParams),
     runtime.db.prepare(`SELECT COUNT(*) AS total FROM links WHERE ${whereSql}`).bind(...whereParams),
@@ -351,9 +343,26 @@ export async function createLink(
   throw new Li1ApiError(503, "CODE_GENERATION_FAILED", "固定URLを作成できませんでした。もう一度お試しください。");
 }
 
+function linkNotFound() {
+  return new Li1ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
+}
+
+export async function authorizedExistingLink(
+  db: D1Database,
+  authorization: Li1AuthorizationContext,
+  linkId: string,
+  permission: Li1Permission,
+) {
+  const existing = await existingLink(db, linkId);
+  if (!authorization.circles.some((circle) => circle.id === existing.circle_id)) throw linkNotFound();
+  const circle = circleWithPermission(authorization, existing.circle_id, permission);
+  assertWorkScopeForExisting(circle, existing);
+  return { existing, circle };
+}
+
 export async function existingLink(db: D1Database, linkId: string): Promise<LinkRow> {
   const existing = await db.prepare(`SELECT ${LINK_SELECT} FROM links WHERE id = ?`).bind(linkId).first<LinkRow>();
-  if (!existing) throw new Li1ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
+  if (!existing) throw linkNotFound();
   return existing;
 }
 
@@ -367,83 +376,68 @@ export async function updateLink(
   if (input.destinationUrl === undefined && input.forwardQuery === undefined && input.memo === undefined && input.workId === undefined) {
     throw new Li1ApiError(422, "VALIDATION_ERROR", "変更する項目を指定してください。");
   }
-  const existing = await existingLink(runtime.db, input.linkId);
-  const circle = circleWithPermission(authorization, existing.circle_id, "link.update");
-  assertWorkScopeForExisting(circle, existing);
-  if (circle.workScoped === true && input.workId === null) {
-    throw new Li1ApiError(403, "WORK_SCOPE_RESTRICTED", "作品制限付きの連携では作品の紐付けを解除できません。");
-  }
-  const workId = input.workId === undefined ? undefined : input.workId === null ? null : workInCircle(circle, input.workId);
+  const { existing, circle } = await authorizedExistingLink(runtime.db, authorization, input.linkId, "link.update");
+  const workId = input.workId === undefined ? undefined : checkedWorkId(circle, input.workId);
   await runtime.limitOperation(operationKey(authorization, existing.circle_id));
   const destinationUrl = input.destinationUrl === undefined ? undefined : normalizeDestinationUrl(input.destinationUrl);
   const forwardQuery = input.forwardQuery === undefined ? undefined : input.forwardQuery ? 1 : 0;
   const memo = input.memo === undefined ? undefined : normalizeMemo(input.memo);
   const updatedAt = now();
   const audits: D1PreparedStatement[] = [];
+  const nextUrl = destinationUrl === undefined ? null : auditableUrl(destinationUrl);
+  const exact = destinationUrl === undefined ? null : Number(nextUrl === destinationUrl);
   if (destinationUrl !== undefined) {
     audits.push(runtime.db.prepare(
-      `INSERT INTO link_audit (id, link_id, circle_id, actor_user_id, action, destination_before, destination_after,
-         destination_after_exact, value_before, value_after, created_at)
+      `${INSERT_LINK_AUDIT}
        SELECT ?1, id, circle_id, ?2, 'update_destination', ${BEFORE_URL}, ?3, ?4, NULL, NULL, ?5
        FROM links WHERE id = ?6 AND circle_id = ?7`,
-    ).bind(crypto.randomUUID(), authorization.account.id, auditableUrl(destinationUrl),
-      auditableUrl(destinationUrl) === destinationUrl ? 1 : 0, updatedAt, existing.id, existing.circle_id));
+    ).bind(crypto.randomUUID(), authorization.account.id, nextUrl, exact, updatedAt, existing.id, existing.circle_id));
   }
   if (forwardQuery !== undefined) {
     audits.push(runtime.db.prepare(
-      `INSERT INTO link_audit (id, link_id, circle_id, actor_user_id, action, destination_before, destination_after,
-         destination_after_exact, value_before, value_after, created_at)
+      `${INSERT_LINK_AUDIT}
        SELECT ?1, id, circle_id, ?2, 'update_forward_query', ${BEFORE_URL}, COALESCE(?3, ${BEFORE_URL}),
          COALESCE(?4, CASE WHEN ${BEFORE_URL} = destination_url THEN 1 ELSE 0 END),
          CASE WHEN forward_query = 1 THEN 'on' ELSE 'off' END, CASE WHEN ?9 = 1 THEN 'on' ELSE 'off' END, ?5
        FROM links WHERE id = ?6 AND circle_id = ?7 AND (?8 = 0 OR forward_query <> ?9)`,
     ).bind(crypto.randomUUID(), authorization.account.id,
-      destinationUrl === undefined ? null : auditableUrl(destinationUrl),
-      destinationUrl === undefined ? null : auditableUrl(destinationUrl) === destinationUrl ? 1 : 0,
+      nextUrl, exact,
       updatedAt, existing.id, existing.circle_id, destinationUrl === undefined ? 0 : 1, forwardQuery));
   }
-  if (memo !== undefined) {
+  const metadata = [
+    { column: "memo", action: "update_memo", value: memo },
+    { column: "COALESCE(work_id, '')", action: "update_work", value: workId },
+  ];
+  for (const { column, action, value } of metadata) {
+    if (value === undefined) continue;
     audits.push(runtime.db.prepare(
-      `INSERT INTO link_audit (id, link_id, circle_id, actor_user_id, action, destination_before, destination_after,
-         destination_after_exact, value_before, value_after, created_at)
-       SELECT ?1, id, circle_id, ?2, 'update_memo', NULL, NULL, NULL, memo, ?3, ?4
-       FROM links WHERE id = ?5 AND circle_id = ?6 AND memo <> ?3`,
-    ).bind(crypto.randomUUID(), authorization.account.id, memo, updatedAt, existing.id, existing.circle_id));
+      `${INSERT_LINK_AUDIT}
+       SELECT ?1, id, circle_id, ?2, '${action}', NULL, NULL, NULL, ${column}, ?3, ?4
+       FROM links WHERE id = ?5 AND circle_id = ?6 AND ${column} <> ?3`,
+    ).bind(crypto.randomUUID(), authorization.account.id, value ?? "", updatedAt, existing.id, existing.circle_id));
   }
-  if (workId !== undefined) {
-    audits.push(runtime.db.prepare(
-      `INSERT INTO link_audit (id, link_id, circle_id, actor_user_id, action, destination_before, destination_after,
-         destination_after_exact, value_before, value_after, created_at)
-       SELECT ?1, id, circle_id, ?2, 'update_work', NULL, NULL, NULL, COALESCE(work_id, ''), ?3, ?4
-       FROM links WHERE id = ?5 AND circle_id = ?6 AND COALESCE(work_id, '') <> ?3`,
-    ).bind(crypto.randomUUID(), authorization.account.id, workId ?? "", updatedAt, existing.id, existing.circle_id));
-  }
-  const assignments: string[] = [];
-  const values: (string | number | null)[] = [];
-  if (destinationUrl !== undefined) { assignments.push("destination_url = ?"); values.push(destinationUrl); }
-  if (forwardQuery !== undefined) { assignments.push("forward_query = ?"); values.push(forwardQuery); }
-  if (memo !== undefined) { assignments.push("memo = ?"); values.push(memo); }
-  if (workId !== undefined) { assignments.push("work_id = ?"); values.push(workId); }
-  assignments.push("updated_at = ?");
+  const patch = { destination_url: destinationUrl, forward_query: forwardQuery, memo, work_id: workId, updated_at: updatedAt };
+  const fields = Object.entries(patch).filter(([, value]) => value !== undefined);
+  const assignments = fields.map(([column]) => `${column} = ?`);
+  const values = fields.map(([, value]) => value);
   const touchesRedirect = destinationUrl !== undefined || forwardQuery !== undefined;
   const selectLink = `SELECT ${LINK_SELECT} FROM links WHERE id = ? AND circle_id = ?`;
   const statements: D1PreparedStatement[] = [
     runtime.db.prepare(selectLink).bind(existing.id, existing.circle_id),
     ...audits,
     runtime.db.prepare(`UPDATE links SET ${assignments.join(", ")} WHERE id = ? AND circle_id = ?`)
-      .bind(...values, updatedAt, existing.id, existing.circle_id),
+      .bind(...values, existing.id, existing.circle_id),
   ];
   if (touchesRedirect) {
     statements.push(runtime.db.prepare(
-      `INSERT INTO cache_purges (tag, requested_at) SELECT ?1, ?2 FROM links WHERE id = ?3 AND circle_id = ?4
-       ON CONFLICT (tag) DO UPDATE SET requested_at = excluded.requested_at`,
+      enqueuePurgeSql(`SELECT ?1, ?2 FROM links WHERE id = ?3 AND circle_id = ?4`),
     ).bind(linkCacheTag(existing.code), updatedAt, existing.id, existing.circle_id));
   }
   statements.push(runtime.db.prepare(selectLink).bind(existing.id, existing.circle_id));
   const results = await runtime.db.batch<LinkRow>(statements);
   const before = results[0]?.results[0];
   const after = results[results.length - 1]?.results[0];
-  if (!before || !after) throw new Li1ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
+  if (!before || !after) throw linkNotFound();
   if (touchesRedirect) runtime.flushPublicCachePurges();
   return {
     ...managedLink(after, authorization, runtime.shortOrigin),
@@ -456,17 +450,9 @@ export async function updateLinkMemo(
   authorization: Li1AuthorizationContext,
   input: { linkId: string; memo: string },
 ): Promise<ManagedLink> {
-  const existing = await existingLink(runtime.db, input.linkId);
-  const circle = circleWithPermission(authorization, existing.circle_id, "link.update");
-  assertWorkScopeForExisting(circle, existing);
+  const { existing } = await authorizedExistingLink(runtime.db, authorization, input.linkId, "link.update");
   await runtime.limitOperation(operationKey(authorization, existing.circle_id));
-  const memo = normalizeMemo(input.memo);
-  const updatedAt = now();
-  await runtime.db.batch([
-    runtime.db.prepare("UPDATE links SET memo = ?, updated_at = ? WHERE id = ?").bind(memo, updatedAt, existing.id),
-    auditLink(runtime.db, authorization.account.id, existing, "update_memo", {}, { before: existing.memo, after: memo }),
-  ]);
-  return managedLink({ ...existing, memo, updated_at: updatedAt }, authorization, runtime.shortOrigin);
+  return updateMetadata(runtime, authorization, existing, "memo", normalizeMemo(input.memo));
 }
 
 export async function updateLinkWork(
@@ -474,24 +460,43 @@ export async function updateLinkWork(
   authorization: Li1AuthorizationContext,
   input: { linkId: string; workId: string | null },
 ): Promise<ManagedLink> {
-  const existing = await existingLink(runtime.db, input.linkId);
-  const circle = circleWithPermission(authorization, existing.circle_id, "link.update");
-  assertWorkScopeForExisting(circle, existing);
+  const { existing, circle } = await authorizedExistingLink(runtime.db, authorization, input.linkId, "link.update");
   const workId = checkedWorkId(circle, input.workId);
   await runtime.limitOperation(operationKey(authorization, existing.circle_id));
-  const updatedAt = now();
-  await runtime.db.batch([
-    runtime.db.prepare("UPDATE links SET work_id = ?, updated_at = ? WHERE id = ?").bind(workId, updatedAt, existing.id),
-    auditLink(runtime.db, authorization.account.id, existing, "update_work", {}, { before: existing.work_id ?? "", after: workId ?? "" }),
-  ]);
-  return managedLink({ ...existing, work_id: workId, updated_at: updatedAt }, authorization, runtime.shortOrigin);
+  return updateMetadata(runtime, authorization, existing, "work_id", workId);
 }
 
-function checkedWorkId(circle: Li1AuthorizationContext["circles"][number], workId: string | null) {
+async function updateMetadata<K extends "memo" | "work_id">(
+  runtime: Li1Runtime, authorization: Li1AuthorizationContext, existing: LinkRow, column: K, value: LinkRow[K],
+) {
+  const updatedAt = now();
+  const action = column === "memo" ? "update_memo" : "update_work";
+  await runtime.db.batch([
+    runtime.db.prepare(`UPDATE links SET ${column} = ?, updated_at = ? WHERE id = ?`).bind(value, updatedAt, existing.id),
+    auditLink(runtime.db, authorization.account.id, existing, action, {}, { before: existing[column] ?? "", after: value ?? "" }),
+  ]);
+  return managedLink({ ...existing, [column]: value, updated_at: updatedAt }, authorization, runtime.shortOrigin);
+}
+
+function checkedWorkId(circle: Li1AuthorizedCircle, workId: string | null) {
   if (circle.workScoped === true && workId === null) {
     throw new Li1ApiError(403, "WORK_SCOPE_RESTRICTED", "作品制限付きの連携では作品の紐付けを解除できません。");
   }
   return workId === null ? null : workInCircle(circle, workId);
+}
+
+function linkScope(circle: Li1AuthorizedCircle, ids?: string[]) {
+  const params = [circle.id];
+  let clause = "circle_id = ?";
+  if (ids) {
+    clause += " AND links.id IN (SELECT value FROM json_each(?))";
+    params.push(JSON.stringify(ids));
+  }
+  if (circle.workScoped) {
+    clause += " AND work_id IN (SELECT value FROM json_each(?))";
+    params.push(JSON.stringify(circle.works.map(work => work.id)));
+  }
+  return { clause, params };
 }
 
 const bulkFields = { circleId: z.uuid(), linkIds: z.array(z.uuid()).min(1).max(50) };
@@ -513,12 +518,8 @@ export async function bulkChangeLinks(
   await runtime.limitOperation(operationKey(authorization, circleId));
 
   const ids = [...new Set(input.linkIds)];
-  const params = [circleId, JSON.stringify(ids)];
-  let scope = "circle_id = ? AND links.id IN (SELECT value FROM json_each(?))";
-  if (circle.workScoped) {
-    scope += " AND work_id IN (SELECT value FROM json_each(?))";
-    params.push(JSON.stringify(circle.works.map(work => work.id)));
-  }
+  const { clause, params } = linkScope(circle, ids);
+  let scope = clause;
   scope += " AND NOT EXISTS (SELECT 1 FROM link_suspensions s WHERE s.code = links.code)";
   if (action === "delete") scope += " AND source = 'manual'";
   const changed = scope + (action === "pause" ? " AND paused_at IS NULL" : action === "resume" ? " AND paused_at IS NOT NULL" : "");
@@ -535,9 +536,7 @@ export async function bulkChangeLinks(
         JSON.stringify(Object.fromEntries(ids.map(id => [id, crypto.randomUUID()]))), ...params),
   ];
   if (action !== "set_work") {
-    statements.push(db.prepare(`INSERT INTO cache_purges (tag, requested_at)
-      SELECT 'li1-link-' || lower(hex(code)), ? FROM links WHERE ${changed}
-      ON CONFLICT (tag) DO UPDATE SET requested_at = excluded.requested_at`).bind(updatedAt, ...params));
+    statements.push(db.prepare(enqueuePurgeSql(`SELECT 'li1-link-' || lower(hex(code)), ? FROM links WHERE ${changed}`)).bind(updatedAt, ...params));
   }
   if (action === "delete") {
     statements.unshift(select);
@@ -563,9 +562,7 @@ export async function deleteLink(
   authorization: Li1AuthorizationContext,
   input: { linkId: string },
 ): Promise<{ deleted: true; id: string; code: string }> {
-  const existing = await existingLink(runtime.db, input.linkId);
-  const circle = circleWithPermission(authorization, existing.circle_id, "link.delete");
-  assertWorkScopeForExisting(circle, existing);
+  const { existing } = await authorizedExistingLink(runtime.db, authorization, input.linkId, "link.delete");
   await runtime.limitOperation(operationKey(authorization, existing.circle_id));
   const [result] = await runtime.db.batch([
     runtime.db.prepare("DELETE FROM links WHERE id = ?").bind(existing.id),
@@ -573,7 +570,7 @@ export async function deleteLink(
     queuePurge(runtime.db, [linkCacheTag(existing.code)]),
   ]);
   if (!result || result.meta.changes < 1) {
-    throw new Li1ApiError(404, "LINK_NOT_FOUND", "リンクが見つかりません。");
+    throw linkNotFound();
   }
   runtime.flushPublicCachePurges();
   return { deleted: true, id: existing.id, code: existing.code };
@@ -588,8 +585,7 @@ export function auditLink(
   values: { before?: string; after?: string } = {},
 ): D1PreparedStatement {
   return db.prepare(
-    `INSERT INTO link_audit (id, link_id, circle_id, actor_user_id, action, destination_before, destination_after, destination_after_exact,
-       value_before, value_after, created_at)
+    `${INSERT_LINK_AUDIT}
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).bind(
     crypto.randomUUID(),
@@ -610,23 +606,14 @@ export async function applyCircleLifecycle(
   runtime: Pick<Li1Runtime, "db" | "flushPublicCachePurges">,
   input: { circleId: string; event: "deletion_requested" | "deleted" },
 ): Promise<{ circleId: string; event: "deletion_requested" | "deleted" }> {
-  const purge = queuePurge(runtime.db, [circleCacheTag(input.circleId)]);
-  if (input.event === "deletion_requested") {
-    await runtime.db.batch([
-      runtime.db.prepare("INSERT INTO suspended_circles (circle_id, suspended_at) VALUES (?, ?) ON CONFLICT (circle_id) DO NOTHING")
-        .bind(input.circleId, now()),
-      purge,
-    ]);
-  } else {
-    await runtime.db.batch([
-      runtime.db.prepare("DELETE FROM links WHERE circle_id = ?").bind(input.circleId),
-      runtime.db.prepare("DELETE FROM link_audit WHERE circle_id = ?").bind(input.circleId),
-      runtime.db.prepare("DELETE FROM link_issuances WHERE circle_id = ?").bind(input.circleId),
-      runtime.db.prepare("DELETE FROM link_source_backfills WHERE circle_id = ?").bind(input.circleId),
-      runtime.db.prepare("DELETE FROM suspended_circles WHERE circle_id = ?").bind(input.circleId),
-      purge,
-    ]);
-  }
+  const { db } = runtime;
+  const purge = queuePurge(db, [circleCacheTag(input.circleId)]);
+  const changes = input.event === "deletion_requested"
+    ? [db.prepare("INSERT INTO suspended_circles (circle_id, suspended_at) VALUES (?, ?) ON CONFLICT (circle_id) DO NOTHING")
+        .bind(input.circleId, now())]
+    : ["links", "link_audit", "link_issuances", "link_source_backfills", "suspended_circles"]
+        .map(table => db.prepare(`DELETE FROM ${table} WHERE circle_id = ?`).bind(input.circleId));
+  await db.batch([...changes, purge]);
   runtime.flushPublicCachePurges();
   return input;
 }
@@ -645,13 +632,8 @@ export async function listLinksByIds(
   const circle = circleWithPermission(authorization, circleId, "link.view");
   if (ids.length === 0) return [];
   if (circle.workScoped === true && circle.works.length === 0) return [];
-  const scopeSql = circle.workScoped === true ? " AND work_id IN (SELECT value FROM json_each(?))" : "";
-  const params = circle.workScoped === true
-    ? [circleId, JSON.stringify(ids), JSON.stringify(circle.works.map((work) => work.id))]
-    : [circleId, JSON.stringify(ids)];
-  const rows = await runtime.db.prepare(
-    `SELECT ${LINK_SELECT} FROM links WHERE circle_id = ? AND id IN (SELECT value FROM json_each(?))${scopeSql}`,
-  ).bind(...params).all<LinkRow>();
+  const { clause, params } = linkScope(circle, ids);
+  const rows = await runtime.db.prepare(`SELECT ${LINK_SELECT} FROM links WHERE ${clause}`).bind(...params).all<LinkRow>();
   const byId = new Map(rows.results.map((row) => [row.id, row]));
   return ids.flatMap((id) => {
     const row = byId.get(id);
@@ -677,21 +659,15 @@ export async function exportLinksCsv(
 ): Promise<string> {
   const circle = circleWithPermission(authorization, circleId, "link.view");
   await runtime.limitRead(`actor:${authorization.account.id}`);
-  const rows = circle.workScoped === true && circle.works.length === 0
-    ? { results: [] as Omit<LinkRow, "suspended" | "paused_at" | "schedule">[] }
-    : await (() => {
-        const scopeSql = circle.workScoped === true ? " AND work_id IN (SELECT value FROM json_each(?))" : "";
-        const params = circle.workScoped === true
-          ? [circle.id, JSON.stringify(circle.works.map((work) => work.id))]
-          : [circle.id];
-        return runtime.db.prepare(
-          `SELECT ${LINK_COLUMNS} FROM links WHERE circle_id = ?${scopeSql} ORDER BY created_at ASC, id ASC`,
-        ).bind(...params).all<Omit<LinkRow, "suspended" | "paused_at" | "schedule">>();
-      })();
+  const { clause, params } = linkScope(circle);
+  const rows = circle.workScoped === true && !circle.works.length
+    ? []
+    : (await runtime.db.prepare(`SELECT ${LINK_COLUMNS} FROM links WHERE ${clause} ORDER BY created_at ASC, id ASC`)
+        .bind(...params).all<Omit<LinkRow, "suspended" | "paused_at" | "schedule">>()).results;
   const workNames = new Map(circle.works.map((work) => [work.id, work.name]));
   const lines = [
     ["固定URL", "リンク先URL", "クエリを引き継ぐ", "メモ", "作品", "作成日時", "更新日時"],
-    ...rows.results.map((row) => [
+    ...rows.map((row) => [
       `${runtime.shortOrigin}/${row.code}`,
       row.destination_url,
       row.forward_query === 1 ? "はい" : "いいえ",

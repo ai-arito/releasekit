@@ -1,3 +1,4 @@
+import { copyText as writeClipboard } from "../../shared/clipboard";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Modal, Skeleton, Tabs, type TabOption } from "@service-arito/ui";
 import { ArrowSquareOut, Check, Copy, ShareNetwork } from "@phosphor-icons/react";
@@ -31,41 +32,37 @@ function parseMarkdown(source: string): Block[] {
   const lines = source.replace(/\r\n?/gu, "\n").split("\n");
   const blocks: Block[] = [];
   let index = 0;
+  function takeWhile(matches: (line: string) => boolean) {
+    const start = index;
+    while (index < lines.length && matches(lines[index]!)) index++;
+    return lines.slice(start, index);
+  }
+
+  const fence = "```";
   while (index < lines.length) {
     const line = lines[index]!;
-    if (line.startsWith("```")) {
-      const body: string[] = [];
-      index += 1;
-      while (index < lines.length && !lines[index]!.startsWith("```")) body.push(lines[index++]!);
-      index += 1;
-      blocks.push({ kind: "code", text: body.join("\n") });
-      continue;
-    }
     const heading = /^(#{1,3})\s+(.*)$/u.exec(line);
-    if (heading) {
+    if (!line.trim()) {
+      index++;
+    } else if (line.startsWith(fence)) {
+      index++;
+      blocks.push({ kind: "code", text: takeWhile(row => !row.startsWith(fence)).join("\n") });
+      index++;
+    } else if (heading) {
       const level = heading[1]!.length;
       if (level > 1) blocks.push({ kind: "heading", level: level === 2 ? 2 : 3, text: heading[2]!.trim() });
-      index += 1;
-      continue;
-    }
-    if (line.startsWith("|")) {
-      const header = tableCells(line);
+      index++;
+    } else if (line.startsWith("|")) {
       index += 2;
-      const rows: string[][] = [];
-      while (index < lines.length && lines[index]!.startsWith("|")) rows.push(tableCells(lines[index++]!));
-      blocks.push({ kind: "table", header, rows });
-      continue;
-    }
-    if (line.startsWith("- ")) {
-      const items: string[] = [];
-      while (index < lines.length && lines[index]!.startsWith("- ")) items.push(lines[index++]!.slice(2));
+      const rows = takeWhile(row => row.startsWith("|")).map(tableCells);
+      blocks.push({ kind: "table", header: tableCells(line), rows });
+    } else if (line.startsWith("- ")) {
+      const items = takeWhile(row => row.startsWith("- ")).map(row => row.slice(2));
       blocks.push({ kind: "list", items });
-      continue;
+    } else {
+      const text = takeWhile(row => !!row.trim() && !/^(```|#{1,3}\s|\||- )/u.test(row));
+      blocks.push({ kind: "paragraph", text: text.join("\n") });
     }
-    if (!line.trim()) { index += 1; continue; }
-    const text: string[] = [];
-    while (index < lines.length && lines[index]!.trim() && !/^(```|#{1,3}\s|\||- )/u.test(lines[index]!)) text.push(lines[index++]!);
-    blocks.push({ kind: "paragraph", text: text.join("\n") });
   }
   return blocks;
 }
@@ -85,23 +82,17 @@ function decodeAnchor(raw: string): string {
 function safeDocHref(rawHref: string): string | null {
   const trimmed = rawHref.trim();
   if (!trimmed || trimmed.startsWith("//")) return null;
-  if (
-    trimmed.startsWith("/") ||
-    trimmed.startsWith("./") ||
-    trimmed.startsWith("../") ||
-    trimmed.startsWith("#")
-  ) {
-    return trimmed;
-  }
+  if (["/", "./", "../", "#"].some(prefix => trimmed.startsWith(prefix))) return trimmed;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-      return parsed.href;
-    }
+    return ["https:", "http:"].includes(parsed.protocol) ? parsed.href : null;
   } catch {
     return null;
   }
-  return null;
+}
+
+function DocAnchor({ id, text, onAnchor }: { id: string; text: string; onAnchor: (id: string) => void }) {
+  return <a href={`#${id}`} onClick={event => { event.preventDefault(); onAnchor(id); }}>{text}</a>;
 }
 
 function Inline({ text, onAnchor }: { text: string; onAnchor: (id: string) => void }) {
@@ -118,7 +109,7 @@ function Inline({ text, onAnchor }: { text: string; onAnchor: (id: string) => vo
         parts.push(label);
       } else if (safeHref.startsWith("#")) {
         const id = headingId(decodeAnchor(safeHref.slice(1)));
-        parts.push(<a key={match.index} href={`#${id}`} onClick={(event) => { event.preventDefault(); onAnchor(id); }}>{label}</a>);
+        parts.push(<DocAnchor key={match.index} id={id} text={label!} onAnchor={onAnchor} />);
       } else {
         parts.push(<a key={match.index} href={safeHref} target="_blank" rel="noopener noreferrer">{label}</a>);
       }
@@ -146,6 +137,12 @@ function buildShareTemplate(options: {
   lines.push("※一度組み込んでいただければ、今後の画像差し替えやセール期間の設定はこちらの管理画面で行います。");
   return lines.join("\n");
 }
+
+const toolSteps = [
+  { title: "RPGツクール MZ / MV", body: <p>タイトル画面やメニューからバナーを表示するには、JavaScript プラグインから上の配信 URL を読み込み、返ってきた画像とリンク先を表示します。そのまま使えるコード例は「技術仕様（開発者向け）」タブに用意しています。</p> },
+  { title: "ティラノスクリプト／ティラノビルダー", body: <p><code>[iscript]</code> またはプラグイン内で上の配信 URL を取得し、返ってきた画像 URL を画面に表示します。通信に失敗したときは何も出さない（または前回の画像を残す）作りにすると安心です。</p> },
+  { title: "Web サイト・ブラウザゲーム", body: <p>ブラウザから直接読み込んで表示できます。表示期間や並び順は管理画面の設定どおりに自動で反映されます。</p> },
+];
 
 export function DocsDialog({
   open,
@@ -208,11 +205,10 @@ export function DocsDialog({
 
   async function copyText(key: string, text: string) {
     setCopyError(null);
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await writeClipboard(text)) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 1_800);
-    } catch {
+    } else {
       setCopyError("クリップボードへコピーできませんでした。");
     }
   }
@@ -282,27 +278,15 @@ export function DocsDialog({
           <section className="docs__section" aria-labelledby="docs-tools-heading">
             <h3 id="docs-tools-heading">ツール別の導入ポイント</h3>
             <ol className="docs__steps">
-              <li className="docs__step-card">
-                <span className="docs__step-num num" aria-hidden="true">01</span>
-                <div className="docs__step-body">
-                  <h4>RPGツクール MZ / MV</h4>
-                  <p>タイトル画面やメニューからバナーを表示するには、JavaScript プラグインから上の配信 URL を読み込み、返ってきた画像とリンク先を表示します。そのまま使えるコード例は「技術仕様（開発者向け）」タブに用意しています。</p>
-                </div>
-              </li>
-              <li className="docs__step-card">
-                <span className="docs__step-num num" aria-hidden="true">02</span>
-                <div className="docs__step-body">
-                  <h4>ティラノスクリプト／ティラノビルダー</h4>
-                  <p><code>[iscript]</code> またはプラグイン内で上の配信 URL を取得し、返ってきた画像 URL を画面に表示します。通信に失敗したときは何も出さない（または前回の画像を残す）作りにすると安心です。</p>
-                </div>
-              </li>
-              <li className="docs__step-card">
-                <span className="docs__step-num num" aria-hidden="true">03</span>
-                <div className="docs__step-body">
-                  <h4>Web サイト・ブラウザゲーム</h4>
-                  <p>ブラウザから直接読み込んで表示できます。表示期間や並び順は管理画面の設定どおりに自動で反映されます。</p>
-                </div>
-              </li>
+              {toolSteps.map(({ title, body }, index) => (
+                <li key={title} className="docs__step-card">
+                  <span className="docs__step-num num" aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+                  <div className="docs__step-body">
+                    <h4>{title}</h4>
+                    {body}
+                  </div>
+                </li>
+              ))}
             </ol>
           </section>
         </div>
@@ -331,15 +315,7 @@ export function DocsDialog({
                 <ul className="docs__toc-list">
                   {specHeadings.map((item) => (
                     <li key={item.id}>
-                      <a
-                        href={`#${item.id}`}
-                        onClick={(event) => {
-                          event.preventDefault();
-                          scrollTo(item.id);
-                        }}
-                      >
-                        {item.text}
-                      </a>
+                      <DocAnchor id={item.id} text={item.text} onAnchor={scrollTo} />
                     </li>
                   ))}
                 </ul>

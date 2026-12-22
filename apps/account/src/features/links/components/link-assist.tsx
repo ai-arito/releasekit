@@ -1,12 +1,13 @@
+import { copyText } from "../../shared/clipboard";
+import { displayUrl } from "../lib/display-url";
 import { Button, IconButton, Skeleton } from "@service-arito/ui";
 import { Check, Copy, Info, Sparkle, X } from "@phosphor-icons/react";
 import { useEffect, useId, useRef, useState } from "react";
-import { api, errorMessage, jsonBody } from "../lib/api";
+import { api } from "../lib/api";
+import { errorMessage, jsonBody } from "../../../lib/api";
 import type { AssistResult, ManagedLink } from "../lib/types";
 import { ManualCopy } from "./manual-copy";
 import { Notice } from "./notice";
-
-const displayUrl = (url: string) => url.replace(/^https?:\/\//u, "");
 
 const LOADING_STAGES = [
   "候補を確認しています…",
@@ -111,9 +112,7 @@ function AssistItem({ link, onShowInList }: { link: ManagedLink; onShowInList: (
     const current = ++attempt.current;
     window.clearTimeout(timer.current);
     setFeedback(null);
-    try {
-      await navigator.clipboard.writeText(link.fixedUrl);
-    } catch {
+    if (!await copyText(link.fixedUrl)) {
       if (current === attempt.current) setFeedback("failed");
       return;
     }

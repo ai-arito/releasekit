@@ -28,13 +28,13 @@ import {
 import { contextSearch, getService, serviceHref } from "@service-arito/brand";
 import { safeSearchResultUrl } from "@service-arito/brand/contracts";
 import { SETTINGS_SCREENS, settingsScreenAvailable, settingsScreenPath } from "../../shared/settings-navigation";
-import { circleAuthorizations, loadAuthorizationRows } from "./service-access";
-import { permissionsForUser, type Permission } from "./permissions";
+import { authorizationStatements, circleAuthorizations, loadAuthorizationRows, type AccountRow, type CirclePermissionRow, type WorkAuthorizationRow } from "./service-access";
+import { permissionsForRole, permissionsForUser, type Permission } from "./permissions";
 import { SESSION_TOUCH_INTERVAL_MS, touchSession } from "./auth";
 import { audit } from "./db";
 import { ApiError } from "./http";
 import { createAccountLi1Runtime, toAccountLi1ApiError } from "./li1-runtime";
-import type { Bindings } from "../types";
+import type { Bindings, CircleRole } from "../types";
 
 export const identitySchema = z.object({ userId: z.uuid(), accountSessionId: z.uuid() }).strict();
 export const contextSchema = z.object({ circleId: z.uuid(), workId: z.uuid().nullable() }).strict().nullable();
@@ -43,35 +43,52 @@ const targetSchema = z.object({ circleId: z.uuid(), workId: z.uuid() }).strict()
 export const summarySchema = z.object({ targets: z.array(targetSchema).min(1).max(CROSS_SERVICE_LIMITS.summaryTargets).refine(xs => new Set(xs.map(key)).size === xs.length) }).strict();
 export const searchSchema = z.object({ query: z.string().trim().max(CROSS_SERVICE_LIMITS.searchQuery), context: contextSchema, limit: z.number().int().min(1).max(CROSS_SERVICE_LIMITS.searchResults) }).strict();
 export const themeSchema = z.object({ theme: z.enum(["system", "light", "dark"]) }).strict();
-const countSchema = z.object({ value: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER), precision: z.enum(["exact", "at-least"]) }).strict();
-const releaseSchema = z.object({ version: z.string().min(1).max(200), publishedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict().nullable();
-const values = {
-  li1: z.object({ links: countSchema }).strict(),
-  banner: z.object({ live: countSchema, scheduled: countSchema }).strict(),
-  logset: z.object({ latest: releaseSchema, next: releaseSchema }).strict(),
-  clip: z.object({ attention: countSchema, unresolved: countSchema }).strict(),
-};
-const unavailable = [z.object({ status: z.literal("forbidden") }).strict(), z.object({ status: z.literal("not-used") }).strict(), z.object({ status: z.literal("failed"), code: z.enum(["SERVICE_UNAVAILABLE", "INVALID_SERVICE_RESPONSE"]), retryable: z.boolean() }).strict()] as const;
 const resultSchema = z.object({ id: z.string().min(1).max(300), group: z.enum(["links", "banners", "entries", "clips"]), service: z.enum(HUB_SERVICES), title: z.string().min(1).max(500), subtitle: z.string().max(1000).optional(), href: z.url().max(2048), circleId: z.uuid(), workId: z.uuid().optional() }).strict();
 const readPermission = { li1: "link.view", banner: "banner.view", logset: "logset.view", clip: "clip.view" } as const;
 const entityGroup = { li1: "links", banner: "banners", logset: "entries", clip: "clips" } as const;
 function key(target: { circleId: string; workId: string }) { return `${target.circleId}:${target.workId}`; }
 
-export async function verifyInternalSession(
-  env: Bindings,
-  input: z.infer<typeof identitySchema>,
-  defer?: (operation: Promise<unknown>) => void,
-): Promise<void> {
+type InternalIdentity = z.infer<typeof identitySchema>;
+type Defer = (operation: Promise<unknown>) => void;
+
+async function internalSession(env: Bindings, input: InternalIdentity, defer: Defer | undefined, reads: D1PreparedStatement[]) {
   const current = Date.now();
-  const row = await env.DB.prepare(`SELECT s.id, s.last_used_at FROM sessions s JOIN users u ON u.id = s.user_id
-    WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
-    AND s.absolute_expires_at > ? AND u.status = 'active'`).bind(input.accountSessionId, input.userId, current, current).first<{ id: string; last_used_at: number }>();
-  if (!row) throw new ApiError(401, "UNAUTHORIZED", "ログインの有効期限が切れました。");
-  if (current - row.last_used_at >= SESSION_TOUCH_INTERVAL_MS) {
+  const session = env.DB.prepare(
+    `SELECT u.id, u.email, u.display_name, u.avatar_key, u.updated_at, u.theme, u.developer_mode, s.last_used_at
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.id = ? AND s.user_id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+       AND s.absolute_expires_at > ? AND u.status = 'active'`,
+  ).bind(input.accountSessionId, input.userId, current, current);
+  const [sessions, ...results] = await env.DB.batch([session, ...reads]);
+  const account = sessions!.results[0] as (AccountRow & { last_used_at: number }) | undefined;
+  if (!account) throw new ApiError(401, "UNAUTHORIZED", "ログインの有効期限が切れました。");
+  if (current - account.last_used_at >= SESSION_TOUCH_INTERVAL_MS) {
     const touch = touchSession(env, { userId: input.userId, sessionId: input.accountSessionId });
     if (defer) defer(touch);
     else await touch;
   }
+  return { account, results };
+}
+
+export async function verifyInternalSession(env: Bindings, input: InternalIdentity, defer?: Defer) {
+  const { account } = await internalSession(env, input, defer, []);
+  return Boolean(account.developer_mode);
+}
+
+export async function internalLinkSession(
+  env: Bindings, input: InternalIdentity & { circleId: string; workId?: string | null }, defer?: Defer,
+) {
+  const reads = authorizationStatements(env.DB, input, [input.circleId], input.workId ? { workId: input.workId } : "all");
+  const { account, results } = await internalSession(env, input, defer, reads);
+  return {
+    userId: input.userId,
+    accountSessionId: input.accountSessionId,
+    rows: {
+      account,
+      permissionRows: results[0]!.results as CirclePermissionRow[],
+      workRows: results[1]!.results as WorkAuthorizationRow[],
+    },
+  };
 }
 
 async function circleAuthorization(db: D1Database, userId: string, circleId: string) {
@@ -100,9 +117,27 @@ function snapshot(row: ContextRow | null): WorkContextSnapshot {
 async function contextRow(db: D1Database, userId: string) {
   return db.prepare("SELECT circle_id, work_id, revision, updated_at FROM account_work_contexts WHERE user_id = ?").bind(userId).first<ContextRow>();
 }
-export async function readContext(db: D1Database, userId: string): Promise<WorkContextSnapshot> {
+type ContextAuthorization = { permissionRows: readonly CirclePermissionRow[]; workRows: readonly WorkAuthorizationRow[] };
+
+function authorizedCircle(context: SavedWorkContext, authorizations: ReturnType<typeof circleAuthorizations>, workRows: readonly WorkAuthorizationRow[]) {
+  if (!context) return null;
+  const circle = authorizations.get(context.circleId);
+  if (!circle) throw new ApiError(404, "NOT_FOUND", "サークルが見つかりません。");
+  if (context.workId) {
+    if (!circle.permissions.has("work.view")) throw new ApiError(403, "FORBIDDEN", "作品を表示する権限がありません。");
+    if (!workRows.some(work => work.id === context.workId && work.circle_id === context.circleId)) {
+      throw new ApiError(404, "NOT_FOUND", "作品が見つかりません。");
+    }
+  }
+  return circle;
+}
+
+export async function readContext(db: D1Database, userId: string, rows?: ContextAuthorization): Promise<WorkContextSnapshot> {
   const result = snapshot(await contextRow(db, userId));
-  try { await authorizeContext(db, userId, result.context); }
+  try {
+    if (rows) authorizedCircle(result.context, circleAuthorizations(rows.permissionRows), rows.workRows);
+    else await authorizeContext(db, userId, result.context);
+  }
   catch (error) {
     if (error instanceof ApiError && (error.status === 403 || error.status === 404))
       throw new ApiError(error.status, error.code, error.message, { revision: result.revision });
@@ -139,17 +174,29 @@ function readAuthorization<S extends HubServiceId>(service: S, userId: string, c
   return { account: { id: userId }, circles: circles.filter(c => c.permissions.has(readPermission[service])).map(c => ({ id: c.id, permissions: [readPermission[service], ...(service === "clip" && c.permissions.has("clip.raw.view") ? ["clip.raw.view" as const] : [])], works: c.works })) } as ServiceReadAuthorization<S>;
 }
 export async function workSummary(env: Bindings, userId: string, input: z.infer<typeof summarySchema>): Promise<WorkSummaryResponse> {
-  const circles: { id: string; permissions: Set<Permission>; works: { id: string }[] }[] = [];
-  for (const circleId of new Set(input.targets.map(t => t.circleId))) {
-    const authorization = await circleAuthorization(env.DB, userId, circleId);
-    if (!authorization.permissions.has("work.view")) throw new ApiError(403, "FORBIDDEN", "作品を表示する権限がありません。");
-    const targets = input.targets.filter(t => t.circleId === circleId);
-    const works = await env.DB.prepare(
-      "SELECT w.id FROM json_each(?) t CROSS JOIN works w ON w.id = t.value AND w.circle_id = ? WHERE w.status = 'active'",
-    ).bind(JSON.stringify(targets.map(t => t.workId)), circleId).all<{ id: string }>();
-    if (targets.some(t => !works.results.some(w => w.id === t.workId))) throw new ApiError(404, "NOT_FOUND", "作品が見つかりません。");
-    circles.push({ id: circleId, permissions: authorization.permissions, works: targets.map(t => ({ id: t.workId })) });
-  }
+  const circleIds = [...new Set(input.targets.map(target => target.circleId))];
+  const [memberships, activeWorks] = await env.DB.batch([
+    env.DB.prepare(`SELECT DISTINCT m.circle_id, m.role, p.permission
+      FROM circle_members m JOIN users u ON u.id = m.user_id AND u.status = 'active'
+      JOIN circles c ON c.id = m.circle_id AND c.status = 'active'
+      LEFT JOIN member_permission_groups g ON g.circle_id = m.circle_id AND g.user_id = m.user_id
+      LEFT JOIN permission_group_permissions p ON p.group_id = g.group_id
+      WHERE m.user_id = ? AND m.circle_id IN (SELECT value FROM json_each(?))`).bind(userId, JSON.stringify(circleIds)),
+    env.DB.prepare(`SELECT w.id AS workId, w.circle_id AS circleId FROM json_each(?) t CROSS JOIN works w
+      ON w.id = json_extract(t.value, '$.workId') AND w.circle_id = json_extract(t.value, '$.circleId')
+      WHERE w.status = 'active'`).bind(JSON.stringify(input.targets)),
+  ]);
+  const rows = memberships!.results as { circle_id: string; role: CircleRole; permission: Permission | null }[];
+  const active = new Set((activeWorks!.results as z.infer<typeof targetSchema>[]).map(key));
+  const circles = circleIds.map(id => {
+    const membership = rows.filter(row => row.circle_id === id);
+    if (!membership[0]) throw new ApiError(404, "NOT_FOUND", "サークルが見つかりません。");
+    const permissions = permissionsForRole(membership[0].role, membership.flatMap(row => row.permission ? [row.permission] : []));
+    if (!permissions.has("work.view")) throw new ApiError(403, "FORBIDDEN", "作品を表示する権限がありません。");
+    const targets = input.targets.filter(t => t.circleId === id);
+    if (targets.some(target => !active.has(key(target)))) throw new ApiError(404, "NOT_FOUND", "作品が見つかりません。");
+    return { id, permissions, works: targets.map(t => ({ id: t.workId })) };
+  });
   const asOf = Date.now();
   const works = input.targets.map(t => ({ ...t, services: {} as WorkServiceSummary }));
   await Promise.all(HUB_SERVICES.map(async service => {
@@ -158,18 +205,18 @@ export async function workSummary(env: Bindings, userId: string, input: z.infer<
     for (const work of works) if (!targets.some(t => key(t) === key(work))) work.services[service] = { status: "forbidden" };
     if (!targets.length) return;
     try {
-      const state = z.union([z.object({ status: z.literal("ready"), value: values[service] }).strict(), ...unavailable]);
-      const schema = z.object({ data: z.object({ works: z.array(targetSchema.extend({ summary: state }).strict()).max(100) }).strict() }).strict();
-      const rawResponse = service === "logset"
-        ? { data: await readLogsetWorkSummary(env.LOGSET_DB, { authorization: authorization as ServiceReadAuthorization<"logset">, targets, asOf }) }
+      const response = service === "logset"
+        ? await readLogsetWorkSummary(env.LOGSET_DB, { authorization: authorization as ServiceReadAuthorization<"logset">, targets, asOf })
         : service === "banner"
-          ? { data: await readBannerWorkSummary(env.BANNER_DB, { authorization: authorization as ServiceReadAuthorization<"banner">, targets, asOf }) }
+          ? await readBannerWorkSummary(env.BANNER_DB, { authorization: authorization as ServiceReadAuthorization<"banner">, targets, asOf })
           : service === "li1"
-            ? { data: await readLi1WorkSummary(env.LI1_DB, { authorization: authorization as ServiceReadAuthorization<"li1">, targets, asOf }) }
-            : { data: await readClipWorkSummary(env.CLIP_DB, authorization as ServiceReadAuthorization<"clip">, targets) };
-      const parsed = schema.safeParse(rawResponse);
-      if (!parsed.success || parsed.data.data.works.length !== targets.length || new Set(parsed.data.data.works.map(key)).size !== targets.length || parsed.data.data.works.some(t => !targets.some(expected => key(expected) === key(t)))) throw new ApiError(503, "INVALID_SERVICE_RESPONSE", "サマリーの応答を確認できませんでした。");
-      for (const item of parsed.data.data.works) {
+            ? await readLi1WorkSummary(env.LI1_DB, { authorization: authorization as ServiceReadAuthorization<"li1">, targets, asOf })
+            : await readClipWorkSummary(env.CLIP_DB, authorization as ServiceReadAuthorization<"clip">, targets);
+      const items = response.works;
+      const expected = new Set(targets.map(key));
+      if (items.length !== targets.length || items.some(item => !expected.delete(key(item))))
+        throw new ApiError(503, "INVALID_SERVICE_RESPONSE", "サマリーの応答を確認できませんでした。");
+      for (const item of items) {
         const work = works.find(t => key(t) === key(item))!;
         Object.assign(work.services, { [service]: item.summary });
       }
@@ -181,14 +228,7 @@ export async function workSummary(env: Bindings, userId: string, input: z.infer<
 export async function navigationSearch(env: Bindings, userId: string, input: z.infer<typeof searchSchema>): Promise<PaletteSearchResponse> {
   const { account, permissionRows, workRows } = await loadAuthorizationRows(env.DB, userId, null);
   const authorizations = circleAuthorizations(permissionRows);
-  const current = input.context ? authorizations.get(input.context.circleId) : null;
-  if (input.context && !current) throw new ApiError(404, "NOT_FOUND", "サークルが見つかりません。");
-  if (input.context?.workId) {
-    if (!current!.permissions.has("work.view")) throw new ApiError(403, "FORBIDDEN", "作品を表示する権限がありません。");
-    if (!workRows.some(work => work.id === input.context!.workId && work.circle_id === input.context!.circleId)) {
-      throw new ApiError(404, "NOT_FOUND", "作品が見つかりません。");
-    }
-  }
+  const current = authorizedCircle(input.context, authorizations, workRows);
   const results: SearchResult[] = [];
   const query = input.query.toLocaleLowerCase("ja");
   const matches = (title: string) => title.toLocaleLowerCase("ja").includes(query);
@@ -208,7 +248,10 @@ export async function navigationSearch(env: Bindings, userId: string, input: z.i
   let hasMore = false;
   if (query && input.context && current) {
     const workIds = input.context.workId ? [{ id: input.context.workId }] : workRows.filter(work => work.circle_id === input.context!.circleId).map(work => ({ id: work.id }));
-    await Promise.all(HUB_SERVICES.map(async service => {
+    const memberSearch = current.permissions.has("member.view")
+      ? env.DB.prepare(`SELECT u.id, u.display_name, CASE WHEN ? = 1 OR u.id = ? THEN u.email ELSE NULL END AS email FROM circle_members m JOIN users u ON u.id = m.user_id WHERE m.circle_id = ? AND u.status = 'active' ORDER BY m.joined_at, u.id`).bind(current.permissions.has("member.manage") ? 1 : 0, userId, input.context.circleId).all<{ id: string; display_name: string; email: string | null }>()
+      : null;
+    const [members] = await Promise.all([memberSearch, ...HUB_SERVICES.map(async service => {
       if (!current.permissions.has(readPermission[service]) || ((Boolean(input.context!.workId) || service === "banner") && !current.permissions.has("work.view"))) { services[service] = "forbidden"; return; }
       if (!input.context!.workId && (service === "logset" || service === "clip")) return;
       const authorization = readAuthorization(service, userId, [{ id: input.context!.circleId, permissions: current.permissions, works: current.permissions.has("work.view") ? workIds : [] }]);
@@ -233,9 +276,8 @@ export async function navigationSearch(env: Bindings, userId: string, input: z.i
         hasMore ||= response.data.data.hasMore;
         services[service] = "ready";
       } catch { services[service] = "failed"; }
-    }));
-    if (current.permissions.has("member.view")) {
-      const members = await env.DB.prepare(`SELECT u.id, u.display_name, CASE WHEN ? = 1 OR u.id = ? THEN u.email ELSE NULL END AS email FROM circle_members m JOIN users u ON u.id = m.user_id WHERE m.circle_id = ? AND u.status = 'active' ORDER BY m.joined_at, u.id`).bind(current.permissions.has("member.manage") ? 1 : 0, userId, input.context.circleId).all<{ id: string; display_name: string; email: string | null }>();
+    })]);
+    if (members) {
       for (const member of members.results) if (matches(member.display_name) || (member.email !== null && matches(member.email))) results.push({ id: `account:member:${member.id}`, group: "members", service: "account", title: member.display_name, subtitle: member.email ?? undefined, href: `${ACCOUNT_ORIGIN}/app/circles/${input.context.circleId}/members`, circleId: input.context.circleId });
     }
   }

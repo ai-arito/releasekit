@@ -4,6 +4,8 @@ import { createLink, deleteLink, listLinks, SEARCH_QUERY_MAX_LENGTH, updateLink,
 import { Li1ApiError } from "./http";
 import type { Li1AuthorizationContext, Li1Runtime } from "./runtime";
 
+const linkId = z.uuid().describe("リンクID");
+const destination = z.string().trim().min(1).max(2_048);
 const forwardQuery = z.boolean()
   .describe("trueのとき、固定URLに付いたクエリのうちリンク先に無いキーだけをリンク先へ追加します。既存のキーは上書きしません");
 
@@ -17,25 +19,25 @@ export const LINK_TOOL_INPUT_SCHEMAS = {
   }).strict(),
   create_link: z.object({
     circleId: z.uuid().describe("リンクを作成するサークルID"),
-    destinationUrl: z.string().trim().min(1).max(2_048)
+    destinationUrl: destination
       .describe("固定URLから移動する現在のリンク先URL。https://は省略できます"),
     forwardQuery: forwardQuery.optional(),
     workId: z.uuid().nullable().optional().describe("紐付ける作品ID。circleIdのサークルの作品に限ります"),
   }).strict(),
   update_link: z.object({
-    linkId: z.uuid().describe("リンクID"),
-    destinationUrl: z.string().trim().min(1).max(2_048).optional()
+    linkId,
+    destinationUrl: destination.optional()
       .describe("新しいリンク先URL。https://は省略できます"),
     forwardQuery: forwardQuery.optional(),
   }).strict().refine((input) => input.destinationUrl !== undefined || input.forwardQuery !== undefined, {
     message: "destinationUrlまたはforwardQueryを指定してください",
   }),
   update_link_memo: z.object({
-    linkId: z.uuid().describe("リンクID"),
+    linkId,
     memo: z.string().max(200).describe("管理用メモ。1行、200文字以内"),
   }).strict(),
   update_link_work: z.object({
-    linkId: z.uuid().describe("リンクID"),
+    linkId,
     workId: z.uuid().nullable().describe("紐付ける作品ID。リンクのサークルの作品に限ります。nullで紐付けを外します"),
   }).strict(),
   delete_link: z.object({
@@ -63,6 +65,19 @@ function parseInput<T>(schema: z.ZodType<T>, input: unknown): T {
   return parsed.data;
 }
 
+function handler<T>(schema: z.ZodType<T>, run: (runtime: Li1Runtime, auth: Li1AuthorizationContext, input: T) => Promise<unknown>) {
+  return (runtime: Li1Runtime, auth: Li1AuthorizationContext, raw: unknown) => run(runtime, auth, parseInput(schema, raw));
+}
+
+const tools = {
+  list_links: handler(LINK_TOOL_INPUT_SCHEMAS.list_links, async (runtime, auth, input) => (await listLinks(runtime, auth, input)).links),
+  create_link: handler(LINK_TOOL_INPUT_SCHEMAS.create_link, createLink),
+  update_link: handler(LINK_TOOL_INPUT_SCHEMAS.update_link, updateLink),
+  update_link_memo: handler(LINK_TOOL_INPUT_SCHEMAS.update_link_memo, updateLinkMemo),
+  update_link_work: handler(LINK_TOOL_INPUT_SCHEMAS.update_link_work, updateLinkWork),
+  delete_link: handler(LINK_TOOL_INPUT_SCHEMAS.delete_link, deleteLink),
+};
+
 export async function executeLinkTool(
   runtime: Li1Runtime,
   authorization: Li1AuthorizationContext,
@@ -72,21 +87,5 @@ export async function executeLinkTool(
   if (!LINK_TOOL_NAMES.includes(name)) {
     throw new Li1ApiError(404, "TOOL_NOT_FOUND", "ツールが見つかりません。");
   }
-  if (name === "list_links") {
-    const input = parseInput(LINK_TOOL_INPUT_SCHEMAS.list_links, rawInput);
-    return (await listLinks(runtime, authorization, input)).links;
-  }
-  if (name === "create_link") {
-    return createLink(runtime, authorization, parseInput(LINK_TOOL_INPUT_SCHEMAS.create_link, rawInput));
-  }
-  if (name === "update_link") {
-    return updateLink(runtime, authorization, parseInput(LINK_TOOL_INPUT_SCHEMAS.update_link, rawInput));
-  }
-  if (name === "update_link_memo") {
-    return updateLinkMemo(runtime, authorization, parseInput(LINK_TOOL_INPUT_SCHEMAS.update_link_memo, rawInput));
-  }
-  if (name === "update_link_work") {
-    return updateLinkWork(runtime, authorization, parseInput(LINK_TOOL_INPUT_SCHEMAS.update_link_work, rawInput));
-  }
-  return deleteLink(runtime, authorization, parseInput(LINK_TOOL_INPUT_SCHEMAS.delete_link, rawInput));
+  return tools[name](runtime, authorization, rawInput);
 }

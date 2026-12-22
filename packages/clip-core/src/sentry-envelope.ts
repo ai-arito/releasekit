@@ -157,27 +157,44 @@ export async function readStreamWithLimit(
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
   try {
-    while (true) {
-      if (signal?.aborted) {
-        await reader.cancel().catch(() => undefined);
-        throw new ApiError(499, "REQUEST_ABORTED", "送信が中断されました。");
-      }
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new ApiError(413, "PAYLOAD_TOO_LARGE", `データサイズが上限（${Math.round(maxBytes / (1024 * 1024))}MiB）を超えています。`);
-      }
-      chunks.push(value);
-    }
+    return await readChunks(reader, maxBytes, signal);
   } finally {
     reader.releaseLock();
   }
+}
+
+function payloadTooLarge(maxBytes: number) {
+  return new ApiError(413, "PAYLOAD_TOO_LARGE", `データサイズが上限（${Math.round(maxBytes / (1024 * 1024))}MiB）を超えています。`);
+}
+
+async function readChunks(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes: number,
+  signal?: AbortSignal,
+  stopAfter = Infinity,
+): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (total < stopAfter) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new ApiError(499, "REQUEST_ABORTED", "送信が中断されました。");
+    }
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw payloadTooLarge(maxBytes);
+    }
+    chunks.push(value);
+  }
+  return joinChunks(chunks, total);
+}
+
+function joinChunks(chunks: Uint8Array[], total: number) {
   if (chunks.length === 0) return new Uint8Array(0);
   if (chunks.length === 1) return chunks[0]!;
   const out = new Uint8Array(total);
@@ -218,11 +235,7 @@ function createCompressedLimitTransform(
       state.sawBytes = true;
       total += chunk.byteLength;
       if (total > maxBytes) {
-        const err = new ApiError(
-          413,
-          "PAYLOAD_TOO_LARGE",
-          `データサイズが上限（${Math.round(maxBytes / (1024 * 1024))}MiB）を超えています。`,
-        );
+        const err = payloadTooLarge(maxBytes);
         state.error = err;
         controller.error(err);
         return;
@@ -255,101 +268,31 @@ async function decompressStreamWithLimit(
   }
 }
 
-async function peekStreamPrefix(
-  stream: ReadableStream<Uint8Array>,
-  minBytes: number,
-  compressedMax: number,
-  signal?: AbortSignal,
-): Promise<{ prefix: Uint8Array; reader: ReadableStreamDefaultReader<Uint8Array>; done: boolean }> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let done = false;
-  try {
-    while (total < minBytes) {
-      if (signal?.aborted) {
-        await reader.cancel().catch(() => undefined);
-        throw new ApiError(499, "REQUEST_ABORTED", "送信が中断されました。");
-      }
-      const res = await reader.read();
-      if (res.done) {
-        done = true;
-        break;
-      }
-      if (!res.value || res.value.byteLength === 0) continue;
-      total += res.value.byteLength;
-      if (total > compressedMax) {
-        await reader.cancel().catch(() => undefined);
-        throw new ApiError(
-          413,
-          "PAYLOAD_TOO_LARGE",
-          `データサイズが上限（${Math.round(compressedMax / (1024 * 1024))}MiB）を超えています。`,
-        );
-      }
-      chunks.push(res.value);
-    }
-  } catch (err) {
-    reader.releaseLock();
-    throw err;
-  }
-  let prefix: Uint8Array;
-  if (chunks.length === 0) {
-    prefix = new Uint8Array(0);
-  } else if (chunks.length === 1) {
-    prefix = chunks[0]!;
-  } else {
-    prefix = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      prefix.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-  }
-  return { prefix, reader, done };
-}
-
 function createReplayStream(
   prefix: Uint8Array,
   reader: ReadableStreamDefaultReader<Uint8Array>,
   done: boolean,
   signal?: AbortSignal,
 ): ReadableStream<Uint8Array> {
-  let sentPrefix = false;
-  let lockReleased = false;
-  const release = () => {
-    if (!lockReleased) {
-      lockReleased = true;
-      reader.releaseLock();
-    }
-  };
   return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (!sentPrefix) {
-        sentPrefix = true;
-        if (prefix.byteLength > 0) {
-          controller.enqueue(prefix);
-          if (done) {
-            release();
-            controller.close();
-          }
-          return;
-        }
-      }
+    start(controller) {
+      controller.enqueue(prefix);
       if (done) {
-        release();
+        reader.releaseLock();
         controller.close();
-        return;
       }
+    },
+    async pull(controller) {
       while (true) {
         if (signal?.aborted) {
           await reader.cancel().catch(() => undefined);
-          release();
+          reader.releaseLock();
           controller.error(new ApiError(499, "REQUEST_ABORTED", "送信が中断されました。"));
           return;
         }
         const res = await reader.read();
         if (res.done) {
-          release();
+          reader.releaseLock();
           controller.close();
           return;
         }
@@ -363,7 +306,7 @@ function createReplayStream(
       try {
         await reader.cancel(reason);
       } finally {
-        release();
+        reader.releaseLock();
       }
     },
   });
@@ -381,71 +324,42 @@ export async function readAndDecompressRequestBytes(
 
   const declaredLength = Number(request.headers.get("Content-Length") ?? "0");
   if (Number.isFinite(declaredLength) && declaredLength > compressedMax) {
-    throw new ApiError(413, "PAYLOAD_TOO_LARGE", `データサイズが上限（${Math.round(compressedMax / (1024 * 1024))}MiB）を超えています。`);
+    throw payloadTooLarge(compressedMax);
   }
 
   if (!request.body) return new Uint8Array(0);
 
   const encoding = (request.headers.get("Content-Encoding") ?? "").trim().toLowerCase();
-  if (encoding === "gzip" || encoding === "x-gzip") {
+  let stream = request.body;
+  let format: "gzip" | "deflate" | "deflate-raw" = "gzip";
+  if (encoding !== "gzip" && encoding !== "x-gzip") {
+    const reader = stream.getReader();
+    let prefix: Uint8Array;
     try {
-      return await decompressStreamWithLimit(request.body, "gzip", compressedMax, decompressedMax, request.signal);
-    } catch (err) {
-      if (err instanceof ApiError) throw err;
-      throw new ApiError(400, "INVALID_COMPRESSION", "gzip データの展開に失敗しました。");
-    }
-  }
-  if (encoding === "deflate") {
-    const { prefix, reader, done } = await peekStreamPrefix(request.body, 2, compressedMax, request.signal);
-    if (prefix.byteLength === 0 && done) {
+      prefix = await readChunks(reader, compressedMax, request.signal, 2);
+    } catch (error) {
       reader.releaseLock();
-      return new Uint8Array(0);
+      throw error;
     }
-    const preferredFormat = hasZlibDeflateHeader(prefix) ? "deflate" : "deflate-raw";
-    const replay = createReplayStream(prefix, reader, done, request.signal);
-    try {
-      return await decompressStreamWithLimit(replay, preferredFormat, compressedMax, decompressedMax, request.signal);
-    } catch (err) {
-      if (err instanceof ApiError) throw err;
-      if (done && preferredFormat === "deflate") {
-        try {
-          const singleChunk = new ReadableStream<Uint8Array>({
-            start(c) {
-              c.enqueue(prefix);
-              c.close();
-            },
-          });
-          return await decompressStreamWithLimit(singleChunk, "deflate-raw", compressedMax, decompressedMax, request.signal);
-        } catch (innerErr) {
-          if (innerErr instanceof ApiError) throw innerErr;
-        }
-      }
-      throw new ApiError(400, "INVALID_COMPRESSION", "deflate データの展開に失敗しました。");
+    if (!prefix.length) {
+      reader.releaseLock();
+      return prefix;
+    }
+    stream = createReplayStream(prefix, reader, prefix.length < 2, request.signal);
+    if (encoding === "deflate") {
+      format = hasZlibDeflateHeader(prefix) ? "deflate" : "deflate-raw";
+    } else if (encoding || !isGzipBytes(prefix)) {
+      return readStreamWithLimit(stream, Math.min(compressedMax, decompressedMax), request.signal);
     }
   }
 
-  const { prefix, reader, done } = await peekStreamPrefix(request.body, 2, compressedMax, request.signal);
-  if (prefix.byteLength === 0 && done) {
-    reader.releaseLock();
-    return new Uint8Array(0);
+  try {
+    return await decompressStreamWithLimit(stream, format, compressedMax, decompressedMax, request.signal);
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    const codec = format === "gzip" ? "gzip" : "deflate";
+    throw new ApiError(400, "INVALID_COMPRESSION", `${codec} データの展開に失敗しました。`);
   }
-  const replay = createReplayStream(prefix, reader, done, request.signal);
-  if (!encoding && isGzipBytes(prefix)) {
-    try {
-      return await decompressStreamWithLimit(replay, "gzip", compressedMax, decompressedMax, request.signal);
-    } catch (err) {
-      if (err instanceof ApiError) throw err;
-      throw new ApiError(400, "INVALID_COMPRESSION", "gzip データの展開に失敗しました。");
-    }
-  }
-  return readStreamWithLimit(replay, Math.min(compressedMax, decompressedMax), request.signal);
-}
-
-function findByte(bytes: Uint8Array, needle: number, start: number): number {
-  for (let i = start; i < bytes.byteLength; i += 1) {
-    if (bytes[i] === needle) return i;
-  }
-  return -1;
 }
 
 function trimLineEnd(bytes: Uint8Array, start: number, end: number): Uint8Array {
@@ -466,26 +380,18 @@ export function parseSentryEnvelope(bytes: Uint8Array): ParsedSentryEnvelope {
     cursor = 3;
   }
 
-  const headerNewline = findByte(bytes, 0x0a, cursor);
-  const headerSlice = headerNewline === -1
-    ? trimLineEnd(bytes, cursor, bytes.byteLength)
-    : trimLineEnd(bytes, cursor, headerNewline);
+  function readLine() {
+    const newline = bytes.indexOf(0x0a, cursor);
+    const end = newline < 0 ? bytes.byteLength : newline;
+    const line = trimLineEnd(bytes, cursor, end);
+    cursor = newline < 0 ? end : end + 1;
+    return line;
+  }
 
-  let header: SentryEnvelopeHeader;
-  try {
-    const parsed = JSON.parse(textDecoder.decode(headerSlice));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Header must be object");
-    }
-    header = parsed as SentryEnvelopeHeader;
-  } catch {
+  const header = decodeJsonRecord(readLine()) as SentryEnvelopeHeader | null;
+  if (!header) {
     throw new ApiError(400, "INVALID_ENVELOPE", "Envelope ヘッダーの JSON が不正です。");
   }
-
-  if (headerNewline === -1) {
-    return { header, items: [] };
-  }
-  cursor = headerNewline + 1;
 
   const items: SentryEnvelopeItem[] = [];
   const MAX_ITEMS = 64;
@@ -497,27 +403,15 @@ export function parseSentryEnvelope(bytes: Uint8Array): ParsedSentryEnvelope {
     if (cursor >= bytes.byteLength) break;
     if (items.length >= MAX_ITEMS) break;
 
-    const itemHeaderEnd = findByte(bytes, 0x0a, cursor);
-    const itemHeaderSlice = itemHeaderEnd === -1
-      ? trimLineEnd(bytes, cursor, bytes.byteLength)
-      : trimLineEnd(bytes, cursor, itemHeaderEnd);
-
-    let itemHeader: SentryEnvelopeItemHeader;
-    try {
-      const parsed = JSON.parse(textDecoder.decode(itemHeaderSlice));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof (parsed as { type?: unknown }).type !== "string") {
-        throw new Error("Invalid item header");
-      }
-      itemHeader = parsed as SentryEnvelopeItemHeader;
-    } catch {
+    const parsed = decodeJsonRecord(readLine());
+    if (typeof parsed?.type !== "string") {
       throw new ApiError(400, "INVALID_ENVELOPE", "Envelope アイテムヘッダーが不正です。");
     }
-
-    if (itemHeaderEnd === -1) {
+    const itemHeader = parsed as SentryEnvelopeItemHeader;
+    if (cursor === bytes.byteLength && bytes[cursor - 1] !== 0x0a) {
       items.push({ header: itemHeader, payload: new Uint8Array(0) });
       break;
     }
-    cursor = itemHeaderEnd + 1;
 
     if (typeof itemHeader.length === "number") {
       if (!Number.isInteger(itemHeader.length) || itemHeader.length < 0) {
@@ -530,19 +424,8 @@ export function parseSentryEnvelope(bytes: Uint8Array): ParsedSentryEnvelope {
       const payload = bytes.subarray(cursor, payloadEnd);
       items.push({ header: itemHeader, payload });
       cursor = payloadEnd;
-      if (cursor < bytes.byteLength && bytes[cursor] === 0x0d) cursor += 1;
-      if (cursor < bytes.byteLength && bytes[cursor] === 0x0a) cursor += 1;
     } else {
-      const payloadEnd = findByte(bytes, 0x0a, cursor);
-      if (payloadEnd === -1) {
-        const payload = trimLineEnd(bytes, cursor, bytes.byteLength);
-        items.push({ header: itemHeader, payload });
-        cursor = bytes.byteLength;
-      } else {
-        const payload = trimLineEnd(bytes, cursor, payloadEnd);
-        items.push({ header: itemHeader, payload });
-        cursor = payloadEnd + 1;
-      }
+      items.push({ header: itemHeader, payload: readLine() });
     }
   }
 
@@ -551,7 +434,7 @@ export function parseSentryEnvelope(bytes: Uint8Array): ParsedSentryEnvelope {
 
 export function buildSentryEnvelopeBytes(
   header: SentryEnvelopeHeader,
-  items: readonly { header: SentryEnvelopeItemHeader; payload: Uint8Array }[],
+  items: readonly SentryEnvelopeItem[],
 ): Uint8Array {
   const chunks: Uint8Array[] = [textEncoder.encode(`${JSON.stringify(header)}\n`)];
   const newline = new Uint8Array([0x0a]);
@@ -561,15 +444,7 @@ export function buildSentryEnvelopeBytes(
     chunks.push(item.payload);
     chunks.push(newline);
   }
-  let total = 0;
-  for (const chunk of chunks) total += chunk.byteLength;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
+  return joinChunks(chunks, chunks.reduce((size, chunk) => size + chunk.byteLength, 0));
 }
 
 export function isMinidumpBytes(bytes: Uint8Array): boolean {
@@ -600,19 +475,15 @@ export function inferEngineFromSentryEvent(
   if ((ENGINES as readonly string[]).includes(tagEngine)) return tagEngine as EngineId;
 
   const contexts = asRecord(raw.contexts);
-  if (contexts?.rpgmaker) return "rpgmaker";
-  if (contexts?.tyrano) return "tyrano";
-  if (contexts?.unity) return "unity";
-  if (contexts?.unreal) return "unreal";
-  if (contexts?.godot || contexts?.godot_engine) return "godot";
+  const engines = ["rpgmaker", "tyrano", "unity", "unreal", "godot"] as const;
+  const contextEngine = engines.find(engine => contexts?.[engine]);
+  if (contextEngine) return contextEngine;
+  if (contexts?.godot_engine) return "godot";
 
   const sdk = asRecord(raw.sdk) ?? asRecord(envelopeHeader?.sdk);
   const sdkName = typeof sdk?.name === "string" ? sdk.name.toLowerCase() : "";
-  if (sdkName.includes("rpgmaker")) return "rpgmaker";
-  if (sdkName.includes("tyrano")) return "tyrano";
-  if (sdkName.includes("unity")) return "unity";
-  if (sdkName.includes("unreal")) return "unreal";
-  if (sdkName.includes("godot")) return "godot";
+  const sdkEngine = engines.find(engine => sdkName.includes(engine));
+  if (sdkEngine) return sdkEngine;
   if (sdkName.includes("javascript") || sdkName.includes("browser") || sdkName.includes("react")) return "web";
 
   const platform = typeof raw.platform === "string" ? raw.platform.toLowerCase() : "";
@@ -755,18 +626,11 @@ function extractFlatEngineContext(engine: EngineId, contexts: Record<string, unk
   return sanitizeEngineContext(result);
 }
 
-function scrubPiiString(value: string, maxLen = STRUCTURED_MAX_STRING): string {
-  return scrubPiiText(value)
-    .replace(/[\r\n\u0000]+/gu, " ")
-    .trim()
-    .slice(0, maxLen);
-}
-
 const FORBIDDEN_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export function sanitizeStructuredValue(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return value;
-  if (typeof value === "string") return scrubPiiString(value, STRUCTURED_MAX_STRING);
+  if (typeof value === "string") return cleanSingle(value, STRUCTURED_MAX_STRING);
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "boolean") return value;
   if (depth >= STRUCTURED_MAX_DEPTH) return "[truncated]";
@@ -794,7 +658,7 @@ export function sanitizeStructuredValue(value: unknown, depth = 0): unknown {
     return out;
   }
 
-  return scrubPiiString(String(value), STRUCTURED_MAX_STRING);
+  return cleanSingle(String(value), STRUCTURED_MAX_STRING);
 }
 
 export function sanitizeStructuredRecord(value: Record<string, unknown>): Record<string, unknown> {
@@ -873,30 +737,22 @@ export function normalizeSentryExternalId(rawEventId: unknown, fallbackUuid: str
   return fallbackUuid.replaceAll("-", "");
 }
 
-export function normalizeSentryEventPayload(
-  raw: Record<string, unknown>,
-  options: {
-    envelopeHeader?: SentryEnvelopeHeader;
-    fallbackUserAgent?: string;
-    receivedAt?: number;
-    hasMinidump?: boolean;
-    inheritEnvelopeEventId?: boolean;
-  } = {},
-): NormalizedSentryEvent {
-  const receivedAt = options.receivedAt ?? Date.now();
-  const engine = inferEngineFromSentryEvent(raw, options.envelopeHeader);
+type EnvelopeOptions = {
+  envelopeHeader?: SentryEnvelopeHeader;
+  receivedAt?: number;
+  inheritEnvelopeEventId?: boolean;
+};
 
-  const eventId = crypto.randomUUID();
+function resolveExternalId(raw: Record<string, unknown>, options: EnvelopeOptions, uuid: string) {
   const inheritHeaderId = options.inheritEnvelopeEventId !== false;
   const rawEventId = typeof raw.event_id === "string" && raw.event_id.trim()
     ? raw.event_id
     : (inheritHeaderId && typeof options.envelopeHeader?.event_id === "string" ? options.envelopeHeader.event_id : "");
-  const externalId = normalizeSentryExternalId(rawEventId, eventId);
+  return normalizeSentryExternalId(rawEventId, uuid);
+}
 
-  const rawContexts = asRecord(raw.contexts) ?? {};
-  const contexts = sanitizeStructuredRecord(rawContexts);
-  const customContexts = extractCustomContexts(contexts);
-  const rawTags = asRecord(raw.tags) ?? {};
+function normalizeTags(value: unknown) {
+  const rawTags = asRecord(value) ?? {};
   const tags: Record<string, string> = {};
   for (const [k, v] of Object.entries(rawTags)) {
     if (Object.keys(tags).length >= 50) break;
@@ -905,45 +761,50 @@ export function normalizeSentryEventPayload(
     if (!safeKey || FORBIDDEN_OBJ_KEYS.has(safeKey)) continue;
     tags[safeKey] = cleanSingle(String(v), 200);
   }
+  return tags;
+}
 
-  const exceptionContainer = asRecord(raw.exception);
-  const exceptionValues = Array.isArray(exceptionContainer?.values)
-    ? exceptionContainer.values.map(asRecord).filter((v): v is Record<string, unknown> => v !== null)
-    : [];
-  const primaryException = exceptionValues[exceptionValues.length - 1] ?? null;
+function records(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.map(asRecord).filter(record => record !== null) : [];
+}
+
+function eventCounter(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? Math.min(value, 1_000_000) : 1;
+}
+
+export function normalizeSentryEventPayload(
+  raw: Record<string, unknown>,
+  options: EnvelopeOptions & {
+    fallbackUserAgent?: string;
+    hasMinidump?: boolean;
+  } = {},
+): NormalizedSentryEvent {
+  const receivedAt = options.receivedAt ?? Date.now();
+  const engine = inferEngineFromSentryEvent(raw, options.envelopeHeader);
+
+  const eventId = crypto.randomUUID();
+  const externalId = resolveExternalId(raw, options, eventId);
+
+  const rawContexts = asRecord(raw.contexts) ?? {};
+  const contexts = sanitizeStructuredRecord(rawContexts);
+  const customContexts = extractCustomContexts(contexts);
+  const tags = normalizeTags(raw.tags);
+
+  const primaryException = records(asRecord(raw.exception)?.values).at(-1);
   const mechanism = asRecord(primaryException?.mechanism);
   const mechanismType = typeof mechanism?.type === "string" ? mechanism.type : undefined;
-  const handled = typeof mechanism?.handled === "boolean"
-    ? mechanism.handled
-    : (options.hasMinidump ? false : false);
-
-  let errorName = cleanSingle(primaryException?.type, 200);
-  let message = cleanSingle(primaryException?.value, 4000);
-  if (!message) {
-    const logentry = asRecord(raw.logentry);
-    const msgField = raw.message;
-    if (typeof msgField === "string") message = cleanSingle(msgField, 4000);
-    else if (asRecord(msgField)?.formatted) message = cleanSingle(asRecord(msgField)?.formatted, 4000);
-    else if (asRecord(msgField)?.message) message = cleanSingle(asRecord(msgField)?.message, 4000);
-    else if (logentry?.formatted) message = cleanSingle(logentry.formatted, 4000);
-    else if (logentry?.message) message = cleanSingle(logentry.message, 4000);
-  }
-  if (!errorName) {
-    errorName = options.hasMinidump ? "NativeCrash" : "Error";
-  }
-  if (!message) {
-    message = errorName;
-  }
+  const handled = typeof mechanism?.handled === "boolean" && mechanism.handled;
+  const errorName = cleanSingle(primaryException?.type, 200) || (options.hasMinidump ? "NativeCrash" : "Error");
+  const msg = asRecord(raw.message);
+  const logentry = asRecord(raw.logentry);
+  const fallback = typeof raw.message === "string"
+    ? raw.message
+    : msg?.formatted || msg?.message || logentry?.formatted || logentry?.message;
+  const message = cleanSingle(primaryException?.value, 4000) || cleanSingle(fallback, 4000) || errorName;
 
   const primaryStacktrace = asRecord(primaryException?.stacktrace) ?? asRecord(raw.stacktrace);
-  let parsedFramesResult = parseSentryFrames(primaryStacktrace?.frames, engine);
-  let frames = parsedFramesResult.frames;
-  let hasUnsymbolicatedNative = parsedFramesResult.hasUnsymbolicatedNative;
-
-  const threadsContainer = asRecord(raw.threads);
-  const rawThreads = Array.isArray(threadsContainer?.values)
-    ? threadsContainer.values.map(asRecord).filter((v): v is Record<string, unknown> => v !== null)
-    : [];
+  let { frames, hasUnsymbolicatedNative } = parseSentryFrames(primaryStacktrace?.frames, engine);
+  const rawThreads = records(asRecord(raw.threads)?.values);
   const threads: EventThreadRecord[] = [];
   for (const thread of rawThreads.slice(0, 32)) {
     const tStack = asRecord(thread.stacktrace);
@@ -984,10 +845,7 @@ export function normalizeSentryEventPayload(
     stack = formatFramesAsStack(errorName, message, frames);
   }
 
-  const debugMeta = asRecord(raw.debug_meta);
-  const rawDebugMetaImages = Array.isArray(debugMeta?.images)
-    ? debugMeta.images.map(asRecord).filter((v): v is Record<string, unknown> => v !== null).slice(0, 250)
-    : [];
+  const rawDebugMetaImages = records(asRecord(raw.debug_meta)?.images).slice(0, 250);
   const debugIdByFilename = new Map<string, string>();
   const missingDebugIdsSet = new Set<string>();
   const debugMetaImages: Array<Record<string, unknown>> = [];
@@ -1077,18 +935,11 @@ export function normalizeSentryEventPayload(
     ? "pending"
     : "not_needed";
 
-  const externalRevision = typeof extra?._clipExternalRevision === "number" && Number.isInteger(extra._clipExternalRevision) && extra._clipExternalRevision > 0
-    ? Math.min(extra._clipExternalRevision, 1_000_000)
-    : 1;
-  const occurrences = typeof extra?._clipOccurrences === "number" && Number.isInteger(extra._clipOccurrences) && extra._clipOccurrences > 0
-    ? Math.min(extra._clipOccurrences, 1_000_000)
-    : 1;
-
   return {
     eventId,
     externalId,
-    externalRevision,
-    occurrences,
+    externalRevision: eventCounter(extra?._clipExternalRevision),
+    occurrences: eventCounter(extra?._clipOccurrences),
     engine,
     engineVersion,
     gameVersion,
@@ -1125,19 +976,11 @@ export function normalizeSentryEventPayload(
 
 export function normalizeSentryFeedbackPayload(
   raw: Record<string, unknown>,
-  options: {
-    envelopeHeader?: SentryEnvelopeHeader;
-    receivedAt?: number;
-    inheritEnvelopeEventId?: boolean;
-  } = {},
+  options: EnvelopeOptions = {},
 ): NormalizedSentryFeedback | null {
   const receivedAt = options.receivedAt ?? Date.now();
   const feedbackId = crypto.randomUUID();
-  const inheritHeaderId = options.inheritEnvelopeEventId !== false;
-  const rawEventId = typeof raw.event_id === "string" && raw.event_id.trim()
-    ? raw.event_id
-    : (inheritHeaderId && typeof options.envelopeHeader?.event_id === "string" ? options.envelopeHeader.event_id : "");
-  const externalId = normalizeSentryExternalId(rawEventId, feedbackId);
+  const externalId = resolveExternalId(raw, options, feedbackId);
 
   const rawContexts = asRecord(raw.contexts) ?? {};
   const feedbackCtx = asRecord(rawContexts.feedback);
@@ -1148,15 +991,7 @@ export function normalizeSentryFeedbackPayload(
     contexts[k] = v;
   }
 
-  const rawTags = asRecord(raw.tags) ?? {};
-  const tags: Record<string, string> = {};
-  for (const [k, v] of Object.entries(rawTags)) {
-    if (Object.keys(tags).length >= 50) break;
-    if (v === null || v === undefined) continue;
-    const safeKey = k.replace(/[\r\n\u0000]+/gu, "").trim().slice(0, 64);
-    if (!safeKey || FORBIDDEN_OBJ_KEYS.has(safeKey)) continue;
-    tags[safeKey] = cleanSingle(String(v), 200);
-  }
+  const tags = normalizeTags(raw.tags);
 
   let rawMessage = "";
   if (typeof feedbackCtx?.message === "string") {
@@ -1185,18 +1020,8 @@ export function normalizeSentryFeedbackPayload(
     }
   }
 
-  let associatedEventId: string | null = null;
   const rawAssoc = feedbackCtx?.associated_event_id ?? raw.associated_event_id;
-  if (typeof rawAssoc === "string" && rawAssoc.trim()) {
-    const trimmedAssoc = rawAssoc.trim();
-    const cleanHex = trimmedAssoc.replaceAll("-", "").toLowerCase();
-    if (/^[a-f0-9]{32}$/u.test(cleanHex)) {
-      associatedEventId = cleanHex;
-    } else if (/^[A-Za-z0-9_.-]{8,128}$/u.test(trimmedAssoc)) {
-      associatedEventId = trimmedAssoc;
-    }
-  }
-
+  const associatedEventId = normalizeSentryExternalId(rawAssoc, "") || null;
   const engine = inferEngineFromSentryEvent(raw, options.envelopeHeader);
   const gameVersion = cleanSingle(raw.release ?? tags.release ?? "", 100);
   const environment = cleanSingle(raw.environment ?? tags.environment ?? "production", 64) || "production";
@@ -1218,13 +1043,16 @@ export function normalizeSentryFeedbackPayload(
   };
 }
 
-export function parseSentrySessionItem(payload: Uint8Array): SessionReleaseDelta | null {
-  let raw: Record<string, unknown> | null;
+function decodeJsonRecord(payload: Uint8Array) {
   try {
-    raw = asRecord(JSON.parse(textDecoder.decode(payload)));
+    return asRecord(JSON.parse(textDecoder.decode(payload)));
   } catch {
     return null;
   }
+}
+
+export function parseSentrySessionItem(payload: Uint8Array): SessionReleaseDelta | null {
+  const raw = decodeJsonRecord(payload);
   if (!raw) return null;
   const attrs = asRecord(raw.attrs);
   const version = cleanSingle(attrs?.release ?? raw.release ?? "", 100);
@@ -1259,12 +1087,7 @@ function clampSessionCount(value: unknown): number {
 }
 
 export function parseSentrySessionsAggregateItem(payload: Uint8Array): SessionReleaseDelta | null {
-  let raw: Record<string, unknown> | null;
-  try {
-    raw = asRecord(JSON.parse(textDecoder.decode(payload)));
-  } catch {
-    return null;
-  }
+  const raw = decodeJsonRecord(payload);
   if (!raw) return null;
   const attrs = asRecord(raw.attrs);
   const version = cleanSingle(attrs?.release ?? "", 100);
@@ -1289,7 +1112,7 @@ export function parseSentrySessionsAggregateItem(payload: Uint8Array): SessionRe
     erroredDelta += errored;
     abnormalDelta += abnormal;
   }
-  if (totalDelta === 0 && crashedDelta === 0 && erroredDelta === 0 && abnormalDelta === 0) return null;
+  if (totalDelta === 0) return null;
   return { version, environment, totalDelta, crashedDelta, erroredDelta, abnormalDelta };
 }
 
@@ -1503,6 +1326,12 @@ function decodeMinidumpBreadcrumbsPart(bytes: Uint8Array): Record<string, unknow
   return out;
 }
 
+function checkEventSize(size: number, label: string) {
+  if (size > EVENT_ITEM_MAX_BYTES) {
+    throw new ApiError(413, "EVENT_TOO_LARGE", `${label}が 1MiB の上限を超えています。`);
+  }
+}
+
 export async function parseCrashpadMinidumpRequestToEnvelope(
   bytes: Uint8Array,
   contentType: string,
@@ -1555,38 +1384,23 @@ export async function parseCrashpadMinidumpRequestToEnvelope(
       continue;
     }
 
-    if (key === "__sentry-event") {
-      if ((isBlob ? value.size : value.length) > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", "__sentry-event が 1MiB の上限を超えています。");
-      }
+    if (key === "__sentry-event" || key === "__sentry-breadcrumb1" || key === "__sentry-breadcrumb2") {
+      const label = `${key} `;
+      checkEventSize(isBlob ? value.size : value.length, label);
       const partBytes = isBlob ? new Uint8Array(await value.arrayBuffer()) : textEncoder.encode(value);
-      if (partBytes.byteLength > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", "__sentry-event が 1MiB の上限を超えています。");
+      checkEventSize(partBytes.byteLength, label);
+      if (key === "__sentry-event") {
+        const decoded = decodeMinidumpEventPart(partBytes);
+        if (decoded) mergeEventRecord(baseEvent, decoded);
+      } else {
+        breadcrumbParts.push(...decodeMinidumpBreadcrumbsPart(partBytes));
       }
-      const decoded = decodeMinidumpEventPart(partBytes);
-      if (decoded) mergeEventRecord(baseEvent, decoded);
-      continue;
-    }
-
-    if (key === "__sentry-breadcrumb1" || key === "__sentry-breadcrumb2") {
-      if ((isBlob ? value.size : value.length) > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", `${key} が 1MiB の上限を超えています。`);
-      }
-      const partBytes = isBlob ? new Uint8Array(await value.arrayBuffer()) : textEncoder.encode(value);
-      if (partBytes.byteLength > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", `${key} が 1MiB の上限を超えています。`);
-      }
-      breadcrumbParts.push(...decodeMinidumpBreadcrumbsPart(partBytes));
       continue;
     }
 
     if (key === "sentry") {
-      if ((isBlob ? value.size : value.length) > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", "sentry パートが 1MiB の上限を超えています。");
-      }
-      if (!isBlob && textEncoder.encode(value).byteLength > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", "sentry パートが 1MiB の上限を超えています。");
-      }
+      checkEventSize(isBlob ? value.size : value.length, "sentry パート");
+      if (!isBlob) checkEventSize(textEncoder.encode(value).byteLength, "sentry パート");
       const text = isBlob ? await value.text() : value;
       try {
         const parsed = asRecord(JSON.parse(text));
@@ -1597,14 +1411,9 @@ export async function parseCrashpadMinidumpRequestToEnvelope(
     }
 
     if (key.startsWith("sentry[") && !isBlob) {
-      if (value.length > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", "sentry[...] フィールドが 1MiB の上限を超えています。");
-      }
-      const valueBytes = textEncoder.encode(value).byteLength;
-      if (valueBytes > EVENT_ITEM_MAX_BYTES || sentryBracketTotalBytes + valueBytes > EVENT_ITEM_MAX_BYTES) {
-        throw new ApiError(413, "EVENT_TOO_LARGE", "sentry[...] フィールドが 1MiB の上限を超えています。");
-      }
-      sentryBracketTotalBytes += valueBytes;
+      checkEventSize(value.length, "sentry[...] フィールド");
+      sentryBracketTotalBytes += textEncoder.encode(value).byteLength;
+      checkEventSize(sentryBracketTotalBytes, "sentry[...] フィールド");
       setNestedBracketField(baseEvent, key.slice("sentry".length), value);
       continue;
     }
@@ -1654,9 +1463,7 @@ export async function parseCrashpadMinidumpRequestToEnvelope(
   }
 
   const eventBytes = textEncoder.encode(JSON.stringify(baseEvent));
-  if (eventBytes.byteLength > EVENT_ITEM_MAX_BYTES) {
-    throw new ApiError(413, "EVENT_TOO_LARGE", "統合後の event アイテムが 1MiB の上限を超えています。");
-  }
+  checkEventSize(eventBytes.byteLength, "統合後の event アイテム");
 
   const sdkRec = asRecord(baseEvent.sdk);
   const envHeader: SentryEnvelopeHeader = {
@@ -1671,7 +1478,7 @@ export async function parseCrashpadMinidumpRequestToEnvelope(
       : {}),
   };
 
-  const items: Array<{ header: SentryEnvelopeItemHeader; payload: Uint8Array }> = [
+  const items: SentryEnvelopeItem[] = [
     { header: { type: "event", content_type: "application/json" }, payload: eventBytes },
     {
       header: {

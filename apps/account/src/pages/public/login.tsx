@@ -1,3 +1,4 @@
+import { explicitOverviewReturnPath } from "../../../shared/account-types";
 import { Heading } from '@astryxdesign/core/Heading';
 import { Tag, Input } from '@service-arito/ui';
 import { EnvelopeSimple, PaperPlaneTilt } from "@phosphor-icons/react";
@@ -5,7 +6,7 @@ import { authReturnPath, useContinueTo } from "../../lib/auth-return";
 import { startAuthentication } from "@simplewebauthn/browser";
 import type { PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/server";
 import { useEffect, useState, type FormEvent } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router-dom";
 import { Button, LoadingScreen, Notice } from "../../components/ui";
 import { AuthLayout, AuthMark, nameWith } from "../../components/auth-layout";
 import { LoginScreen } from "@service-arito/ui";
@@ -49,7 +50,7 @@ export function LoginPage() {
 
   const queryError = search.get("error");
   const requestedNext = search.get("next");
-  const next = authReturnPath(requestedNext);
+  const next = requestedNext === null ? "/app" : explicitOverviewReturnPath(authReturnPath(requestedNext));
 
   useEffect(() => {
     const controller = new AbortController();
@@ -79,10 +80,10 @@ export function LoginPage() {
       const result = await api<LoginResult>("/auth/passkey/login/verify", { method: "POST", ...jsonBody(response) });
       if (result.theme) applyTheme(result.theme);
       if (result.restorationRequired) {
-        continueTo(`${result.redirectTo}?next=${encodeURIComponent(next)}`);
+        continueTo(requestedNext === null ? result.redirectTo : `${result.redirectTo}?next=${encodeURIComponent(next)}`);
         return;
       }
-      continueTo(next);
+      continueTo(requestedNext === null ? authReturnPath(result.redirectTo) : next);
     } catch (caught) {
       setError(passkeyErrorMessage(caught));
     } finally {
@@ -122,14 +123,14 @@ export function LoginPage() {
 
   return <>
     <LoginScreen service="account" termsHref="/terms" privacyHref="/privacy" supportHref="/app/support?from=account"
-      legalExtra={<Link to="/tokushoho">特定商取引法に基づく表記</Link>} onFeedback={feedback.show}
+      onFeedback={feedback.show}
       title={service ? nameWith(service.displayName, previousMethod ? "にログイン" : "をはじめる") : "ログイン"}
       methodOrder={orderedMethods} previousMethod={previousMethod}
       passkeyLabel={`パスキー${verb}`} passkeyBusy={busy} passkeyDisabled={providers?.passkey === false} onPasskey={() => void loginWithPasskey()}
       providers={(["google", "discord", "github"] as const).map(provider => ({ id: provider, label: providerNames[provider], icon: <ProviderIcon provider={provider} />,
         actionLabel: `${providerNames[provider]} ${verb}`, disabled: providers?.[provider] !== true,
         disabledLabel: providers?.[provider] === false ? "準備中" : undefined,
-        href: `/api/v1/auth/oauth/${provider}/start?${new URLSearchParams({ next })}` }))}
+        href: `/api/v1/auth/oauth/${provider}/start${requestedNext === null ? "" : `?${new URLSearchParams({ next })}`}` }))}
       onEmail={() => {}} createAccountHref={requestedNext === null ? "/register" : `/register?next=${encodeURIComponent(next)}`} hideCreateAccount={Boolean(service)}
       error={(error || providerError || queryError) ? <Notice announce tone="danger">{error ?? providerError ?? errorLabels[queryError ?? ""] ?? "ログインを完了できませんでした。"}</Notice> : undefined}
       emailForm={<form className="stack auth-email" onSubmit={(event) => void requestEmailLink(event)}>

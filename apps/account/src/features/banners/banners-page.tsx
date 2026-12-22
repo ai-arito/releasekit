@@ -1,5 +1,10 @@
+import { copyText } from "../shared/clipboard";
+import { InfoModal, InlineSelect, PageFetchError, missingActionSummary } from "../shared/ui";
+import { useDisclosure } from "../shared/hooks";
+import { useListSearch } from "../../lib/use-list-search";
 import { MissingLocaleFilter } from "../../components/missing-locale-filter";
 import { WorkPages } from "../../components/work-pages";
+import "../shared/styles.css";
 import "./styles.css";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
@@ -46,19 +51,19 @@ import {
   Warning,
 } from "@phosphor-icons/react";
 import { LoadingScreen } from "../../components/ui";
-import { WorkLocalesModal } from "../../components/work-locales-modal";
+import { lazyPanel, WorkLocalesModal } from "../shared/lazy-panel";
 import { useAccount } from "../../context/account-context";
 import { useToast } from "../../context/toast-context";
-import { api as accountApi, jsonBody as accountJsonBody } from "../../lib/api";
+import { cachedData, loadCached } from "../../lib/api-cache";
+import { saveWorkContext } from "../shared/api";
+import { roleLabel } from "../../lib/format";
 import { BannerCard } from "./components/banner-card";
 import { BannerInspector } from "./components/banner-inspector";
-import {
-  BannerDialog,
-  useOperationScope,
-  type BannerDialogTarget,
-} from "./components/banner-dialog";
+import type { BannerDialogTarget } from "./components/banner-dialog";
+import { useOperationScope } from "./components/banner-operations";
+import { BannerDialog } from "./components/lazy-editor";
 import { DeleteDialog } from "./components/delete-dialog";
-import { DocsDialog } from "./components/docs-dialog";
+
 import { MediaGuidanceDialog } from "./components/media-guidance-dialog";
 import { NoteSection } from "./components/note-section";
 import { Notice } from "./components/notice";
@@ -73,13 +78,12 @@ import {
   targetContains,
   targetContext,
   targetDelivers,
-  type BannerDisplayState,
+  type BannerDisplayState, type BannerTarget,
   type TargetResolution,
 } from "./lib/banner-context";
 import { displayUrl } from "./lib/format";
 import { noteTarget } from "./lib/notes";
 import type {
-  BannerPermission,
   IssuedLi1Link,
   ManagedBanner,
   ManagedCircle,
@@ -113,21 +117,12 @@ function readCardSize(userId: string): CardSize {
   }
 }
 
+function savedTarget({ circleId, workId }: NonNullable<SavedWorkContext>) {
+  return workId ? { circleId, workId } : { circleId };
+}
+
 function sortedBanners(banners: ManagedBanner[]): ManagedBanner[] {
   return [...banners].sort(comparePublicOrder);
-}
-
-function roleLabel(role: "owner" | "admin" | "member"): string {
-  return role === "owner" ? "オーナー" : role === "admin" ? "管理者" : "メンバー";
-}
-
-function missingPermissionAction(permissions: readonly BannerPermission[]): string | null {
-  if (!permissions.includes("banner.view")) return "バナーの閲覧";
-  const missing: string[] = [];
-  if (!permissions.includes("banner.create")) missing.push("追加");
-  if (!permissions.includes("banner.update")) missing.push("編集");
-  if (!permissions.includes("banner.delete")) missing.push("削除");
-  return missing.length > 0 ? `バナーの${missing.join("・")}` : null;
 }
 
 type StateFilter = "all" | BannerDisplayState;
@@ -180,6 +175,8 @@ const invalidResolution: TargetResolution = {
   message: "作業対象の URL を確認して、表示範囲を選び直してください。",
 };
 
+const DocsDialog = lazyPanel(() => import("./components/docs-dialog").then(m => m.DocsDialog));
+
 export default function BannersPage() {
   const { snapshot: accountSnapshot, bootstrap: accountBootstrap } = useAccount();
   const { showToast } = useToast();
@@ -188,7 +185,7 @@ export default function BannersPage() {
   const navigate = useNavigate();
 
   const userId = accountSnapshot.user.id;
-  const [data, setData] = useState<BannerBootstrapData | null>(null);
+  const [data, setData] = useState(() => cachedData<BannerBootstrapData>("/banner/bootstrap") ?? null);
   const [error, setError] = useState<string | null>(null);
   const [expired, setExpired] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -197,7 +194,7 @@ export default function BannersPage() {
   const load = useCallback(async (signal?: AbortSignal) => {
     const startedRevision = revisionRef.current;
     try {
-      const response = await api<BannerBootstrapData>("/bootstrap", { signal });
+      const response = await loadCached("/banner/bootstrap", () => api<BannerBootstrapData>("/bootstrap"), signal);
       if (signal?.aborted) return;
       setData((previous) => (
         previous && previous.session.account.id === response.session.account.id && startedRevision !== revisionRef.current
@@ -212,6 +209,7 @@ export default function BannersPage() {
       setExpired(false);
     } catch (caught) {
       if (signal?.aborted) return;
+      if (caught instanceof ApiClientError && caught.status === 403) setData(null);
       if (caught instanceof ApiClientError && caught.status === 401) {
         setExpired(true);
         return;
@@ -234,64 +232,36 @@ export default function BannersPage() {
 
   const refresh = useCallback(() => load(), [load]);
 
-  const setBanners = useCallback((update: React.SetStateAction<ManagedBanner[] | null>) => {
+  function updateData(update: (current: BannerBootstrapData) => BannerBootstrapData) {
     revisionRef.current += 1;
-    setData((previous) => (
-      previous
-        ? {
-            ...previous,
-            banners: (typeof update === "function" ? update(previous.banners) : update) ?? [],
-          }
-        : previous
-    ));
-  }, []);
+    setData(current => current && update(current));
+  }
 
-  const setMediaGuidance = useCallback((workId: string, mediaGuidance: MediaGuidance | null) => {
-    revisionRef.current += 1;
-    setData((previous) => (
-      previous
-        ? {
-            ...previous,
-            works: previous.works.map((work) => (work.id === workId ? { ...work, mediaGuidance } : work)),
-          }
-        : previous
-    ));
-  }, []);
+  function setBanners(update: (current: ManagedBanner[]) => ManagedBanner[]) {
+    updateData(current => ({ ...current, banners: update(current.banners) }));
+  }
 
-  const parsedContext = useMemo(() => {
-    try {
-      return {
-        context: readWorkContext("account", new URL(location.pathname + location.search, window.location.origin)),
-        valid: true,
-      };
-    } catch {
-      return { context: {} as WorkContext, valid: false };
-    }
-  }, [location.pathname, location.search]);
-
-  const explicit = parsedContext.context.circleId !== undefined || parsedContext.context.workId !== undefined;
-  const savedWorkContext = data?.savedContext.value?.context ?? accountBootstrap.workContext?.context ?? null;
+  function setMediaGuidance(workId: string, mediaGuidance: MediaGuidance | null) {
+    updateData(current => ({
+      ...current,
+      works: current.works.map(work => work.id === workId ? { ...work, mediaGuidance } : work),
+    }));
+  }
 
   const resolution = useMemo(() => {
-    if (!parsedContext.valid) return invalidResolution;
-    if (!data) return null;
-    if (!explicit && data.savedContext.error && !savedWorkContext) {
-      return { ...invalidResolution, message: data.savedContext.error };
+    let requested: WorkContext;
+    try {
+      requested = readWorkContext("account", new URL(location.pathname + location.search, window.location.origin));
+    } catch {
+      return invalidResolution;
     }
-    return resolveBannerTarget(
-      explicit
-        ? parsedContext.context
-        : savedWorkContext
-          ? {
-              circleId: savedWorkContext.circleId,
-              ...(savedWorkContext.workId ? { workId: savedWorkContext.workId } : {}),
-            }
-          : {},
-      data.works,
-      data.circles,
-      data.session,
-    );
-  }, [parsedContext, data, explicit, savedWorkContext]);
+    if (!data) return null;
+    if (requested.circleId !== undefined || requested.workId !== undefined) return resolveBannerTarget(requested, data);
+    const saved = data.savedContext.value?.context ?? accountBootstrap.workContext?.context;
+    if (saved) return resolveBannerTarget(savedTarget(saved), data);
+    if (data.savedContext.error) return { ...invalidResolution, message: data.savedContext.error };
+    return resolveBannerTarget({}, data);
+  }, [location.pathname, location.search, data, accountBootstrap.workContext]);
 
   const selectedTarget = resolution?.target ?? null;
   const selection = resolution?.selection ?? "";
@@ -301,15 +271,7 @@ export default function BannersPage() {
 
   const selectContext = useCallback(async (value: NonNullable<SavedWorkContext>) => {
     if (!data) throw new Error("作業対象を読み込んでください。");
-    const next = resolveBannerTarget(
-      {
-        circleId: value.circleId,
-        ...(value.workId ? { workId: value.workId } : {}),
-      },
-      data.works,
-      data.circles,
-      data.session,
-    );
+    const next = resolveBannerTarget(savedTarget(value), data);
     if (next.status !== "ready") throw new Error(next.message);
     await new Promise<void>((resolve, reject) =>
       guard.confirm(
@@ -318,11 +280,7 @@ export default function BannersPage() {
       ),
     );
     try {
-      const current = await accountApi<WorkContextSnapshot>("/account/work-context");
-      await accountApi<WorkContextSnapshot>("/account/work-context", {
-        method: "PUT",
-        ...accountJsonBody({ context: value, expectedRevision: current.revision }),
-      });
+      await saveWorkContext(value);
     } catch {
       // Context navigation still proceeds even if persisting last selection fails.
     }
@@ -330,18 +288,14 @@ export default function BannersPage() {
     navigate(`/app/banners${search}`);
   }, [data, guard, navigate]);
 
-  const setSelection = useCallback((value: string) => {
+  function setSelection(nextContext: WorkContext) {
     if (!data) return;
-    const match = /^(work|circle):([A-Za-z0-9_-]{1,128})$/u.exec(value);
-    if (!match) return;
-    const nextContext = match[1] === "work" ? { workId: match[2]! } : { circleId: match[2]! };
-    const next = resolveBannerTarget(nextContext, data.works, data.circles, data.session);
-    if (next.status !== "ready") {
-      setError(next.message);
-      return;
-    }
+    const id = nextContext.workId ?? nextContext.circleId;
+    if (!id || !/^[A-Za-z0-9_-]{1,128}$/u.test(id)) return;
+    const next = resolveBannerTarget(nextContext, data);
+    if (next.status !== "ready") return setError(next.message);
     navigate(`/app/banners${contextSearch(targetContext(next.target), "account")}`);
-  }, [data, navigate]);
+  }
 
   const contextKey = `${userId}:${selection}`;
   const [cardSize, setCardSize] = useState<CardSize>(() => readCardSize(userId));
@@ -349,23 +303,25 @@ export default function BannersPage() {
     setCardSize(readCardSize(userId));
   }, [userId]);
 
-  const [stateFilter, setStateFilter] = useState<StateFilter>("all");
-  const [query, setQuery] = useState("");
-  const [missingOnly, setMissingOnly] = useState(false);
-  const [untranslated, setUntranslated] = useState(false);
+  const { params, searchKey, commit } = useListSearch();
+  const stateFilter = stateFilters.find(({ value }) => value === params.get("state"))?.value ?? "all";
+  const query = params.get("q") ?? "";
   const multilingual = (selectedTarget?.languages.length ?? 0) > 1;
-  useLayoutEffect(() => {
-    if (!multilingual) {
-      setUntranslated(false);
-      setMissingOnly(false);
-    }
-  }, [multilingual]);
-  const [guidanceOpen, setGuidanceOpen] = useState(false);
-  const [docsOpen, setDocsOpen] = useState(false);
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [deliveryModalOpen, setDeliveryModalOpen] = useState(false);
-  const [notesModalOpen, setNotesModalOpen] = useState(false);
-  const [localesModalOpen, setLocalesModalOpen] = useState(false);
+  const untranslated = multilingual && params.get("untranslated") === "1";
+
+  function changeFilter(key: "state" | "q" | "missing" | "untranslated", value: string) {
+    const next = new URLSearchParams(params);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    commit(next, key === "q");
+  }
+
+  const guidanceDialog = useDisclosure();
+  const docsDialog = useDisclosure();
+  const filtersDialog = useDisclosure();
+  const deliveryDialog = useDisclosure();
+  const notesDialog = useDisclosure();
+  const localesDialog = useDisclosure();
   const [selectedBannerId, setSelectedBannerId] = useState<string | null>(null);
   const [pausingIds, setPausingIds] = useState<ReadonlySet<string>>(new Set());
   const [pauseError, setPauseError] = useState<string | null>(null);
@@ -403,15 +359,12 @@ export default function BannersPage() {
   useLayoutEffect(() => {
     updateEditing(null);
     updateDeleting(null);
-    setGuidanceOpen(false);
-    setDeliveryModalOpen(false);
-    setNotesModalOpen(false);
-    setLocalesModalOpen(false);
+    guidanceDialog.onClose();
+    deliveryDialog.onClose();
+    notesDialog.onClose();
+    localesDialog.onClose();
     setSelectedBannerId(null);
     setIssuedPublicLinks(current => Object.keys(current).length ? {} : current);
-    setQuery("");
-    setMissingOnly(false);
-    setUntranslated(false);
     setPauseError(null);
     setPublicLinkError(null);
     setIssuingPublicUrl(null);
@@ -492,6 +445,7 @@ export default function BannersPage() {
   const searchable = visibleBanners.length >= SEARCH_THRESHOLD || query !== "";
   const publicUrl = selectedTarget?.publicUrls.find((item) => item.locale === publicLocale)?.url ?? null;
   const deliveryLocale = selectedTarget?.scope === "work" && publicUrl ? publicLocale : null;
+  const missingOnly = deliveryLocale !== null && multilingual && params.get("missing") === "1";
 
   const deliveryPositions = useMemo(() => {
     const positions = new Map<string, number>();
@@ -543,7 +497,7 @@ export default function BannersPage() {
     onCreate: canCreate && hasLanguages ? () => setEditing("new") : undefined,
     onFocusSearch: searchable ? () => {
       setSearchRequested(true);
-      setFiltersOpen(true);
+      filtersDialog.show();
     } : undefined,
   });
 
@@ -611,43 +565,27 @@ export default function BannersPage() {
 
   async function copyPublicUrl(url: string, label: string) {
     const ticket = copyScope.begin();
-    try {
-      await navigator.clipboard.writeText(url);
-      if (!ticket.current()) return;
-      showToast(`${label} をコピーしました。`);
-    } catch {
-      if (!ticket.current()) return;
-      setPublicLinkError(`${label} をコピーできませんでした。`);
-    }
+    const copied = await copyText(url);
+    if (!ticket.current()) return;
+    if (copied) showToast(`${label} をコピーしました。`);
+    else setPublicLinkError(`${label} をコピーできませんでした。`);
   }
 
   function saved(savedBanner: ManagedBanner, creating: boolean) {
-    setBanners((current) =>
-      sortedBanners(
-        creating
-          ? [savedBanner, ...(current ?? []).filter((banner) => banner.id !== savedBanner.id)]
-          : (current?.map((banner) => (banner.id === savedBanner.id ? savedBanner : banner)) ?? [savedBanner]),
-      ),
-    );
+    if (creating) {
+      setBanners(current => sortedBanners([savedBanner, ...current.filter(item => item.id !== savedBanner.id)]));
+    } else {
+      latestLoaded(savedBanner.id, savedBanner);
+    }
     showToast(creating ? "バナーを追加しました。" : "保存しました。");
   }
 
   async function togglePause(banner: ManagedBanner) {
     if (!canMutate || pausingIds.has(banner.id)) return;
     const nextPaused = !banner.paused;
-    const previousBanner = banner;
-    setPausingIds((current) => {
-      const next = new Set(current);
-      next.add(banner.id);
-      return next;
-    });
+    setPausingIds(current => new Set(current).add(banner.id));
     setPauseError(null);
-    setBanners((current) =>
-      sortedBanners(
-        current?.map((item) => (item.id === banner.id ? { ...item, paused: nextPaused } : item))
-        ?? [{ ...banner, paused: nextPaused }],
-      ),
-    );
+    latestLoaded(banner.id, { ...banner, paused: nextPaused });
     const ticket = pauseScope.begin();
     try {
       const form = new FormData();
@@ -659,9 +597,7 @@ export default function BannersPage() {
         signal: ticket.signal,
       });
       if (!ticket.current()) return;
-      setBanners((current) =>
-        sortedBanners(current?.map((item) => (item.id === updated.id ? updated : item)) ?? [updated]),
-      );
+      latestLoaded(updated.id, updated);
       const label = banner.name ? `「${banner.name}」` : "バナー";
       showToast(
         nextPaused
@@ -670,11 +606,7 @@ export default function BannersPage() {
       );
     } catch (caught) {
       if (!ticket.current()) return;
-      setBanners((current) =>
-        sortedBanners(
-          current?.map((item) => (item.id === previousBanner.id ? previousBanner : item)) ?? [previousBanner],
-        ),
-      );
+      latestLoaded(banner.id, banner);
       if (caught instanceof ApiClientError && caught.status === 401) return;
       if (caught instanceof ApiClientError && caught.code === "BANNER_CONFLICT") {
         setPauseError(
@@ -696,31 +628,21 @@ export default function BannersPage() {
   }
 
   function latestLoaded(bannerId: string, latest: ManagedBanner | null) {
-    setBanners((current) =>
-      sortedBanners(
-        latest
-          ? (current?.map((banner) => (banner.id === bannerId ? latest : banner)) ?? [latest])
-          : (current?.filter((banner) => banner.id !== bannerId) ?? []),
-      ),
-    );
+    setBanners(current => sortedBanners(latest
+      ? current.map(item => item.id === bannerId ? latest : item)
+      : current.filter(item => item.id !== bannerId)));
   }
 
-  if (!data) {
-    if (error) {
-      return (
-        <Notice
-          actions={
-            <Button variant="secondary" size="sm" onClick={() => setAttempt((count) => count + 1)}>
-              再試行
-            </Button>
-          }
-        >
-          {error}
-        </Notice>
-      );
-    }
-    return <LoadingScreen label="バナーを読み込んでいます" />;
+  function onLatest(update: (banner: ManagedBanner) => void) {
+    return (bannerId: string, latest: ManagedBanner | null) => {
+      latestLoaded(bannerId, latest);
+      if (latest) update(latest);
+    };
   }
+
+  if (!data) return error
+    ? <PageFetchError message={error} onRetry={() => setAttempt(count => count + 1)} />
+    : <LoadingScreen label="バナーを読み込んでいます" />;
 
   const { session, works, circles } = data;
   const developerMode = accountSnapshot.user.developerMode;
@@ -730,14 +652,14 @@ export default function BannersPage() {
   const isTrueEmpty = hasLanguages && visibleBanners.length === 0;
 
   const addButton = canCreate && hasLanguages ? (
-    <Button aria-label="バナーを追加" title="バナーを追加" onClick={() => setEditing("new")}>
+    <Button aria-label="バナーを追加" title="バナーを追加" {...BannerDialog.intent} onClick={() => setEditing("new")}>
       <Plus size={16} aria-hidden="true" />
       追加
     </Button>
   ) : null;
 
   const openCircle = selectedTarget?.scope === "work" && circleAvailable
-    ? () => setSelection(`circle:${selectedTarget.circle.id}`)
+    ? () => setSelection({ circleId: selectedTarget.circle.id })
     : null;
 
   const publicLocales = orderedLanguages(selectedTarget?.publicUrls ?? []);
@@ -748,7 +670,9 @@ export default function BannersPage() {
   const membership = selectedTarget
     ? session.circles.find((circle) => circle.id === selectedTarget.circle.id)
     : null;
-  const missingAction = selectedTarget ? missingPermissionAction(selectedTarget.permissions) : null;
+  const permissions = selectedTarget?.permissions;
+  const missingAction = !permissions ? null : !permissions.includes("banner.view") ? "バナーの閲覧"
+    : missingActionSummary("バナー", permissions.includes("banner.create"), permissions.includes("banner.update"), permissions.includes("banner.delete"));
   const permissionNotice = selectedTarget && missingAction ? (
     <PermissionNotice
       missingAction={missingAction}
@@ -759,7 +683,7 @@ export default function BannersPage() {
   ) : null;
 
   const circleTarget = selectedTarget?.scope === "work"
-    ? resolveBannerTarget({ circleId: selectedTarget.circle.id }, works, circles, session)
+    ? resolveBannerTarget({ circleId: selectedTarget.circle.id }, data)
     : null;
   const circleNoteTarget = circleTarget?.status === "ready" ? noteTarget(circleTarget.target) : null;
   const circleNoteWritable =
@@ -779,83 +703,74 @@ export default function BannersPage() {
   const activeFilterCount =
     (stateFilter !== "all" ? 1 : 0) + (query.trim() ? 1 : 0) + (missingOnly ? 1 : 0);
   function resetFilters() {
-    setStateFilter("all");
-    setQuery("");
-    setMissingOnly(false);
-    setUntranslated(false);
+    const next = new URLSearchParams(params);
+    for (const key of ["state", "q", "missing", "untranslated"]) next.delete(key);
+    commit(next);
   }
-  const currentGuidanceShort = selectedTarget?.mediaGuidance
-    ? selectedTarget.mediaGuidance.mode === "pixels"
-      ? `${selectedTarget.mediaGuidance.width}×${selectedTarget.mediaGuidance.height}`
-      : `${selectedTarget.mediaGuidance.width}:${selectedTarget.mediaGuidance.height}`
+  const guidance = selectedTarget?.mediaGuidance;
+  const currentGuidanceShort = guidance
+    ? `${guidance.width}${guidance.mode === "pixels" ? "×" : ":"}${guidance.height}`
     : "未設定";
-  const canUpdateWorkLocales = Boolean(
-    selectedTarget?.scope === "work" && (
-      accountBootstrap.selectedCircle?.id === selectedTarget.circle.id
-        ? accountBootstrap.selectedCircle.permissions.includes("work.update")
-        : membership && membership.role !== "member"
-    ),
-  );
-  const canManageCirclePermissions = Boolean(
-    selectedTarget && accountBootstrap.selectedCircle?.id === selectedTarget.circle.id
-      ? accountBootstrap.selectedCircle.permissions.includes("permission.manage")
-      : membership && membership.role !== "member",
-  );
+  function hasPermission(permission: "work.update" | "permission.manage") {
+    const circle = accountBootstrap.selectedCircle;
+    return selectedTarget && circle?.id === selectedTarget.circle.id
+      ? circle.permissions.includes(permission)
+      : Boolean(membership && membership.role !== "member");
+  }
+  const canUpdateWorkLocales = selectedTarget?.scope === "work" && hasPermission("work.update");
+  const canManageCirclePermissions = hasPermission("permission.manage");
   const inspectedBanner = selectedBannerId !== "__closed__"
     ? (pageBanners.find((item) => item.id === selectedBannerId) ?? pageBanners[0] ?? null)
     : null;
 
+  function changeLocale(locale: string) {
+    setPublicLocale(locale);
+    setPublicLinkError(null);
+  }
+
+  const sessionProps = { expired, retry: () => void refresh() };
+
+  function bannerProps(banner: ManagedBanner, target: BannerTarget) {
+    const shared = target.scope === "work" && banner.scope === "circle";
+    return {
+      banner, languages, singleLanguage: singleLanguageWork, sharedFromCircle: shared,
+      state: bannerStates.get(banner.id)!,
+      canUpdate: !shared && canMutate && target.permissions.includes("banner.update"),
+      canDelete: !shared && canMutate && target.permissions.includes("banner.delete"),
+      canDuplicate: !shared && canCreate,
+      pausing: pausingIds.has(banner.id),
+      onEdit: () => setEditing(banner),
+      onDelete: () => setDeleting(banner),
+      onDuplicate: () => setEditing({ duplicateOf: banner }),
+      onTogglePause: () => void togglePause(banner),
+    };
+  }
+
+  function deliveryFor(banner: ManagedBanner, state: BannerDisplayState) {
+    if (deliveryLocale === null || (state !== "active" && state !== "scheduled")) return null;
+    const upcoming = state === "scheduled";
+    const position = upcoming ? upcomingPosition(banner, deliveryLocale) : deliveryPositions.get(banner.id) ?? null;
+    return { locale: deliveryLocale, position, upcoming };
+  }
+
   return (
     <>
       {shortcuts.helpModal}
-      {error && (
-        <Notice
-          actions={
-            <Button variant="secondary" size="sm" onClick={() => void refresh()}>
-              再試行
-            </Button>
-          }
-        >
-          {error}
-        </Notice>
-      )}
+      {error && <PageFetchError message={error} onRetry={refresh} />}
       {pauseError && (
-        <Notice
-          actions={
-            <Button variant="ghost" size="sm" onClick={() => setPauseError(null)}>
-              閉じる
-            </Button>
-          }
-        >
+        <Notice actions={<Button variant="ghost" size="sm" onClick={() => setPauseError(null)}>閉じる</Button>}>
           {pauseError}
         </Notice>
       )}
       {expired && (
-        <Notice
-          actions={
-            <a className={buttonClass({ variant: "secondary", size: "sm" })} href="/login">
-              再ログイン
-            </a>
-          }
-        >
+        <Notice actions={<a className={buttonClass({ variant: "secondary", size: "sm" })} href="/login">再ログイン</a>}>
           ログインの有効期限が切れました
         </Notice>
       )}
       {!selectedTarget ? (
         <>
           <PageHeading title="バナー" />
-          {contextError && (
-            <Notice
-              tone="info"
-              actions={
-                <Button variant="secondary" size="sm" onClick={() => void refresh()}>
-                  再試行
-                </Button>
-              }
-            >
-              {contextError}
-            </Notice>
-          )}
+          {contextError && <PageFetchError message={contextError} onRetry={refresh} tone="info" />}
           {selectableCircleList.length > 0 ? (
             <section className="circle-select" aria-labelledby="banner-circle-select-title">
               <h2 id="banner-circle-select-title" className="section-title">サークルを選択</h2>
@@ -910,10 +825,10 @@ export default function BannersPage() {
                   ]}
                   onChange={(id) => {
                     if (id === "circle") {
-                      if (circleAvailable) setSelection(`circle:${selectedTarget.circle.id}`);
+                      if (circleAvailable) setSelection({ circleId: selectedTarget.circle.id });
                       return;
                     }
-                    if (activeWorkForCircle) setSelection(`work:${activeWorkForCircle}`);
+                    if (activeWorkForCircle) setSelection({ workId: activeWorkForCircle });
                   }}
                 />
                 {!isTrueEmpty && addButton}
@@ -933,14 +848,14 @@ export default function BannersPage() {
                 </span>
               )}
               {multilingual && visibleBanners.length > 0 && (
-                <MissingLocaleFilter count={untranslatedBanners.length} active={untranslated} onChange={setUntranslated} />
+                <MissingLocaleFilter count={untranslatedBanners.length} active={untranslated} onChange={active => changeFilter("untranslated", active ? "1" : "")} />
               )}
               {visibleBanners.length > 0 && (
                 <Button
                   variant="secondary"
                   size="sm"
                   className="banner-toolbar__btn"
-                  onClick={() => setFiltersOpen(true)}
+                  onClick={filtersDialog.show}
                 >
                   <Funnel size={16} aria-hidden="true" />
                   <span>絞り込み</span>
@@ -955,87 +870,25 @@ export default function BannersPage() {
             </div>
             <div className="banner-toolbar__end">
               {selectedTarget.scope === "work" && !singleLanguageWork && languages.length > 1 && (
-                <span className="inline-select public-json__locale">
-                  <Translate size={15} className="inline-select__icon" aria-hidden="true" />
-                  <select
-                    aria-label="表示言語"
-                    value={publicLocale}
-                    onChange={(event) => {
-                      setPublicLocale(event.target.value);
-                      setPublicLinkError(null);
-                    }}
-                  >
-                    {languages.map((l) => (
-                      <option key={l.locale} value={l.locale}>
-                        {l.locale.toUpperCase()}
-                      </option>
-                    ))}
-                  </select>
-                  <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-                </span>
+                <InlineSelect as="span" className="inline-select public-json__locale" icon={Translate}
+                  label="表示言語" value={publicLocale} onChange={event => changeLocale(event.target.value)}>
+                  {languages.map(({ locale }) => <option key={locale} value={locale}>{locale.toUpperCase()}</option>)}
+                </InlineSelect>
               )}
               {selectedTarget.scope === "work" && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="banner-toolbar__btn"
-                  aria-label="対応言語を設定"
-                  title="対応言語を設定"
-                  onClick={() => setLocalesModalOpen(true)}
-                >
-                  <Translate size={16} aria-hidden="true" />
-                  <span>言語</span>
-                  {languages.length > 1 && <span className="banner-toolbar__meta num">{languages.length}</span>}
-                </Button>
+                <ToolbarAction icon={Translate} label="言語" title="対応言語を設定" ariaLabel="対応言語を設定"
+                  meta={languages.length > 1 ? languages.length : undefined} preload={WorkLocalesModal.preload} open={localesDialog.show} />
               )}
               {selectedTarget.scope === "work" && publicUrl && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="banner-toolbar__btn"
-                  aria-label="配信 URL"
-                  title="ゲーム組み込み用 配信 URL"
-                  onClick={() => setDeliveryModalOpen(true)}
-                >
-                  <BracketsCurly size={16} aria-hidden="true" />
-                  <span>配信 URL</span>
-                </Button>
+                <ToolbarAction icon={BracketsCurly} label="配信 URL" ariaLabel="配信 URL"
+                  title="ゲーム組み込み用 配信 URL" open={deliveryDialog.show} />
               )}
-              <Button
-                variant="ghost"
-                size="sm"
-                className="banner-toolbar__btn"
-                aria-label="メモ"
-                title="共有メモ"
-                onClick={() => setNotesModalOpen(true)}
-              >
-                <NotePencil size={16} aria-hidden="true" />
-                <span>メモ</span>
-              </Button>
+              <ToolbarAction icon={NotePencil} label="メモ" ariaLabel="メモ" title="共有メモ" open={notesDialog.show} />
               {selectedTarget.scope === "work" && selectedTarget.permissions.includes("banner.update") && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="banner-toolbar__btn"
-                  aria-label={`推奨サイズ ${currentGuidanceShort}`}
-                  title={`推奨サイズ: ${currentGuidanceShort}`}
-                  onClick={() => setGuidanceOpen(true)}
-                >
-                  <Ruler size={16} aria-hidden="true" />
-                  <span>サイズ</span>
-                  {selectedTarget.mediaGuidance && <span className="banner-toolbar__meta num">{currentGuidanceShort}</span>}
-                </Button>
+                <ToolbarAction icon={Ruler} label="サイズ" title={`推奨サイズ: ${currentGuidanceShort}`}
+                  ariaLabel={`推奨サイズ ${currentGuidanceShort}`} meta={guidance ? currentGuidanceShort : undefined} open={guidanceDialog.show} />
               )}
-              <Button
-                variant="ghost"
-                size="sm"
-                className="banner-toolbar__btn"
-                title="ゲームへの組み込みガイド"
-                onClick={() => setDocsOpen(true)}
-              >
-                <BookOpen size={16} aria-hidden="true" />
-                <span>ガイド</span>
-              </Button>
+              <ToolbarAction icon={BookOpen} label="ガイド" title="ゲームへの組み込みガイド" preload={DocsDialog.preload} open={docsDialog.show} />
             </div>
           </section>
           {permissionNotice}
@@ -1107,7 +960,7 @@ export default function BannersPage() {
                   title={selectedTarget.scope === "work" ? "作品の言語が未設定です" : "言語が未設定です"}
                   actions={
                     selectedTarget.scope === "work" ? (
-                      <Button variant="secondary" onClick={() => setLocalesModalOpen(true)}>
+                      <Button variant="secondary" {...WorkLocalesModal.intent} onClick={localesDialog.show}>
                         作品の言語を設定
                       </Button>
                     ) : (
@@ -1131,7 +984,7 @@ export default function BannersPage() {
                         variant="secondary"
                         size="sm"
                         className="state-filter__summary"
-                        onClick={() => setFiltersOpen(true)}
+                        onClick={filtersDialog.show}
                       >
                         <Funnel size={16} aria-hidden="true" />
                         <span>
@@ -1165,81 +1018,29 @@ export default function BannersPage() {
                   {filteredBanners.length > 0 && (
                     <div className={inspectedBanner ? "banner-studio" : undefined}>
                       <section ref={shortcuts.listRef} className={`banner-grid banner-grid--${cardSize}`} aria-label="登録済みバナー">
-                        {pageBanners.map((banner) => {
-                          const state = bannerStates.get(banner.id)!;
-                          const shared = selectedTarget.scope === "work" && banner.scope === "circle";
+                        {pageBanners.map(banner => {
+                          const props = bannerProps(banner, selectedTarget);
                           return (
-                            <BannerCard
-                              key={banner.id}
-                              banner={banner}
-                              state={state}
-                              languages={languages}
-                              singleLanguage={singleLanguageWork}
+                            <BannerCard key={banner.id} {...props}
                               isCircleScope={selectedTarget.scope === "circle"}
                               previewLocale={deliveryLocale}
-                              delivery={
-                                deliveryLocale === null
-                                  ? null
-                                  : state === "active"
-                                    ? {
-                                        locale: deliveryLocale,
-                                        position: deliveryPositions.get(banner.id) ?? null,
-                                        upcoming: false,
-                                      }
-                                    : state === "scheduled"
-                                      ? {
-                                          locale: deliveryLocale,
-                                          position: upcomingPosition(banner, deliveryLocale),
-                                          upcoming: true,
-                                        }
-                                      : null
-                              }
-                              sharedFromCircle={shared}
+                              delivery={deliveryFor(banner, props.state)}
                               selected={inspectedBanner?.id === banner.id}
                               totalCount={filteredBanners.length}
-                              canUpdate={!shared && canMutate && selectedTarget.permissions.includes("banner.update")}
-                              canDelete={!shared && canMutate && selectedTarget.permissions.includes("banner.delete")}
-                              canDuplicate={!shared && canCreate}
-                              pausing={pausingIds.has(banner.id)}
                               onSelect={() => setSelectedBannerId(banner.id)}
-                              onEdit={() => setEditing(banner)}
-                              onDelete={() => setDeleting(banner)}
-                              onDuplicate={() => setEditing({ duplicateOf: banner })}
-                              onTogglePause={() => void togglePause(banner)}
-                              onOpenCircle={shared ? openCircle : null}
+                              onOpenCircle={props.sharedFromCircle ? openCircle : null}
                             />
                           );
                         })}
                       </section>
-                      {inspectedBanner && (() => {
-                        const inspectedState = bannerStates.get(inspectedBanner.id)!;
-                        const inspectedShared = selectedTarget.scope === "work" && inspectedBanner.scope === "circle";
-                        return (
-                          <BannerInspector
-                            key={inspectedBanner.id}
-                            banner={inspectedBanner}
-                            state={inspectedState}
-                            languages={languages}
-                            singleLanguage={singleLanguageWork}
-                            activeLocale={deliveryLocale}
-                            onLocaleChange={(nextLocale) => {
-                              setPublicLocale(nextLocale);
-                              setPublicLinkError(null);
-                            }}
-                            sharedFromCircle={inspectedShared}
-                            canUpdate={!inspectedShared && canMutate && selectedTarget.permissions.includes("banner.update")}
-                            canDelete={!inspectedShared && canMutate && selectedTarget.permissions.includes("banner.delete")}
-                            canDuplicate={!inspectedShared && canCreate}
-                            pausing={pausingIds.has(inspectedBanner.id)}
-                            onClose={() => setSelectedBannerId("__closed__")}
-                            onEdit={() => setEditing(inspectedBanner)}
-                            onDelete={() => setDeleting(inspectedBanner)}
-                            onDuplicate={() => setEditing({ duplicateOf: inspectedBanner })}
-                            onTogglePause={() => void togglePause(inspectedBanner)}
-                            onManageLocales={selectedTarget.scope === "work" ? () => setLocalesModalOpen(true) : null}
-                          />
-                        );
-                      })()}
+                      {inspectedBanner && (
+                        <BannerInspector key={inspectedBanner.id} {...bannerProps(inspectedBanner, selectedTarget)}
+                          activeLocale={deliveryLocale}
+                          onLocaleChange={changeLocale}
+                          onClose={() => setSelectedBannerId("__closed__")}
+                          onManageLocales={selectedTarget.scope === "work" ? localesDialog.show : null}
+                        />
+                      )}
                     </div>
                   )}
                 </>
@@ -1263,14 +1064,10 @@ export default function BannersPage() {
             circleWorks={circleWorks}
             context={selectedTarget}
             writable={canMutate}
-            expired={expired}
-            retry={() => void refresh()}
+            {...sessionProps}
             onClose={() => setEditing(null)}
             onSaved={saved}
-            onLatest={(bannerId, latest) => {
-              latestLoaded(bannerId, latest);
-              if (latest) setEditing(latest);
-            }}
+            onLatest={onLatest(setEditing)}
             onDuplicate={canCreate ? (banner) => setEditing({ duplicateOf: banner }) : null}
           />
         )}
@@ -1283,49 +1080,43 @@ export default function BannersPage() {
             key={`${contextKey}:${deleting.id}`}
             target={deleting}
             context={selectedTarget}
-            onLatest={(bannerId, latest) => {
-              latestLoaded(bannerId, latest);
-              if (latest) setDeleting(latest);
-            }}
+            onLatest={onLatest(setDeleting)}
             writable={canMutate && targetContains(selectedTarget, deleting)}
-            expired={expired}
-            retry={() => void refresh()}
+            {...sessionProps}
             onClose={() => setDeleting(null)}
             onDeleted={(bannerId) => {
-              setBanners((current) => current?.filter((banner) => banner.id !== bannerId) ?? []);
+              setBanners((current) => current.filter(banner => banner.id !== bannerId));
               showToast("バナーを削除しました。");
             }}
           />
         )}
 
-      {guidanceOpen
+      {guidanceDialog.open
         && selectedTarget?.scope === "work"
         && selectedTarget.permissions.includes("banner.update") && (
           <MediaGuidanceDialog
             key={contextKey}
             target={selectedTarget}
             writable={canMutate}
-            expired={expired}
-            retry={() => void refresh()}
-            onClose={() => setGuidanceOpen(false)}
+            {...sessionProps}
+            onClose={guidanceDialog.onClose}
             onSaved={(guidance) => {
               setMediaGuidance(selectedTarget.id, guidance);
-              setGuidanceOpen(false);
+              guidanceDialog.onClose();
               showToast("保存しました。");
             }}
           />
         )}
 
       <Modal
-        open={filtersOpen}
+        {...filtersDialog.props}
         title="絞り込み"
-        onClose={() => setFiltersOpen(false)}
         footer={
           <>
             <span className="modal__foot-start">
               <Button variant="ghost" onClick={resetFilters}>解除</Button>
             </span>
-            <Button onClick={() => setFiltersOpen(false)}>表示</Button>
+            <Button onClick={filtersDialog.onClose}>表示</Button>
           </>
         }
       >
@@ -1335,7 +1126,7 @@ export default function BannersPage() {
             <select
               id="banner-state-filter"
               value={stateFilter}
-              onChange={(event) => setStateFilter(event.target.value as StateFilter)}
+              onChange={(event) => changeFilter("state", event.target.value === "all" ? "" : event.target.value)}
             >
               {stateFilters.map((f) => (
                 <option key={f.value} value={f.value}>
@@ -1347,7 +1138,7 @@ export default function BannersPage() {
           </span>
         </div>
         {deliveryLocale !== null && !singleLanguageWork && (missingCount > 0 || missingOnly) && (
-          <Checkbox checked={missingOnly} onChange={(event) => setMissingOnly(event.target.checked)}>
+          <Checkbox checked={missingOnly} onChange={(event) => changeFilter("missing", event.target.checked ? "1" : "")}>
             <span className="check__text">
               {deliveryLocale} 未設定のみ
               <span className="check__sub num">{missingCount}件</span>
@@ -1363,21 +1154,16 @@ export default function BannersPage() {
               onFocus={() => setSearchRequested(false)}
               className="input"
               type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              key={searchKey}
+              defaultValue={query}
+              onChange={(event) => changeFilter("q", event.target.value)}
             />
           </div>
         )}
       </Modal>
 
       {selectedTarget?.scope === "work" && publicUrl && (
-        <Modal
-          open={deliveryModalOpen}
-          title="配信 URL"
-          description={selectedTarget.name}
-          onClose={() => setDeliveryModalOpen(false)}
-          footer={<Button onClick={() => setDeliveryModalOpen(false)}>閉じる</Button>}
-        >
+        <InfoModal {...deliveryDialog.props} title="配信 URL" description={selectedTarget.name}>
           <div className="dialog-form">
             {!singleLanguageWork && publicLocales.length > 1 && (
               <div className="field">
@@ -1386,10 +1172,7 @@ export default function BannersPage() {
                   <select
                     id="delivery-modal-locale"
                     value={publicLocale}
-                    onChange={(event) => {
-                      setPublicLocale(event.target.value);
-                      setPublicLinkError(null);
-                    }}
+                    onChange={event => changeLocale(event.target.value)}
                   >
                     {publicLocales.map((l) => (
                       <option key={l.locale} value={l.locale}>
@@ -1419,15 +1202,7 @@ export default function BannersPage() {
                   <Copy size={16} aria-hidden="true" />コピー
                 </Button>
                 {developerMode && (
-                  <a
-                    className="icon-btn"
-                    href={publicUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    aria-label="公開 JSON を開く"
-                  >
-                    <ArrowSquareOut size={18} aria-hidden="true" />
-                  </a>
+                  <OpenUrl href={publicUrl} label="公開 JSON を開く" />
                 )}
               </span>
             </div>
@@ -1447,15 +1222,7 @@ export default function BannersPage() {
                       <span>{issuedPublicLink.fixedUrl.replace("https://", "")}</span>
                       <Copy size={16} aria-hidden="true" />
                     </Button>
-                    <a
-                      className="icon-btn"
-                      href={issuedPublicLink.fixedUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      aria-label="配信 URL の固定リンクを開く"
-                    >
-                      <ArrowSquareOut size={18} aria-hidden="true" />
-                    </a>
+                    <OpenUrl href={issuedPublicLink.fixedUrl} label="配信 URL の固定リンクを開く" />
                   </>
                 ) : (
                   canIssueLi1 && (
@@ -1486,17 +1253,11 @@ export default function BannersPage() {
               </span>
             )}
           </div>
-        </Modal>
+        </InfoModal>
       )}
 
       {selectedTarget && (
-        <Modal
-          open={notesModalOpen}
-          title="共有メモ"
-          description={selectedTarget.name}
-          onClose={() => setNotesModalOpen(false)}
-          footer={<Button onClick={() => setNotesModalOpen(false)}>閉じる</Button>}
-        >
+        <InfoModal {...notesDialog.props} title="共有メモ" description={selectedTarget.name}>
           <div className="dialog-form">
             {circleNoteTarget && (
               <NoteSection
@@ -1504,8 +1265,7 @@ export default function BannersPage() {
                 target={circleNoteTarget}
                 label="サークル共通のメモ"
                 writable={circleNoteWritable}
-                expired={expired}
-                retry={() => void refresh()}
+                {...sessionProps}
               />
             )}
             <NoteSection
@@ -1513,17 +1273,15 @@ export default function BannersPage() {
               target={noteTarget(selectedTarget)}
               label={selectedTarget.scope === "work" ? "作品のメモ" : "サークル共通のメモ"}
               writable={canMutate && selectedTarget.permissions.includes("banner.update")}
-              expired={expired}
-              retry={() => void refresh()}
+              {...sessionProps}
             />
           </div>
-        </Modal>
+        </InfoModal>
       )}
 
-      {selectedTarget?.scope === "work" && (
+      {localesDialog.open && selectedTarget?.scope === "work" && (
         <WorkLocalesModal
-          open={localesModalOpen}
-          onClose={() => setLocalesModalOpen(false)}
+          {...localesDialog.props}
           circleId={selectedTarget.circle.id}
           circleName={selectedTarget.circle.name}
           roleLabelText={membership ? roleLabel(membership.role) : undefined}
@@ -1539,16 +1297,15 @@ export default function BannersPage() {
           }
           canUpdate={canUpdateWorkLocales}
           canManagePermissions={canManageCirclePermissions}
-          onSaved={async () => {
-            await refresh();
+          onSaved={() => {
+            void refresh();
           }}
         />
       )}
 
-      {docsOpen && (
+      {docsDialog.open && (
         <DocsDialog
-          open={docsOpen}
-          onClose={() => setDocsOpen(false)}
+          {...docsDialog.props}
           target={selectedTarget}
           publicUrl={publicUrl}
           publicLocale={publicLocale}
@@ -1556,5 +1313,32 @@ export default function BannersPage() {
         />
       )}
     </>
+  );
+}
+
+function OpenUrl({ href, label }: { href: string; label: string }) {
+  return (
+    <a className="icon-btn" href={href} target="_blank" rel="noopener noreferrer" aria-label={label}>
+      <ArrowSquareOut size={18} aria-hidden="true" />
+    </a>
+  );
+}
+
+function ToolbarAction({ icon: Icon, label, title, ariaLabel, open, preload, meta }: {
+  icon: typeof Translate;
+  label: string;
+  title: string;
+  ariaLabel?: string;
+  open: () => void;
+  preload?: () => void;
+  meta?: string | number;
+}) {
+  return (
+    <Button variant="ghost" size="sm" className="banner-toolbar__btn"
+      aria-label={ariaLabel} title={title} onPointerEnter={preload} onFocus={preload} onClick={open}>
+      <Icon size={16} aria-hidden="true" />
+      <span>{label}</span>
+      {meta !== undefined && <span className="banner-toolbar__meta num">{meta}</span>}
+    </Button>
   );
 }

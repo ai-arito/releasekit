@@ -1,5 +1,5 @@
 import { boundedOperation } from "./bounded-operation";
-import { MAX_BODY_BYTES, OUTER_DEADLINE_MS, RPC_DEADLINE_MS, WireError } from "./work-language-wire";
+import { OUTER_DEADLINE_MS, RPC_DEADLINE_MS, WireError } from "./work-language-wire";
 
 /** Timers remain authoritative when the Workers clock stops between I/O. */
 export class LanguageBudget {
@@ -78,33 +78,4 @@ export async function withLanguageBudget<T>(operation: (budget: LanguageBudget) 
     budget.check();
     return result;
   } finally { budget.close(); }
-}
-
-export async function readLanguageJson(message: Request | Response, window: LanguageWindow): Promise<unknown> {
-  window.check();
-  if (message.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json"
-    || !message.body) throw new WireError();
-  const reader = message.body.getReader();
-  const cancel = () => { void reader.cancel().catch(() => {}); };
-  window.signal.addEventListener("abort", cancel, { once: true });
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      window.check();
-      if (done) break;
-      length += value.byteLength;
-      if (length > MAX_BODY_BYTES) { cancel(); throw new WireError(); }
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(length);
-    let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-    try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown; }
-    catch { throw new WireError(); }
-  } catch (error) {
-    if (error instanceof WireError) throw error;
-    throw new WireError();
-  } finally { window.signal.removeEventListener("abort", cancel); }
 }

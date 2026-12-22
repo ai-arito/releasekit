@@ -2,11 +2,8 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { Button as AstryxButton } from '@astryxdesign/core/Button';
 import { Link as RouterLink } from 'react-router-dom';
 import { Selector } from '@astryxdesign/core/Selector';
-import { Spinner } from '@service-arito/ui';
-import * as Sentry from "@sentry/react";
-import { Children, isValidElement, createContext, useContext, useEffect, useId, type FormEvent, type ReactNode, type SelectHTMLAttributes } from "react";
-import { useRouteError } from "react-router-dom";
-import { Brand as SharedBrand, Button, LoadErrorScreen, Modal, Notice, PageHeading, Skeleton, EmptyState as SharedEmptyState, type ButtonVariant } from "@service-arito/ui";
+import { Children, isValidElement, createContext, useContext, useId, type FormEvent, type ReactNode, type SelectHTMLAttributes } from "react";
+import { Brand as SharedBrand, Button, Modal, Notice, PageHeading, Skeleton, EmptyState as SharedEmptyState, type ButtonVariant } from "@service-arito/ui";
 export { Avatar, Button, Modal, Notice } from "@service-arito/ui";
 
 export function Brand({ compact = false }: { compact?: boolean }) {
@@ -20,9 +17,7 @@ export function Select({ children, value, onChange, disabled, required, name, id
   return <Selector label={label ?? ariaLabel ?? ''} isLabelHidden id={id} value={String(value ?? '')} options={options} onChange={onChange} isDisabled={disabled} isRequired={required} htmlName={name} />;
 }
 
-export function LoadingScreen({ label }: { label: string }) {
-  return <div className="loading-screen" role="status"><Spinner className="spinner" aria-hidden="true" /><span className="vh">{label}</span></div>;
-}
+export { LoadingScreen } from "./route-screens";
 
 export function EmptyState({ icon, label, action }: { icon: ReactNode; label: string; action?: ReactNode }) {
   return <SharedEmptyState icon={icon} title={label} actions={action} />;
@@ -79,17 +74,6 @@ export function FormModal({ open, title, description, onClose, onSubmit, submitL
   </>}>
     <form id={formId} className="dialog-form" onSubmit={(event) => { event.preventDefault(); onSubmit(event); }}>{children}</form>
   </Modal>;
-}
-
-export function AppErrorScreen() {
-  return <LoadErrorScreen service="account" termsHref="/terms" privacyHref="/privacy" supportHref="/app/support?from=account" onPrimary={() => window.location.reload()} />;
-}
-
-/** ルーターが受け止めた描画の失敗。ルーターの外のエラー境界には届かないので、ここで Sentry に送る。 */
-export function RouteErrorScreen() {
-  const error = useRouteError();
-  useEffect(() => { Sentry.captureException(error); }, [error]);
-  return <AppErrorScreen />;
 }
 
 function actionLinkLabel(children: ReactNode): string {

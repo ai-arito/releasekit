@@ -1,0 +1,106 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "releasekit-banner",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": [
+    "nodejs_compat",
+    "global_fetch_strictly_public"
+  ],
+  "routes": [
+    {
+      "pattern": "banner.releasekit.example.com",
+      "custom_domain": true
+    },
+    {
+      "pattern": "logset.releasekit.example.com",
+      "custom_domain": true
+    }
+  ],
+  "cache": {
+    "enabled": true,
+    "cross_version_cache": true
+  },
+  "exports": {
+    "default": {
+      "type": "worker",
+      "cache": {
+        "enabled": true
+      }
+    }
+  },
+  "assets": {
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/*",
+      "!/assets/*"
+    ]
+  },
+  "vars": {
+    "APP_ORIGIN": "https://banner.releasekit.example.com",
+    "LOGSET_PUBLIC_ORIGIN": "https://logset.releasekit.example.com",
+    "ACCOUNT_ORIGIN": "https://releasekit.app",
+    "REDIRECT_APP_TO_ACCOUNT": "true",
+    "MAX_MEDIA_BYTES": "5242880",
+    "MAX_CIRCLE_MEDIA_BYTES": "26214400",
+    "MAX_GLOBAL_MEDIA_BYTES": "1610612736"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "releasekit-banner",
+      "migrations_dir": "./migrations"
+    },
+    {
+      "binding": "ACCOUNT_DB",
+      "database_name": "releasekit-account"
+    },
+    {
+      "binding": "LOGSET_DB",
+      "database_name": "releasekit-logset",
+      "database_id": "<YOUR_D1_DATABASE_ID>"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "releasekit-banner-media"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "*/15 * * * *"
+    ]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 0.005
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.001
+    }
+  },
+  "ratelimits": [
+    {
+      "name": "PUBLIC_IP_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 120,
+        "period": 60
+      }
+    },
+    {
+      "name": "LOGSET_PUBLIC_IP_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 120,
+        "period": 60
+      }
+    }
+  ],
+  "workers_dev": false,
+  "preview_urls": false
+}

@@ -1,10 +1,11 @@
+import { DocsToc, DocsTocRail } from "./docs-toc";
 import { getService, pageTitle } from "@service-arito/brand";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Tag } from "@service-arito/ui";
-import { useEffect } from "react";
+import { lazy, useEffect } from "react";
 import { Link, useParams } from "react-router-dom";
 import { LandingLayout } from "../../components/landing-layout";
-import { NotFoundPage } from "../not-found";
+const NotFoundPage = lazy(() => import("../not-found").then(m => ({ default: m.NotFoundPage })));
 import {
   ACCOUNT_PRIVACY_UPDATED,
   isLegalService,
@@ -41,26 +42,7 @@ export function LegalPage({ kind }: { kind: LegalKind }) {
     document.title = pageTitle(service, `${getService(service).name} ${title}`);
   }, [service, title]);
 
-  const tocList = (
-    <ol className="docs-toc__list">
-      {sections.map((section) => (
-        <li key={section.id}>
-          <a
-            href={`#${section.id}`}
-            onClick={(event) => {
-              event.preventDefault();
-              const target = document.getElementById(section.id);
-              target?.scrollIntoView({ behavior: "auto" });
-              target?.focus({ preventScroll: true });
-              window.history.replaceState(null, "", `#${section.id}`);
-            }}
-          >
-            {section.heading}
-          </a>
-        </li>
-      ))}
-    </ol>
-  );
+  const tocList = <DocsToc sections={sections} />;
 
   return (
     <LandingLayout>
@@ -74,7 +56,6 @@ export function LegalPage({ kind }: { kind: LegalKind }) {
               <Link to={legalPath("privacy", service)} aria-current={kind === "privacy" ? "page" : undefined}>
                 プライバシーポリシー
               </Link>
-              <Link to="/tokushoho">特定商取引法に基づく表記</Link>
             </nav>
             <nav className="docs-subtabs" aria-label={`${title}の対象サービス`}>
               {LEGAL_SERVICES.map((item) => (
@@ -119,12 +100,7 @@ export function LegalPage({ kind }: { kind: LegalKind }) {
           </footer>
         </article>
 
-        <aside className="docs-toc-rail">
-          <nav className="docs-toc-rail__inner" aria-label="目次">
-            <p className="docs-toc-rail__title">目次</p>
-            {tocList}
-          </nav>
-        </aside>
+        <DocsTocRail title="目次">{tocList}</DocsTocRail>
       </div>
     </LandingLayout>
   );

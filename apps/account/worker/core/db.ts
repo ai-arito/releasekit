@@ -58,13 +58,17 @@ export async function adjustDailyBudget(
   delta: number,
   current = now(),
 ): Promise<void> {
+  await dailyBudgetAdjustment(db, metric, delta, current)?.run();
+}
+
+export function dailyBudgetAdjustment(db: D1Database, metric: string, delta: number, current: number) {
   if (!Number.isSafeInteger(delta) || delta === 0) return;
   const day = utcDayKey(current);
-  await db.prepare(
+  return db.prepare(
     `UPDATE resource_daily_budgets
      SET used_units = MAX(used_units + ?, 0)
      WHERE day = ? AND metric = ?`,
-  ).bind(delta, day, metric).run();
+  ).bind(delta, day, metric);
 }
 
 const AUDIT_LOG_RETENTION_MS = 180 * 24 * 60 * 60_000;

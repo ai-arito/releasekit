@@ -1,4 +1,3 @@
-import { requireActiveUser } from "./auth";
 import type { AccountToolName } from "../../shared/account-tools";
 import {
   executeAccountTool,
@@ -80,7 +79,6 @@ export async function executeExternalHubTool(
   input: unknown,
   descriptor: HubToolDescriptor | null,
 ): Promise<unknown> {
-  if (principal.kind === "user") await requireActiveUser(env.DB, principal.userId);
   const circleId = hubToolCircleId(input);
   const attribution = principal.kind === "integration"
     ? attributionForActor(principal.actor, circleId, transport)

@@ -1,4 +1,4 @@
-import { waitUntil } from "cloudflare:workers";
+import { schedulePurge } from "./public-cache";
 import {
   flushCachePurgesWithPurger,
   Li1ApiError,
@@ -37,24 +37,7 @@ function flushLi1PublicCacheInBackground(env: Bindings, options?: Li1CacheFlushO
     ? (tags: string[]) => edge.purgeTags(tags)
     : null);
   if (!purger) return;
-  const run = flushCachePurgesWithPurger(env.LI1_DB, purger).then(
-    (result) => {
-      if (result.outcome !== "idle") {
-        console.log(JSON.stringify({ message: "li1 public cache purge flushed from account", ...result }));
-      }
-    },
-    (error: unknown) => {
-      console.error(JSON.stringify({
-        message: "li1 public cache purge from account threw",
-        error: error instanceof Error ? error.message : String(error),
-      }));
-    },
-  );
-  if (options?.waitUntil) {
-    options.waitUntil(run);
-    return;
-  }
-  waitUntil(run);
+  schedulePurge("li1", flushCachePurgesWithPurger(env.LI1_DB, purger), options);
 }
 
 export function createAccountLi1Runtime(env: Bindings): Li1Runtime {

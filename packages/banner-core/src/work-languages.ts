@@ -120,7 +120,11 @@ function identity(input: ApplyFrame): (string | number)[] {
   return [input.workId, input.circleId, input.revision, input.operationId, input.payloadHash,
     input.primaryLocale, JSON.stringify(input.locales)];
 }
-function sameReceipt(row: LanguageReceiptRow | undefined | null, input: ApplyFrame): boolean {
+function readReceipt(db: D1Database, workId: string) {
+  return db.prepare("SELECT * FROM work_language_receipts WHERE work_id = ?").bind(workId);
+}
+
+function sameReceipt(row: LanguageReceiptRow | undefined | null, input: ApplyFrame): row is LanguageReceiptRow {
   return !!row && row.work_id === input.workId && row.circle_id === input.circleId
     && row.revision === input.revision && row.operation_id === input.operationId
     && row.payload_hash === input.payloadHash && row.primary_locale === input.primaryLocale
@@ -132,14 +136,12 @@ async function completeLanguageCache(runtime: BannerRuntime, input: ApplyFrame, 
     return await languageRpc(budget, async (window) => {
       const workTag = workBannerCacheTag(input.workId);
       const circleMediaTag = circleMediaCacheTag(input.circleId);
-      const row = await runtime.db.prepare(
-        "SELECT * FROM work_language_receipts WHERE work_id = ?",
-      ).bind(input.workId).first<LanguageReceiptRow>();
+      const row = await readReceipt(runtime.db, input.workId).first<LanguageReceiptRow>();
       window.check();
       if (!sameReceipt(row, input)) return true;
-      if (row!.cache_pending === 0) return false;
+      if (row.cache_pending === 0) return false;
 
-      if (row!.cache_last_attempt_at === 0) {
+      if (row.cache_last_attempt_at === 0) {
         await runtime.db.batch([
           queuePurge(runtime.db, [workTag, circleMediaTag]),
           runtime.db.prepare(
@@ -163,16 +165,20 @@ async function completeLanguageCache(runtime: BannerRuntime, input: ApplyFrame, 
           `UPDATE work_language_receipts SET cache_pending = 0
            WHERE ${IDENTITY} AND write_active = 0 AND NOT EXISTS (SELECT 1 FROM cache_purges WHERE tag IN (?, ?))`,
         ).bind(...identity(input), workTag, circleMediaTag),
-        runtime.db.prepare("SELECT * FROM work_language_receipts WHERE work_id = ?").bind(input.workId),
+        readReceipt(runtime.db, input.workId),
       ]);
       window.check();
       const completed = result[1]?.results[0];
-      return !sameReceipt(completed, input) || completed!.cache_pending !== 0;
+      return !sameReceipt(completed, input) || completed.cache_pending !== 0;
     });
   } catch (error) {
     console.error(JSON.stringify({ event: "work_language_cache_pending", code: error instanceof WireError ? error.code : "CACHE_PENDING" }));
     return true;
   }
+}
+
+function revisionConflict() {
+  return new BannerApiError(409, "WORK_LANGUAGE_REVISION_CONFLICT", "最新の言語設定を確認できませんでした。");
 }
 
 export async function applyWorkLanguageChange(
@@ -194,12 +200,13 @@ export async function applyWorkLanguageChange(
   });
   if (current.configured && current.revision > input.revision) return { ...input, result: "superseded", cachePending: false };
   if (!current.configured || current.operationId === null || !sameOperation(current, input)) {
-    throw new BannerApiError(409, "WORK_LANGUAGE_REVISION_CONFLICT", "最新の言語設定を確認できませんでした。");
+    throw revisionConflict();
   }
   budget.check();
   const timestamp = now();
   const workTag = workBannerCacheTag(input.workId);
   const circleMediaTag = circleMediaCacheTag(input.circleId);
+  const receiptKey = identity(input);
   const statements = [runtime.db.prepare(`INSERT INTO work_language_receipts
     (work_id,circle_id,revision,operation_id,primary_locale,locales_json,payload_hash,write_active,applied_at,cache_pending,cache_last_attempt_at)
     VALUES (?,?,?,?,?,?,?,1,?,1,?)
@@ -228,7 +235,7 @@ export async function applyWorkLanguageChange(
                SELECT 1 FROM banner_variants source WHERE source.banner_id = banner.id
                  AND source.locale = ? AND source.use_default_content = 0
              )
-         ))) THEN 1 ELSE 0 END WHERE ${MARKER}`).bind(input.workId, input.circleId, input.workId, input.circleId, input.workId, JSON.stringify(input.locales), input.workId, input.primaryLocale, input.circleId, input.workId, input.primaryLocale, ...identity(input)),
+         ))) THEN 1 ELSE 0 END WHERE ${MARKER}`).bind(input.workId, input.circleId, input.workId, input.circleId, input.workId, JSON.stringify(input.locales), input.workId, input.primaryLocale, input.circleId, input.workId, input.primaryLocale, ...receiptKey),
     runtime.db.prepare(`UPDATE banner_variants AS linked
      SET (destination_url, media_key, media_type, content_type, file_name, byte_size) = (
        SELECT source.destination_url, source.media_key, source.media_type, source.content_type,
@@ -238,11 +245,11 @@ export async function applyWorkLanguageChange(
      ), updated_at = MAX(?, updated_at + 1)
      WHERE linked.use_default_content = 1
        AND linked.banner_id IN (SELECT id FROM banners WHERE scope = 'work' AND work_id = ? AND circle_id = ?)
-       AND EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND primary_locale <> ?) AND ${MARKER}`).bind(input.primaryLocale, timestamp, input.workId, input.circleId, input.workId, input.primaryLocale, ...identity(input)),
+       AND EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND primary_locale <> ?) AND ${MARKER}`).bind(input.primaryLocale, timestamp, input.workId, input.circleId, input.workId, input.primaryLocale, ...receiptKey),
     runtime.db.prepare(`UPDATE banners SET updated_at = MAX(?, updated_at + 1)
      WHERE scope = 'work' AND work_id = ? AND circle_id = ?
        AND EXISTS (SELECT 1 FROM banner_variants WHERE banner_id = banners.id AND use_default_content = 1)
-       AND EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND primary_locale <> ?) AND ${MARKER}`).bind(timestamp, input.workId, input.circleId, input.workId, input.primaryLocale, ...identity(input)),
+       AND EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND primary_locale <> ?) AND ${MARKER}`).bind(timestamp, input.workId, input.circleId, input.workId, input.primaryLocale, ...receiptKey),
     runtime.db.prepare(`INSERT INTO cache_purges (tag, requested_at)
       SELECT 'banner-' || lower(replace(banner.id, '-', '')), ?
       FROM banners banner WHERE banner.scope = 'work' AND banner.work_id = ? AND banner.circle_id = ?
@@ -250,21 +257,21 @@ export async function applyWorkLanguageChange(
         AND EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND primary_locale <> ?)
         AND ${MARKER}
       ON CONFLICT(tag) DO UPDATE SET requested_at = excluded.requested_at`)
-      .bind(timestamp, input.workId, input.circleId, input.workId, input.primaryLocale, ...identity(input)),
+      .bind(timestamp, input.workId, input.circleId, input.workId, input.primaryLocale, ...receiptKey),
     runtime.db.prepare(`INSERT INTO cache_purges (tag, requested_at)
       SELECT value, ? FROM json_each(?) WHERE ${MARKER}
       ON CONFLICT(tag) DO UPDATE SET requested_at = excluded.requested_at`)
-      .bind(timestamp, JSON.stringify([workTag, circleMediaTag]), ...identity(input)),
+      .bind(timestamp, JSON.stringify([workTag, circleMediaTag]), ...receiptKey),
     runtime.db.prepare(`INSERT INTO work_language_settings
        (work_id, circle_id, primary_locale, locales_json, updated_at)
      SELECT ?, ?, ?, ?, ? WHERE ${MARKER}
      ON CONFLICT(work_id) DO UPDATE SET
        circle_id = excluded.circle_id, primary_locale = excluded.primary_locale,
        locales_json = excluded.locales_json,
-       updated_at = MAX(excluded.updated_at, work_language_settings.updated_at + 1)`).bind(input.workId, input.circleId, input.primaryLocale, JSON.stringify(input.locales), timestamp, ...identity(input)),
-    runtime.db.prepare(`DELETE FROM banner_mutation_checks WHERE ${MARKER}`).bind(...identity(input)),
-    runtime.db.prepare(`UPDATE work_language_receipts SET write_active = 0 WHERE ${IDENTITY} AND write_active = 1`).bind(...identity(input)),
-    runtime.db.prepare("SELECT * FROM work_language_receipts WHERE work_id = ?").bind(input.workId),
+       updated_at = MAX(excluded.updated_at, work_language_settings.updated_at + 1)`).bind(input.workId, input.circleId, input.primaryLocale, JSON.stringify(input.locales), timestamp, ...receiptKey),
+    runtime.db.prepare(`DELETE FROM banner_mutation_checks WHERE ${MARKER}`).bind(...receiptKey),
+    runtime.db.prepare(`UPDATE work_language_receipts SET write_active = 0 WHERE ${IDENTITY} AND write_active = 1`).bind(...receiptKey),
+    readReceipt(runtime.db, input.workId),
   ];
   let results: D1Result<LanguageReceiptRow>[];
   try { results = await runtime.db.batch<LanguageReceiptRow>(statements); }
@@ -272,7 +279,7 @@ export async function applyWorkLanguageChange(
     const message = String(error);
     if (message.includes("BANNER_CONFLICT")) throw new BannerApiError(409, "BANNER_CONFLICT", "別の操作で更新されています。最新の内容を読み込んでください。");
     if (message.includes("WORK_CIRCLE_MISMATCH")) throw new BannerApiError(409, "WORK_CIRCLE_MISMATCH", "作品とサークルの対応を確認できませんでした。");
-    if (message.includes("WORK_LANGUAGE_RECEIPT_IDENTITY")) throw new BannerApiError(409, "WORK_LANGUAGE_REVISION_CONFLICT", "最新の言語設定を確認できませんでした。");
+    if (message.includes("WORK_LANGUAGE_RECEIPT_IDENTITY")) throw revisionConflict();
     throw error;
   }
   runtime.invalidatePublicWorkCache?.({ workId: input.workId });
@@ -280,7 +287,7 @@ export async function applyWorkLanguageChange(
   const final = results[statements.length - 1]?.results[0];
   budget.check();
   if (final && final.circle_id === input.circleId && final.revision > input.revision) return { ...input, result: "superseded", cachePending: false };
-  if (!sameReceipt(final, input)) throw new BannerApiError(409, "WORK_LANGUAGE_REVISION_CONFLICT", "最新の言語設定を確認できませんでした。");
+  if (!sameReceipt(final, input)) throw revisionConflict();
   const result = results[0]?.meta.changes === 1 ? "applied" : "duplicate";
   const cachePending = await completeLanguageCache(runtime, input, budget);
   budget.check();

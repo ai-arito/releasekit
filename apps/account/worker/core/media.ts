@@ -4,9 +4,53 @@ import type { Context } from "hono";
 import type { AppEnv, Bindings } from "../types";
 import { now } from "./crypto";
 import { positiveIntegerEnv } from "./db";
-import { ApiError } from "./http";
+import { ApiError, matchesETag } from "./http";
 
-export type MediaUpload = { bytes: ReadableStream<Uint8Array> | Uint8Array; contentType: string; sizeBytes?: number };
+export type MediaUpload = { bytes: Uint8Array; contentType: string };
+
+const heifBrands = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs", "mif1", "mif2", "msf1"]);
+
+function matchesImageType({ bytes, contentType }: MediaUpload): boolean {
+  const fourCC = (offset: number) => String.fromCharCode(...bytes.subarray(offset, offset + 4));
+  switch (contentType) {
+    case "image/png":
+      return [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((value, index) => bytes[index] === value);
+    case "image/jpeg":
+      return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    case "image/webp":
+      return fourCC(0) === "RIFF" && fourCC(8) === "WEBP";
+    case "image/heic":
+    case "image/heif": {
+      if (bytes.length < 16 || fourCC(4) !== "ftyp") return false;
+      const size = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
+      if (size < 16 || size > bytes.length || (size - 16) % 4 !== 0) return false;
+      if (heifBrands.has(fourCC(8))) return true;
+      for (let offset = 16; offset < size; offset += 4) {
+        if (heifBrands.has(fourCC(offset))) return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+function invalidImageType(): never {
+  throw new ApiError(422, "INVALID_IMAGE_TYPE", "JPEG、PNG、WebP、HEIC画像を選択してください。");
+}
+
+function checkSize(size: number): void {
+  if (!Number.isSafeInteger(size) || size < 0 || size > IMAGE_INPUT_MAX_BYTES) {
+    throw new ApiError(413, "IMAGE_TOO_LARGE", "画像は10MB以下にしてください。");
+  }
+}
+
+function validateImage(image: MediaUpload): MediaUpload {
+  checkSize(image.bytes.byteLength);
+  if (!matchesImageType(image)) invalidImageType();
+  return image;
+}
+
 export type DeferOperation = (operation: Promise<unknown>) => void;
 
 export async function deleteMediaObjects(
@@ -32,10 +76,8 @@ export async function replaceMediaObject(
   commit: () => Promise<unknown>,
   defer?: DeferOperation,
 ): Promise<void> {
-  const declaredSize = input.bytes instanceof Uint8Array ? input.bytes.byteLength : input.sizeBytes;
-  if (declaredSize === undefined || !Number.isSafeInteger(declaredSize) || declaredSize <= 0 || declaredSize > IMAGE_INPUT_MAX_BYTES) {
-    throw new ApiError(413, "IMAGE_TOO_LARGE", "画像は10MB以下にしてください。");
-  }
+  validateImage(input);
+  const declaredSize = input.bytes.byteLength;
   const maxGlobalBytes = positiveIntegerEnv(env.MAX_GLOBAL_MEDIA_BYTES, "MAX_GLOBAL_MEDIA_BYTES");
   const usageRow = await env.DB.prepare(
     `SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes
@@ -102,13 +144,22 @@ export async function serveMediaObject(
   c: Context<AppEnv>, key: string,
   options: { cacheControl: string; missingCode: string; missingMessage: string },
 ): Promise<Response> {
-  const object = await c.env.MEDIA.get(key);
+  const validator = c.req.header("If-None-Match");
+  const tag = validator?.match(/^(?:W\/)?"([^",]+)"$/u)?.[1];
+  const object = await c.env.MEDIA.get(key, tag ? { onlyIf: { etagDoesNotMatch: tag } } : {});
   if (!object) throw new ApiError(404, options.missingCode, options.missingMessage);
   const headers = new Headers();
   object.writeHttpMetadata(headers);
-  headers.set("Cache-Control", options.cacheControl);
+  headers.append("Vary", c.req.path.startsWith("/integration/") ? "Authorization" : "Cookie");
+  const versioned = /^\d{1,16}$/u.test(c.req.query("v") ?? "");
+  headers.set("Cache-Control", versioned ? "private, max-age=3600" : options.cacheControl);
   headers.set("Cloudflare-CDN-Cache-Control", "no-store");
   headers.set("ETag", object.httpEtag);
+  if (!("body" in object)) return new Response(null, { status: 304, headers });
+  if (matchesETag(validator, object.httpEtag)) {
+    await object.body.cancel();
+    return new Response(null, { status: 304, headers });
+  }
   return new Response(object.body, { headers });
 }
 
@@ -126,29 +177,46 @@ export const imageSchema = z.object({
   dataBase64: base64ImageSchema.describe("10MB以下の画像をBase64で表した文字列。data URLではなくBase64本体のみ"),
 }).strict();
 
-export function decodeImage(input: Record<string, unknown>): { contentType: string; bytes: Uint8Array } {
+export function decodeImage(input: Record<string, unknown>): MediaUpload {
   let binary: string;
   try {
     binary = atob(String(input.dataBase64));
   } catch {
     throw new ApiError(422, "INVALID_IMAGE_DATA", "画像のBase64データを確認してください。");
   }
-  if (binary.length === 0 || binary.length > IMAGE_INPUT_MAX_BYTES) {
-    throw new ApiError(413, "IMAGE_TOO_LARGE", "画像は10MB以下にしてください。");
-  }
+  checkSize(binary.length);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return { contentType: String(input.contentType), bytes };
+  return validateImage({ contentType: String(input.contentType), bytes });
 }
 
-export function readImageUpload(c: Context<AppEnv>): MediaUpload {
+export async function readImageUpload(c: Context<AppEnv>): Promise<MediaUpload> {
   const contentType = c.req.header("Content-Type")?.split(";", 1)[0];
-  const length = Number.parseInt(c.req.header("Content-Length") ?? "0", 10);
-  if (!contentType || !(IMAGE_INPUT_CONTENT_TYPES as readonly string[]).includes(contentType)) {
-    throw new ApiError(422, "INVALID_IMAGE_TYPE", "JPEG、PNG、WebP、HEIC画像を選択してください。");
+  const body = c.req.raw.body;
+  if (!body || !contentType || !IMAGE_INPUT_CONTENT_TYPES.some(type => type === contentType)) invalidImageType();
+  const length = Number(c.req.header("Content-Length"));
+  checkSize(length);
+  if (!length) invalidImageType();
+
+  const bytes = new Uint8Array(length);
+  const reader = body.getReader();
+  let offset = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      const end = offset + chunk.value.byteLength;
+      if (end > length) {
+        void reader.cancel().catch(() => undefined);
+        checkSize(end);
+        invalidImageType();
+      }
+      bytes.set(chunk.value, offset);
+      offset = end;
+    }
+  } finally {
+    reader.releaseLock();
   }
-  if (!Number.isFinite(length) || length <= 0 || length > IMAGE_INPUT_MAX_BYTES || !c.req.raw.body) {
-    throw new ApiError(413, "IMAGE_TOO_LARGE", "画像は10MB以下にしてください。");
-  }
-  return { bytes: c.req.raw.body, contentType, sizeBytes: length };
+  if (offset !== length) invalidImageType();
+  return validateImage({ bytes, contentType });
 }

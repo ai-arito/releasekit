@@ -2,7 +2,7 @@ import type { Bindings } from "../types";
 import { versionedMediaUrl } from "../../shared/media";
 import type { CircleOperationContext } from "./circle-operations";
 import { now } from "./crypto";
-import { audit } from "./db";
+import { audit, auditStatements } from "./db";
 import { ApiError } from "./http";
 import { ACCOUNT_DELETION_RETENTION_DAYS } from "./deletion";
 import { replaceMediaObject, type DeferOperation, type MediaUpload } from "./media";
@@ -18,8 +18,8 @@ export async function updateCircle(env: Bindings, { circleId, actor }: CircleOpe
       statements.push(env.DB.prepare("INSERT INTO circle_email_domains (circle_id, domain) VALUES (?, ?)").bind(circleId, domain));
     }
   }
+  statements.push(...auditStatements(env.DB, [{ actorUserId: actor.userId, circleId, action: "circle.updated", targetType: "circle", targetId: circleId, metadata: actor.auditMetadata }]));
   await env.DB.batch(statements);
-  await audit(env.DB, { actorUserId: actor.userId, circleId, action: "circle.updated", targetType: "circle", targetId: circleId, metadata: actor.auditMetadata });
   return { updated: true };
 }
 

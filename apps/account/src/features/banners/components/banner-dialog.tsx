@@ -1,5 +1,7 @@
+import { DraftHistoryButtons } from "../../../components/draft-history-buttons";
+import { useDraftHistory } from "../../../lib/use-draft-history";
 import { WorkPages } from "../../../components/work-pages";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { contextSearch } from "@service-arito/brand";
 import { Button, Checkbox, IconButton, Input, Modal, Skeleton, Switch, Tabs, Tag, UploadProgress, buttonClass, useUnsavedChanges } from "@service-arito/ui";
 import { ArrowsClockwise, ArrowUpRight, CopySimple, Info, LinkSimple, MagnifyingGlass, Plus, Trash, UploadSimple, X } from "@phosphor-icons/react";
@@ -8,18 +10,12 @@ import { DraftMediaPreview, MEDIA_ACCEPT, MEDIA_RULES_LABEL, formatBytes, format
 import { Notice } from "./notice";
 import { ReauthNotice, RetryNotice } from "./reauth";
 import { api, apiWithProgress, ApiClientError, errorMessage } from "../lib/api";
-import { draftFingerprint, targetContains, type BannerTarget } from "../lib/banner-context";
+import { targetContains, type BannerTarget } from "../lib/banner-context";
 import { OperationScope } from "../lib/operation-scope";
 import { dateTimeLocalValue, displayUrl, localeLabel, timeZoneShortLabel } from "../lib/format";
 import type { Li1LinkItem, Li1LinkListResponse, ManagedBanner, ManagedBannerVariant } from "../lib/types";
 
-export function useOperationScope(key: string) {
-  const scope = useMemo(() => new OperationScope(), [key]);
-  useLayoutEffect(() => () => scope.cancel(), [scope]);
-  return scope;
-}
-
-export type BannerConflict = "updated" | "deleted";
+import { ConflictNotice, fetchLatestBanner, isBannerConflict, useOperationScope, type BannerConflict } from "./banner-operations";
 
 export type BannerDialogTarget = ManagedBanner | "new" | { duplicateOf: ManagedBanner };
 
@@ -32,43 +28,6 @@ export function duplicateName(name: string | null): string {
   return base + suffix;
 }
 
-export function isBannerConflict(error: unknown): boolean {
-  return error instanceof ApiClientError && error.status === 409 && error.code === "BANNER_CONFLICT";
-}
-
-export async function fetchLatestBanner(
-  context: BannerTarget,
-  bannerId: string,
-  signal: AbortSignal,
-): Promise<ManagedBanner | null> {
-  const path = context.scope === "circle"
-    ? `/circles/${encodeURIComponent(context.id)}/banners`
-    : `/banners?${new URLSearchParams({ workId: context.id })}`;
-  const banners = await api<ManagedBanner[]>(path, { signal });
-  return banners.find((banner) => banner.id === bannerId) ?? null;
-}
-
-export function ConflictNotice({ conflict, busy, discardsInput, onReload }: {
-  conflict: BannerConflict;
-  busy: boolean;
-  discardsInput: boolean;
-  onReload: () => void;
-}) {
-  if (conflict === "deleted") return <Notice>このバナーは別の操作で削除されています。</Notice>;
-  return (
-    <Notice
-      title="別の操作で更新されています"
-      actions={
-        <Button variant="secondary" size="sm" busy={busy} aria-describedby={discardsInput ? "banner-conflict-impact" : undefined} onClick={onReload}>
-          最新の内容を読み込む
-        </Button>
-      }
-    >
-      {discardsInput && <p className="banner-impact" id="banner-conflict-impact" role="note" tabIndex={-1}><ArrowsClockwise size={16} aria-hidden="true" /><span className="banner-impact__copy">再読み込みで入力内容を破棄します。</span></p>}
-    </Notice>
-  );
-}
-
 type DraftVariant = {
   locale: string;
   useDefaultContent: boolean;
@@ -76,6 +35,35 @@ type DraftVariant = {
   file: File | null;
   existing?: ManagedBannerVariant;
 };
+
+function draftVariant(locale: string, existing?: ManagedBannerVariant): DraftVariant {
+  return {
+    locale, existing, file: null,
+    useDefaultContent: existing?.useDefaultContent ?? false,
+    destinationUrl: existing?.destinationUrl ?? "",
+  };
+}
+
+type BannerDraft = {
+  name: string;
+  excludedWorkIds: string[];
+  priority: string;
+  startsAt: string;
+  endsAt: string;
+  variants: DraftVariant[];
+};
+
+function sameDraft(a: BannerDraft, b: BannerDraft) {
+  return a.name === b.name && a.priority === b.priority && a.startsAt === b.startsAt && a.endsAt === b.endsAt
+    && a.excludedWorkIds.length === b.excludedWorkIds.length
+    && a.excludedWorkIds.every((id, index) => id === b.excludedWorkIds[index])
+    && a.variants.length === b.variants.length && a.variants.every((variant, index) => {
+      const other = b.variants[index];
+      return other && variant.locale === other.locale && variant.file === other.file
+        && variant.existing === other.existing && variant.destinationUrl === other.destinationUrl
+        && variant.useDefaultContent === other.useDefaultContent;
+    });
+}
 
 function variantsChanged(draft: readonly DraftVariant[], existing: readonly ManagedBannerVariant[]): boolean {
   if (draft.length !== existing.length) return true;
@@ -153,13 +141,11 @@ function Li1LinkPicker({ context, onSelect, onClose }: {
     api<Li1LinkListResponse>(`/li1-links?${params}`, { signal: controller.signal })
       .then((result) => {
         if (controller.signal.aborted) return;
-        const sorted = [...result.links].sort((a, b) => {
-          if (context.scope !== "work") return 0;
-          const aMatch = a.workId === context.id ? 0 : 1;
-          const bMatch = b.workId === context.id ? 0 : 1;
-          return aMatch - bMatch;
-        });
-        setState({ status: "ready", links: sorted });
+        const links = [...result.links];
+        if (context.scope === "work") {
+          links.sort((a, b) => Number(b.workId === context.id) - Number(a.workId === context.id));
+        }
+        setState({ status: "ready", links });
       })
       .catch((caught) => {
         if (controller.signal.aborted) return;
@@ -170,12 +156,8 @@ function Li1LinkPicker({ context, onSelect, onClose }: {
 
   const trimmed = filter.trim().toLowerCase();
   const visible = state.status === "ready"
-    ? state.links.filter((item) =>
-        !trimmed ||
-        item.memo.toLowerCase().includes(trimmed) ||
-        item.shortUrl.toLowerCase().includes(trimmed) ||
-        item.destinationUrl.toLowerCase().includes(trimmed),
-      )
+    ? state.links.filter(item => !trimmed || [item.memo, item.shortUrl, item.destinationUrl]
+        .some(field => field.toLowerCase().includes(trimmed)))
     : [];
   const createHref = `/app/links${contextSearch({
     circleId: context.circle.id,
@@ -280,12 +262,6 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
 }) {
   const formRef = useRef<HTMLFormElement>(null);
   const formId = useId();
-  const [name, setName] = useState("");
-  const [excludedWorkIds, setExcludedWorkIds] = useState<string[]>([]);
-  const [priority, setPriority] = useState("100");
-  const [startsAt, setStartsAt] = useState("");
-  const [endsAt, setEndsAt] = useState("");
-  const [variants, setVariants] = useState<DraftVariant[]>([]);
   const [activeLocale, setActiveLocale] = useState("");
   const [variantErrors, setVariantErrors] = useState<VariantErrors>({});
   const [priorityError, setPriorityError] = useState<string | null>(null);
@@ -301,7 +277,31 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
   const selectNameOnFocus = useRef(false);
   const duplicateSource = target && target !== "new" && "duplicateOf" in target ? target.duplicateOf : null;
   const creating = target === "new" || duplicateSource !== null;
-  const initialDraft = useRef<string | null>(null);
+  function resetFields() {
+    setVariantErrors({});
+    setPriorityError(null);
+    setScheduleError(null);
+    setError(null);
+    setFocusTarget(null);
+    setPickerOpen(false);
+  }
+  const history = useDraftHistory<BannerDraft>({
+    name: "", excludedWorkIds: [], priority: "100", startsAt: "", endsAt: "", variants: [],
+  }, {
+    equals: sameDraft,
+    onRestore(previous, restored) {
+      resetFields();
+      const changed = restored.variants.find(variant => !previous.variants.includes(variant));
+      if (changed || !restored.variants.some(variant => variant.locale === activeLocale)) {
+        setActiveLocale(changed?.locale ?? restored.variants[0]?.locale ?? "");
+      }
+    },
+  });
+  const { name, excludedWorkIds, priority, startsAt, endsAt, variants } = history.present;
+  function updateDraft(patch: Partial<BannerDraft>, coalesceKey?: string) {
+    history.set(current => ({ ...current, ...patch }), { coalesceKey });
+  }
+  const initialDraft = useRef<BannerDraft | null>(null);
   const busyRef = useRef(false);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const dialogKey = target === null ? "closed" : target === "new" ? "new"
@@ -314,9 +314,8 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
     uploadAbortRef.current?.abort();
     uploadAbortRef.current = null;
   }, [requests]);
-  const dirty = Boolean(target) && savedCreation === null && initialDraft.current !== null && (
-    variants.some(variant => variant.file !== null)
-    || initialDraft.current !== draftFingerprint(name, priority, startsAt, endsAt, variants) + JSON.stringify(excludedWorkIds));
+  const dirty = Boolean(target) && savedCreation === null && initialDraft.current !== null
+    && (duplicateSource !== null || !sameDraft(initialDraft.current, history.present));
   const confirmClose = useUnsavedChanges(dirty || busy);
   const existingBanner = target && target !== "new" && !("duplicateOf" in target) ? target : null;
   const changes = existingBanner ? {
@@ -337,9 +336,8 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
   }, [retryAfterSignIn, writable]);
 
   useEffect(() => {
-    const source = target && target !== "new" ? "duplicateOf" in target ? target.duplicateOf : target : null;
-    const banner = source;
-    const duplicating = target !== null && target !== "new" && "duplicateOf" in target;
+    const banner = duplicateSource ?? existingBanner;
+    const duplicating = duplicateSource !== null;
     const firstLocale = context?.languages.find((language) => language.isDefault)?.locale
       ?? context?.languages.find((language) => language.locale === "ja")?.locale
       ?? context?.languages[0]?.locale
@@ -348,33 +346,20 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
       ? [...banner.variants].sort((left, right) => (
         Number(right.locale === firstLocale) - Number(left.locale === firstLocale)
         || left.locale.localeCompare(right.locale)
-      )).map((variant) => ({
-        locale: variant.locale,
-        useDefaultContent: variant.useDefaultContent,
-        destinationUrl: variant.destinationUrl,
-        file: null,
-        existing: variant,
-      }))
-      : firstLocale ? [{ locale: firstLocale, useDefaultContent: false, destinationUrl: "", file: null }] : [];
+      )).map(variant => draftVariant(variant.locale, variant))
+      : firstLocale ? [draftVariant(firstLocale)] : [];
     const nextName = duplicating ? duplicateName(banner?.name ?? null) : banner?.name ?? "";
     const nextStartsAt = duplicating ? "" : dateTimeLocalValue(banner?.startsAt ?? null);
     const nextEndsAt = duplicating ? "" : dateTimeLocalValue(banner?.endsAt ?? null);
-    initialDraft.current = duplicating ? "" : draftFingerprint(nextName, String(banner?.priority ?? 100), nextStartsAt, nextEndsAt, nextVariants) + JSON.stringify(banner?.excludedWorkIds ?? []);
-    setName(nextName);
-    setExcludedWorkIds(banner?.excludedWorkIds ?? []);
+    initialDraft.current = {
+      name: nextName, excludedWorkIds: banner?.excludedWorkIds ?? [], priority: String(banner?.priority ?? 100),
+      startsAt: nextStartsAt, endsAt: nextEndsAt, variants: nextVariants,
+    };
+    history.reset(initialDraft.current);
     selectNameOnFocus.current = duplicating && nextName !== "";
-    setPriority(String(banner?.priority ?? 100));
-    setStartsAt(nextStartsAt);
-    setEndsAt(nextEndsAt);
-    setVariants(nextVariants);
     setActiveLocale(nextVariants[0]?.locale ?? "");
-    setVariantErrors({});
-    setPriorityError(null);
-    setScheduleError(null);
-    setFocusTarget(null);
-    setPickerOpen(false);
+    resetFields();
     setUploadProgress(null);
-    setError(null);
     setConflict(null);
     setRetryAfterSignIn(false);
     setSavedCreation(null);
@@ -411,8 +396,10 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
     if (targetId) setFocusTarget(targetId);
   }
 
-  function updateVariant(locale: string, update: Partial<DraftVariant>) {
-    setVariants((current) => current.map((variant) => variant.locale === locale ? { ...variant, ...update } : variant));
+  function updateVariant(locale: string, update: Partial<DraftVariant>, coalesceKey?: string) {
+    updateDraft({
+      variants: variants.map(variant => variant.locale === locale ? { ...variant, ...update } : variant),
+    }, coalesceKey);
   }
 
   function setFieldError(locale: string, field: keyof VariantFieldErrors, message: string | undefined) {
@@ -427,14 +414,13 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
 
   function selectFile(variant: DraftVariant, input: HTMLInputElement) {
     const file = input.files?.[0] ?? null;
+    input.value = "";
     if (error?.media) setError(null);
     const otherBytes = variants.reduce((total, item) => (
       item.locale !== variant.locale && !item.useDefaultContent && item.file ? total + item.file.size : total
     ), 0);
     const problem = file ? mediaSelectionError(file, otherBytes) : null;
     if (problem) {
-      // 選び直したときに同じファイルでも change が届くよう、入力欄は空にする。下書きのファイルは変えない
-      input.value = "";
       setFieldError(variant.locale, "media", problem);
       return;
     }
@@ -443,19 +429,14 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
   }
 
   function addVariant(locale: string) {
-    setVariants((current) => [...current, {
-      locale,
-      useDefaultContent: false,
-      destinationUrl: "",
-      file: null,
-    }]);
+    updateDraft({ variants: [...variants, draftVariant(locale)] });
     activateVariant(locale, `banner-media-${locale}`);
   }
 
   function removeVariant(locale: string) {
     if (variants.length <= 1) return;
     const next = variants.filter((variant) => variant.locale !== locale);
-    setVariants(next);
+    updateDraft({ variants: next });
     setActiveLocale(next[0]?.locale ?? "");
     setVariantErrors((current) => {
       const updated = { ...current };
@@ -471,21 +452,6 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
     if (!latest) throw new Error("保存済みのバナーを取得できませんでした。");
     onSaved(latest, true);
     onClose();
-  }
-
-  async function reloadSavedCreation() {
-    if (!savedCreation || !context || !writable || busyRef.current) return;
-    busyRef.current = true;
-    setBusy(true);
-    setError(null);
-    const ticket = requests.begin();
-    try {
-      await readSavedCreation(savedCreation.bannerId, ticket);
-    } catch (caught) {
-      if (ticket.current()) setError({ message: errorMessage(caught), media: false });
-    } finally {
-      if (ticket.current()) { busyRef.current = false; setBusy(false); }
-    }
   }
 
   function cancelUpload() {
@@ -550,15 +516,9 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
       const form = new FormData();
       let hasFiles = false;
       if (!changes || changes.variants) {
-        form.set("variants", JSON.stringify(variants.map((variant) => (
-          variant.useDefaultContent
-            ? { locale: variant.locale, useDefaultContent: true }
-            : {
-                locale: variant.locale,
-                useDefaultContent: false,
-                destinationUrl: variant.destinationUrl,
-              }
-        ))));
+        form.set("variants", JSON.stringify(variants.map(({ locale, useDefaultContent, destinationUrl }) => ({
+          locale, useDefaultContent, destinationUrl: useDefaultContent ? undefined : destinationUrl,
+        }))));
         for (const variant of variants) {
           if (!variant.useDefaultContent && variant.file) {
             form.set(`media:${variant.locale}`, variant.file);
@@ -577,24 +537,14 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
       const path = existingBanner
         ? `/banners/${existingBanner.id}`
         : context.scope === "circle" ? `/circles/${context.id}/banners` : "/banners";
-      let saved: ManagedBanner;
-      if (hasFiles) {
-        setUploadProgress({ loaded: 0, total: 0, percent: 0 });
-        saved = await apiWithProgress<ManagedBanner>(path, {
-          method: creating ? "POST" : "PATCH",
-          body: form,
-          signal: uploadAbort.signal,
-          onProgress: (progress) => {
-            if (!uploadAbort.signal.aborted) setUploadProgress(progress);
-          },
-        });
-      } else {
-        saved = await api<ManagedBanner>(path, {
-          method: creating ? "POST" : "PATCH",
-          body: form,
-          signal: uploadAbort.signal,
-        });
-      }
+      const request = { method: creating ? "POST" : "PATCH", body: form, signal: uploadAbort.signal } as const;
+      if (hasFiles) setUploadProgress({ loaded: 0, total: 0, percent: 0 });
+      const saved = hasFiles
+        ? await apiWithProgress<ManagedBanner>(path, {
+            ...request,
+            onProgress: progress => { if (!request.signal.aborted) setUploadProgress(progress); },
+          })
+        : await api<ManagedBanner>(path, request);
       if (!ticket.current()) return;
       onSaved(saved, creating);
       onClose();
@@ -636,12 +586,14 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
   }
 
   async function reloadLatest() {
-    if (!existingBanner || !context || busyRef.current) return;
+    if (!context || busyRef.current || (savedCreation ? !writable : !existingBanner)) return;
     busyRef.current = true;
     setBusy(true);
     setError(null);
     const ticket = requests.begin();
     try {
+      if (savedCreation) return await readSavedCreation(savedCreation.bannerId, ticket);
+      if (!existingBanner) return;
       const latest = await fetchLatestBanner(context, existingBanner.id, ticket.signal);
       if (!ticket.current()) return;
       if (!latest) setConflict("deleted");
@@ -683,15 +635,16 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
   const footer = savedCreation ? (
     <>
       <Button variant="secondary" disabled={busy} onClick={requestClose}>閉じる</Button>
-      <Button id="banner-saved-result" busy={busy} disabled={!writable} onClick={() => void reloadSavedCreation()}>保存済みの内容を読み込む</Button>
+      <Button id="banner-saved-result" busy={busy} disabled={!writable} onClick={() => void reloadLatest()}>保存済みの内容を読み込む</Button>
     </>
   ) : (
     <>
-      {existingBanner && onDuplicate && (
-        <span className="modal__foot-start">
+      <span className="modal__foot-start">
+        <DraftHistoryButtons history={history} disabled={busy || conflict !== null} />
+        {existingBanner && onDuplicate && (
           <Button variant="ghost" disabled={busy} onClick={() => confirmClose(() => onDuplicate(existingBanner))}><CopySimple size={16} aria-hidden="true" />複製</Button>
-        </span>
-      )}
+        )}
+      </span>
       <Button variant="secondary" disabled={busy} onClick={requestClose}>キャンセル</Button>
       <Button type="submit" form={formId} busy={busy} disabled={!writable || conflict !== null || unchanged || variants.length === 0}>
         {duplicateSource ? "複製" : creating ? "追加" : "保存"}
@@ -701,7 +654,12 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
 
   return (
     <Modal open={Boolean(target)} title={duplicateSource ? "バナーを複製" : creating ? "バナーを追加" : "バナーを編集"} onClose={requestClose} footer={footer}>
-      <form id={formId} ref={formRef} className="dialog-form banner-form" noValidate aria-busy={busy} onSubmit={(event) => void save(event)}>
+      <form id={formId} ref={formRef} className="dialog-form banner-form" noValidate aria-busy={busy}
+        onKeyDown={event => {
+          if (busy || conflict || savedCreation || (event.target instanceof Element && event.target.closest(".li1-picker"))) return;
+          history.onKeyDown(event);
+        }}
+        onSubmit={(event) => void save(event)}>
         {!writable && (expired ? <ReauthNotice pendingAction={retryAfterSignIn ? "save" : null} savedResult={savedCreation !== null} /> : <RetryNotice onRetry={retry} />)}
         {conflict && <ConflictNotice conflict={conflict} busy={busy} discardsInput onReload={() => void reloadLatest()} />}
         {error && <Notice>{error.message}</Notice>}
@@ -737,7 +695,7 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
                 event.currentTarget.select();
               }}
               onKeyDown={() => { selectNameOnFocus.current = false; }}
-              onChange={(event) => setName(event.target.value)}
+              onChange={(event) => updateDraft({ name: event.target.value }, "name")}
             />
           </div>
         )}
@@ -840,7 +798,7 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
                 aria-invalid={errors?.destinationUrl ? true : undefined}
                 aria-describedby={errors?.destinationUrl ? `destination-error-${activeVariant.locale}` : undefined}
                 onChange={(event) => {
-                  updateVariant(activeVariant.locale, { destinationUrl: event.target.value });
+                  updateVariant(activeVariant.locale, { destinationUrl: event.target.value }, `dest:${activeVariant.locale}`);
                   setFieldError(activeVariant.locale, "destinationUrl", undefined);
                 }}
               />
@@ -869,12 +827,12 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
               <div className="period-field__inputs">
                 <div className="period-field__item">
                   <label className="period-field__sublabel" htmlFor="banner-starts-at">開始</label>
-                  <input id="banner-starts-at" className="input" name="startsAt" type="datetime-local" disabled={busy} value={startsAt} onChange={(event) => { setStartsAt(event.target.value); setScheduleError(null); }} />
+                  <input id="banner-starts-at" className="input" name="startsAt" type="datetime-local" disabled={busy} value={startsAt} onChange={(event) => { updateDraft({ startsAt: event.target.value }); setScheduleError(null); }} />
                 </div>
                 <span className="period-field__sep" aria-hidden="true">〜</span>
                 <div className="period-field__item">
                   <label className="period-field__sublabel" htmlFor="banner-ends-at">終了</label>
-                  <input id="banner-ends-at" className="input" name="endsAt" type="datetime-local" disabled={busy} min={startsAt || undefined} value={endsAt} aria-invalid={scheduleError ? true : undefined} aria-describedby={scheduleError ? "banner-schedule-error" : undefined} onChange={(event) => { setEndsAt(event.target.value); setScheduleError(null); }} />
+                  <input id="banner-ends-at" className="input" name="endsAt" type="datetime-local" disabled={busy} min={startsAt || undefined} value={endsAt} aria-invalid={scheduleError ? true : undefined} aria-describedby={scheduleError ? "banner-schedule-error" : undefined} onChange={(event) => { updateDraft({ endsAt: event.target.value }); setScheduleError(null); }} />
                 </div>
               </div>
             </fieldset>
@@ -895,7 +853,7 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
                   value={priority}
                   aria-invalid={priorityError ? true : undefined}
                   aria-describedby={priorityError ? "banner-priority-impact banner-priority-error" : "banner-priority-impact"}
-                  onChange={(event) => { setPriority(event.target.value); setPriorityError(null); }}
+                  onChange={(event) => { updateDraft({ priority: event.target.value }, "priority"); setPriorityError(null); }}
                 />
                 <span className="field__hint" id="banner-priority-impact">0〜9999（小さいほど先に表示）</span>
               </div>
@@ -911,29 +869,20 @@ export function BannerDialog({ target, context, circleWorks, writable, expired, 
               <fieldset className="exclusions-details__body">
                 <legend className="vh">配信する作品</legend>
                 <p className="field__hint" id="banner-exclusions-impact">チェックを入れた作品に配信します。</p>
-                <WorkPages works={circleWorks}>{page => page.map((work) => {
-                  const included = !excluded.has(work.id);
-                  return (
-                    <Checkbox
-                      key={work.id}
-                      checked={included}
-                      disabled={busy}
-                      aria-describedby="banner-exclusions-impact"
-                      onChange={(event) =>
-                        setExcludedWorkIds((current) =>
-                          event.target.checked
-                            ? current.filter((id) => id !== work.id)
-                            : [...new Set([...current, work.id])].sort(),
-                        )
-                      }
-                    >
-                      <span className="check__text">{work.name}</span>
-                    </Checkbox>
-                  );
-                })}</WorkPages>
+                <WorkPages works={circleWorks}>{page => page.map(work => (
+                  <Checkbox key={work.id} checked={!excluded.has(work.id)} disabled={busy}
+                    aria-describedby="banner-exclusions-impact"
+                    onChange={event => updateDraft({
+                      excludedWorkIds: event.target.checked
+                        ? excludedWorkIds.filter(id => id !== work.id)
+                        : [...new Set([...excludedWorkIds, work.id])].sort(),
+                    })}>
+                    <span className="check__text">{work.name}</span>
+                  </Checkbox>
+                ))}</WorkPages>
                 {excludedWorkIds.some((id) => !available.has(id)) && (
                   <div>
-                    <Button variant="ghost" size="sm" disabled={busy} onClick={() => setExcludedWorkIds((current) => current.filter((id) => available.has(id)))}>
+                    <Button variant="ghost" size="sm" disabled={busy} onClick={() => updateDraft({ excludedWorkIds: excludedWorkIds.filter(id => available.has(id)) })}>
                       利用できない作品の除外を解除
                     </Button>
                   </div>

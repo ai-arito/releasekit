@@ -1,6 +1,5 @@
 import type { SensitiveAction } from "../../shared/account-types";
 export type { SensitiveAction } from "../../shared/account-types";
-import type { PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/server";
 import { api, jsonBody } from "./api";
 import { ReauthenticationCancelledError } from "./passkey-errors";
 import type { AccountSnapshot } from "./types";

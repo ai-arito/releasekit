@@ -3,17 +3,17 @@ import type { Bindings, CircleRole } from "../types";
 import { versionedMediaUrl } from "../../shared/media";
 import type { AuthorizedCircleOperationContext, CircleOperationContext } from "./circle-operations";
 import { now } from "./crypto";
-import { audit } from "./db";
+import { audit, auditStatements } from "./db";
 import { ApiError } from "./http";
 import { assertAssignablePermissions, assertAssignableRole, assertManageableRole, permissionGroupPermissions } from "./permissions";
 
 export type MemberUpdateInput = { userId: string; role?: CircleRole; permissionGroupIds?: readonly string[] };
 type UserCircleOperationContext = CircleOperationContext & { actor: CircleOperationContext["actor"] & { userId: string } };
 
-export async function listCircleMembers(env: Bindings, context: AuthorizedCircleOperationContext, offset?: number) {
+export async function readCircleMembers(env: Bindings, context: AuthorizedCircleOperationContext, offset?: number) {
   const { circleId, actor, authorization } = context;
   const canSeeEmails = authorization.permissions.has("member.manage");
-  const rows = await env.DB.prepare(
+  const members = env.DB.prepare(
     `SELECT u.id, u.display_name, u.email, u.avatar_key, u.updated_at, m.role, m.joined_at,
             GROUP_CONCAT(mpg.group_id) AS group_ids
      FROM circle_members m
@@ -23,11 +23,17 @@ export async function listCircleMembers(env: Bindings, context: AuthorizedCircle
      GROUP BY u.id, u.display_name, u.email, u.avatar_key, u.updated_at, m.role, m.joined_at
      ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.display_name COLLATE NOCASE, u.id
      ${offset === undefined ? "" : "LIMIT ? OFFSET ?"}`,
-  ).bind(circleId, ...(offset === undefined ? [] : [PAGE_SIZE, offset])).all<{
+  ).bind(circleId, ...(offset === undefined ? [] : [PAGE_SIZE, offset]));
+  const [rows, count] = await env.DB.batch(offset === undefined ? [members] : [
+    members,
+    env.DB.prepare("SELECT COUNT(*) AS total FROM circle_members m JOIN users u ON u.id = m.user_id AND u.status = 'active' WHERE m.circle_id = ?")
+      .bind(circleId),
+  ]);
+  const records = rows!.results as {
     id: string; display_name: string; email: string; avatar_key: string | null; updated_at: number;
     role: CircleRole; joined_at: number; group_ids: string | null;
-  }>();
-  return rows.results.map((row) => ({
+  }[];
+  const items = records.map((row) => ({
     id: row.id,
     displayName: row.display_name,
     email: canSeeEmails || row.id === actor.userId ? row.email : null,
@@ -38,6 +44,7 @@ export async function listCircleMembers(env: Bindings, context: AuthorizedCircle
     joinedAt: row.joined_at,
     permissionGroupIds: row.group_ids ? row.group_ids.split(",") : [],
   }));
+  return { items, total: (count?.results[0] as { total: number } | undefined)?.total };
 }
 
 function revokeMemberCircleIntegrationsStatements(
@@ -83,15 +90,15 @@ export async function leaveCircle(env: Bindings, context: UserCircleOperationCon
   await env.DB.batch([
     env.DB.prepare("DELETE FROM circle_members WHERE circle_id = ? AND user_id = ?").bind(circleId, userId),
     ...revokeMemberCircleIntegrationsStatements(env.DB, circleId, userId, current),
+    ...auditStatements(env.DB, [{
+      actorUserId: userId,
+      circleId,
+      action: "member.left",
+      targetType: "user",
+      targetId: userId,
+      metadata: actor.auditMetadata,
+    }]),
   ]);
-  await audit(env.DB, {
-    actorUserId: userId,
-    circleId,
-    action: "member.left",
-    targetType: "user",
-    targetId: userId,
-    metadata: actor.auditMetadata,
-  });
   return { left: true };
 }
 
@@ -131,6 +138,14 @@ export async function updateCircleMember(env: Bindings, context: AuthorizedCircl
     }
   }
   try {
+    statements.push(...auditStatements(env.DB, [{
+      actorUserId: actor.userId,
+      circleId,
+      action: "member.updated",
+      targetType: "user",
+      targetId: targetUserId,
+      metadata: actor.auditMetadata,
+    }]));
     await env.DB.batch(statements);
   } catch (error) {
     if (String(error).includes("LAST_ADMIN_REQUIRED")) {
@@ -138,14 +153,6 @@ export async function updateCircleMember(env: Bindings, context: AuthorizedCircl
     }
     throw error;
   }
-  await audit(env.DB, {
-    actorUserId: actor.userId,
-    circleId,
-    action: "member.updated",
-    targetType: "user",
-    targetId: targetUserId,
-    metadata: actor.auditMetadata,
-  });
   return { updated: true };
 }
 
@@ -161,6 +168,14 @@ export async function removeCircleMember(env: Bindings, context: AuthorizedCircl
     await env.DB.batch([
       env.DB.prepare("DELETE FROM circle_members WHERE circle_id = ? AND user_id = ?").bind(circleId, targetUserId),
       ...revokeMemberCircleIntegrationsStatements(env.DB, circleId, targetUserId, current),
+      ...auditStatements(env.DB, [{
+        actorUserId: actor.userId,
+        circleId,
+        action: "member.removed",
+        targetType: "user",
+        targetId: targetUserId,
+        metadata: actor.auditMetadata,
+      }]),
     ]);
   } catch (error) {
     if (String(error).includes("LAST_ADMIN_REQUIRED")) {
@@ -168,14 +183,6 @@ export async function removeCircleMember(env: Bindings, context: AuthorizedCircl
     }
     throw error;
   }
-  await audit(env.DB, {
-    actorUserId: actor.userId,
-    circleId,
-    action: "member.removed",
-    targetType: "user",
-    targetId: targetUserId,
-    metadata: actor.auditMetadata,
-  });
   return { removed: true };
 }
 

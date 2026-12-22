@@ -20,7 +20,7 @@ export type ListKeyboardOptions = {
   onEscape?: () => void;
 };
 
-export function KeyboardShortcutsModal({ open, onClose, canCreate, canSearch, canOpen }: {
+function KeyboardShortcutsModal({ open, onClose, canCreate, canSearch, canOpen }: {
   open: boolean;
   onClose: () => void;
   canCreate: boolean;

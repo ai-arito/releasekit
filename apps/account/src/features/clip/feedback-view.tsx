@@ -1,40 +1,27 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useRowSelection } from "../shared/selection";
+import { useRef, useMemo, useEffect, useState } from "react";
+import { useNavigate, Link } from "react-router-dom";
 import {
-  CaretDown,
+  SidebarSimple,
   ChatCircleText,
   Clock,
-  GlobeSimple,
-  MagnifyingGlass,
   User,
 } from "@phosphor-icons/react";
-import { EmptyState, Skeleton, StatusDot, Tag, type StatusDotState } from "@service-arito/ui";
+import { Modal, useListKeyboardShortcuts, Tag } from "@service-arito/ui";
 import {
-  ISSUE_STATUS_LABELS,
   formatReleaseVersion,
   type FeedbackListResponse,
   type FeedbackReportSummary,
   type IssueStatus,
 } from "@service-arito/clip-core/browser";
 import { Button, PageFetchError } from "./components/ui";
-import { fetchFeedbackList, peekFeedbackList } from "./lib/api";
+import { FeedbackDetailView } from "./feedback-detail-view";
+import { bulkUpdateFeedbackApi, bulkDeleteFeedbackApi, fetchFeedbackList, peekFeedbackList } from "./lib/api";
 import { formatRelativeTime } from "./lib/format";
+import { environmentFilter, reportCount, ListSkeleton, ListStatus, ListToolbar, EmptyReports, StatChip, refreshList, useDesktopTriage, useListFilters } from "./list-controls";
 import type { DomainProject } from "./lib/session";
 
-const STATUS_TABS: readonly { value: IssueStatus | "all"; label: string }[] = [
-  { value: "open", label: "未解決" },
-  { value: "resolved", label: "解決済み" },
-  { value: "ignored", label: "無視" },
-  { value: "all", label: "すべて" },
-];
-
 const FEEDBACK_FILTER_KEYS = ["status", "env", "q"] as const;
-
-function feedbackDotState(status: IssueStatus): StatusDotState {
-  if (status === "open") return "danger";
-  if (status === "resolved") return "ok";
-  return "empty";
-}
 
 function previewMessage(msg: string): string {
   const single = msg.replace(/\s+/gu, " ").trim();
@@ -42,22 +29,15 @@ function previewMessage(msg: string): string {
 }
 
 export function FeedbackView({ project }: { project: DomainProject }) {
-  const [searchParams, setSearchParams] = useSearchParams();
+  const { status, environment, query, searchParams, updateParam, clearFilters } = useListFilters(FEEDBACK_FILTER_KEYS, "feedback");
 
-  const statusParam = (searchParams.get("status") as IssueStatus | "all" | null) ?? "open";
-  const status: IssueStatus | "all" = ["open", "resolved", "ignored", "all"].includes(statusParam)
-    ? statusParam
-    : "open";
-  const environment = searchParams.get("env") ?? "";
-  const query = searchParams.get("q") ?? "";
-
-  const currentFilters = { status, environment, query, limit: 50, offset: 0 };
+  const filters = useMemo(() => ({ status, environment, query, limit: 50, offset: 0 }), [status, environment, query]);
   const [draftQuery, setDraftQuery] = useState(query);
   const [data, setData] = useState<FeedbackListResponse | null>(
-    () => peekFeedbackList(project.id, currentFilters),
+    () => peekFeedbackList(project.id, filters),
   );
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(() => !peekFeedbackList(project.id, currentFilters));
+  const [loading, setLoading] = useState(() => !peekFeedbackList(project.id, filters));
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
@@ -65,192 +45,175 @@ export function FeedbackView({ project }: { project: DomainProject }) {
   }, [query]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    const filters = { status, environment, query, limit: 50, offset: 0 };
     const cached = attempt === 0 ? peekFeedbackList(project.id, filters) : null;
-    if (cached) {
-      setData(cached);
-      setLoading(false);
-    } else {
-      setLoading(true);
-    }
-    setError(null);
-    void fetchFeedbackList(project.id, filters, controller.signal)
-      .then((res) => {
-        if (!controller.signal.aborted) setData(res);
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : "フィードバック一覧を取得できませんでした。");
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [project.id, status, environment, query, attempt]);
+    if (cached) setData(cached);
+    setLoading(!cached);
+    return refreshList(signal => fetchFeedbackList(project.id, filters, signal), setData, setError, "フィードバック", setLoading);
+  }, [project.id, filters, attempt]);
 
-  function updateParam(patch: Record<string, string>) {
-    const next = new URLSearchParams(searchParams);
-    for (const [key, value] of Object.entries(patch)) {
-      if (!value || (key === "status" && value === "open")) {
-        next.delete(key);
-      } else {
-        next.set(key, value);
-      }
-    }
-    setSearchParams(next, { replace: true });
-  }
-
-  function clearFilters() {
-    const next = new URLSearchParams(searchParams);
-    for (const key of FEEDBACK_FILTER_KEYS) next.delete(key);
-    setSearchParams(next, { replace: true });
-  }
-
-  function handleSearchSubmit(event: FormEvent) {
-    event.preventDefault();
-    updateParam({ q: draftQuery.trim() });
-  }
-
-  const counts = data?.counts ?? { open: 0, resolved: 0, ignored: 0 };
-  const totalAll = counts.open + counts.resolved + counts.ignored;
+  const totalAll = reportCount(data?.counts);
   const isTrueEmpty = Boolean(data && totalAll === 0 && !query && !environment);
   const environments = data?.environments ?? [];
-  const showEnvFilter = environments.length >= 2 || Boolean(environment);
+  const envFilter = environmentFilter(environments, environment, updateParam);
+
+  const navigate = useNavigate();
+  const canManage = project.permissions.includes("clip.manage");
+  const desktop = useDesktopTriage();
+  const search = useRef<HTMLInputElement>(null);
+  const [saving, setSaving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const items = data?.items ?? [];
+  const { checked, clear, allCheckbox, toggle } = useRowSelection(items, { anchorByIndex: true });
+  const selected = items.filter(item => checked.has(item.id));
+  const activeId = desktop ? searchParams.get("feedback") : null;
+
+  function clearSelection() {
+    clear();
+    setConfirming(false);
+  }
+
+  useEffect(clearSelection, [project.id, status, environment, query, canManage]);
+
+
+  function refresh(ids: string[], next?: IssueStatus) {
+    if (activeId && ids.includes(activeId) && (!next || (status !== "all" && status !== next))) {
+      const index = items.findIndex(item => item.id === activeId);
+      const remaining = [...items.slice(index + 1), ...items.slice(0, index)].find(item => !ids.includes(item.id));
+      updateParam({ feedback: remaining?.id ?? "" });
+    }
+    clearSelection();
+    setAttempt(n => n + 1);
+  }
+
+  async function applyBulk(next?: IssueStatus) {
+    if (!canManage || saving || !selected.length) return;
+    const ids = selected.map(item => item.id);
+    setSaving(true);
+    try {
+      if (next) {
+        const result = await bulkUpdateFeedbackApi(project.id, ids, next);
+        refresh(result.updatedIds, result.status);
+      } else {
+        const result = await bulkDeleteFeedbackApi(project.id, ids);
+        refresh(result.deletedIds);
+      }
+    } catch (err) {
+      setConfirming(false);
+      setError(err instanceof Error ? err.message : "一括操作に失敗しました。");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const shortcuts = useListKeyboardShortcuts({
+    items, disabled: saving || confirming,
+    onFocusSearch: isTrueEmpty ? undefined : () => search.current?.focus(),
+    onEscape: clearSelection,
+    onOpen: index => {
+      const item = items[index];
+      if (!item) return;
+      if (desktop) updateParam({ feedback: activeId === item.id ? "" : item.id });
+      else navigate(`/app/clip/projects/${project.id}/feedback/${item.id}`);
+    },
+  });
 
   return (
     <>
+      {shortcuts.helpModal}
       <div className="clip-head">
         <h1>フィードバック</h1>
       </div>
 
       {!isTrueEmpty && (
-        <div className="clip-filters">
-          <div className="seg" role="group" aria-label="ステータス">
-            {STATUS_TABS.map((tab) => {
-              const count = tab.value === "all" ? totalAll : counts[tab.value];
-              return (
-                <button
-                  key={tab.value}
-                  type="button"
-                  className="seg__opt"
-                  aria-pressed={status === tab.value}
-                  onClick={() => updateParam({ status: tab.value })}
-                >
-                  {tab.label}
-                  {data && <span className="seg__count">{count}</span>}
-                </button>
-              );
-            })}
-          </div>
-
-          <form
-            className="filter-bar clip-toolbar"
-            role="search"
-            aria-label="フィードバックの絞り込み"
-            onSubmit={handleSearchSubmit}
-          >
-            <div className="inline-search clip-toolbar__search">
-              <MagnifyingGlass size={16} aria-hidden="true" />
-              <input
-                type="search"
-                aria-label="フィードバックを検索"
-                placeholder="メッセージ・送信者・タグを検索"
-                value={draftQuery}
-                onChange={(e) => setDraftQuery(e.target.value)}
-              />
-            </div>
-            {showEnvFilter && (
-              <div className="inline-select clip-toolbar__select">
-                <GlobeSimple size={16} className="inline-select__icon" aria-hidden="true" />
-                <select
-                  aria-label="環境"
-                  value={environment}
-                  onChange={(e) => updateParam({ env: e.target.value })}
-                >
-                  <option value="">すべての環境</option>
-                  {environments.map((envName) => (
-                    <option key={envName} value={envName}>{envName}</option>
-                  ))}
-                </select>
-                <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-              </div>
-            )}
-          </form>
-        </div>
+        <ListToolbar label="フィードバック" status={status} counts={data?.counts} updateParam={updateParam}
+          searchRef={search} placeholder="メッセージ・送信者・タグを検索" draft={{ q: draftQuery }} onSearch={setDraftQuery}>
+          {envFilter}
+        </ListToolbar>
       )}
 
       {error && <PageFetchError message={error} onRetry={() => setAttempt((n) => n + 1)} />}
 
       {loading && !data ? (
-        <div className="skel-stack" role="status" aria-busy="true">
-          <span className="vh">フィードバック一覧を読み込んでいます</span>
-          {Array.from({ length: 4 }, (_, index) => (
-            <Skeleton key={index} variant="row" />
-          ))}
-        </div>
+        <ListSkeleton label="フィードバック" />
       ) : data && data.items.length === 0 ? (
-        isTrueEmpty ? (
-          <div className="clip-card clip-empty-panel">
-            <EmptyState
-              title="まだフィードバックは届いていません。"
-              icon={<ChatCircleText size={24} />}
-              actions={
-                <p className="clip-empty-note">
-                  ゲーム内のフォームから Sentry Feedback Envelope を送信するとここに届きます。
-                </p>
-              }
-            />
-          </div>
-        ) : (
-          <div className="clip-empty">
-            <p>条件に一致するフィードバックがありません。</p>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={clearFilters}
-            >
-              絞り込みを解除
-            </Button>
-          </div>
-        )
+        <EmptyReports label="フィードバック" icon={ChatCircleText} filtered={!isTrueEmpty} clear={clearFilters}>
+          <p className="clip-empty-note">
+            ゲーム内のフォームから Sentry Feedback Envelope を送信するとここに届きます。
+          </p>
+        </EmptyReports>
       ) : data ? (
-        <ul className="clip-table clip-issue-table" aria-label="フィードバック一覧">
-          {data.items.map((item: FeedbackReportSummary) => {
-            const receivedText = formatRelativeTime(item.receivedAt);
-            const versionText = formatReleaseVersion(item.gameVersion);
-            return (
-              <li key={item.id} className="clip-table__row clip-issue-row">
-                <span className="clip-issue-status">
-                  <StatusDot state={feedbackDotState(item.status)} label={ISSUE_STATUS_LABELS[item.status]} />
-                </span>
-                <div className="clip-table__main clip-table__main--stack">
-                  <Link to={`/app/clip/projects/${project.id}/feedback/${item.id}`}>
-                    {previewMessage(item.message)}
-                  </Link>
-                  <div className="clip-table__meta">
-                    {showEnvFilter && item.environment && <Tag tone="outline">{item.environment}</Tag>}
-                    {item.associatedEventId && <Tag>エラー関連付け</Tag>}
-                    {versionText && <span className="clip-num">{versionText}</span>}
-                    {item.contactName && (
-                      <span className="clip-table__sender">
-                        <User size={12} aria-hidden="true" style={{ display: "inline", verticalAlign: "-1px", marginRight: "4px" }} />
-                        {item.contactName}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="clip-issue-stats">
-                  <span className="stat-chip clip-stat-time" title={`受信 ${receivedText}`}>
-                    <span className="stat-chip__icon" aria-hidden="true"><Clock size={13} /></span>
-                    <span className="stat-chip__val" aria-hidden="true">{receivedText}</span>
-                    <span className="vh">受信 {receivedText}</span>
-                  </span>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+        <>
+          {canManage && <label className="clip-select-all">
+            <input type="checkbox" disabled={saving || loading} {...allCheckbox(selected.length)} />
+            すべて選択
+          </label>}
+          {canManage && selected.length > 0 && <>
+            <div className="clip-bulk" role="group" aria-label="一括操作">
+              <strong>{selected.length}件選択</strong>
+              <Button size="sm" disabled={saving} onClick={() => void applyBulk("resolved")}>解決済み</Button>
+              <Button size="sm" variant="secondary" disabled={saving} onClick={() => void applyBulk("ignored")}>無視</Button>
+              {(status !== "open" || selected.some(item => item.status !== "open")) &&
+                <Button size="sm" variant="secondary" disabled={saving} onClick={() => void applyBulk("open")}>未解決に戻す</Button>}
+              <Button size="sm" variant="danger" disabled={saving} onClick={() => setConfirming(true)}>削除</Button>
+              <Button size="sm" variant="ghost" disabled={saving} onClick={clearSelection}>解除</Button>
+            </div>
+            <Modal open={confirming} title="フィードバックを一括削除" onClose={() => setConfirming(false)}>
+              <p>選択した{selected.length}件を削除します。元に戻せません。</p>
+              <div className="clip-actions">
+                <Button variant="secondary" disabled={saving} onClick={() => setConfirming(false)}>キャンセル</Button>
+                <Button variant="danger-solid" busy={saving} onClick={() => void applyBulk()}>削除する</Button>
+              </div>
+            </Modal>
+          </>}
+          <div className={`clip-triage-layout${activeId ? " clip-triage-layout--open" : ""}`}>
+            <ul ref={shortcuts.listRef} className="clip-table clip-issue-table" aria-label="フィードバック一覧">
+              {data.items.map((item: FeedbackReportSummary, index) => {
+                const receivedText = formatRelativeTime(item.receivedAt);
+                const versionText = formatReleaseVersion(item.gameVersion);
+                return (
+                  <li key={item.id} tabIndex={-1} className={`clip-table__row clip-issue-row${activeId === item.id ? " is-selected" : ""}`}>
+                    <span className="clip-issue-status">
+                      {canManage && <input type="checkbox" aria-label={`${previewMessage(item.message)}を選択`}
+                        checked={checked.has(item.id)} disabled={saving || loading}
+                        onChange={event => toggle(index, event.nativeEvent instanceof MouseEvent && event.nativeEvent.shiftKey)} />}
+                      <ListStatus status={item.status} />
+                    </span>
+                    <div className="clip-table__main clip-table__main--stack">
+                      <Link to={`/app/clip/projects/${project.id}/feedback/${item.id}`}>
+                        {previewMessage(item.message)}
+                      </Link>
+                      <div className="clip-table__meta">
+                        {envFilter && item.environment && <Tag tone="outline">{item.environment}</Tag>}
+                        {item.associatedEventId && <Tag>エラー関連付け</Tag>}
+                        {versionText && <span className="clip-num">{versionText}</span>}
+                        {item.contactName && (
+                          <span className="clip-table__sender">
+                            <User size={12} aria-hidden="true" style={{ display: "inline", verticalAlign: "-1px", marginRight: "4px" }} />
+                            {item.contactName}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="clip-issue-stats">
+                      <StatChip icon={Clock} label="受信" text={receivedText} />
+                      {desktop && <button type="button" className="icon-btn clip-triage-toggle"
+                        aria-label={`${previewMessage(item.message)}を詳細ペインで表示`} aria-pressed={activeId === item.id}
+                        onClick={() => updateParam({ feedback: activeId === item.id ? "" : item.id })}>
+                        <SidebarSimple size={16} aria-hidden="true" />
+                      </button>}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+            {activeId && <aside className="clip-triage-pane" aria-label="フィードバック詳細ペイン">
+              <FeedbackDetailView key={activeId} embedded project={project} feedbackIdProp={activeId}
+                listStatus={items.find(item => item.id === activeId)?.status} bulkSaving={saving}
+                onStatusChanged={(id, next) => refresh([id], next)} onDeleted={id => refresh([id])}
+                onClose={() => updateParam({ feedback: "" })} />
+            </aside>}
+          </div>
+        </>
       ) : null}
     </>
   );

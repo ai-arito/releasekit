@@ -34,22 +34,24 @@ export async function planAndRotateProjectSymbols(
   env: Pick<ClipEnv, "DB" | "CLIP_SYMBOLS">,
   input: PlanAndRotateInput,
 ): Promise<PlanAndRotateResult> {
-  const projectMaxMiB = Math.max(1, Math.round(input.projectMaxBytes / (1024 * 1024)));
-  if (input.incomingBytes > input.projectMaxBytes) {
-    throw new ApiError(
+  const quotaError = () => {
+    const projectMaxMiB = Math.max(1, Math.round(input.projectMaxBytes / (1024 * 1024)));
+    return new ApiError(
       413,
       "SYMBOL_QUOTA_EXCEEDED",
       `この作品のデバッグシンボル容量上限（${projectMaxMiB}MiB）を超えています。`,
     );
-  }
+  };
+  if (input.incomingBytes > input.projectMaxBytes) throw quotaError();
 
-  const totalRow = await env.DB.prepare(
-    "SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM debug_files WHERE project_id = ?",
-  ).bind(input.projectId).first<{ total_bytes: number }>();
-  const projectDebugTotal = Number(totalRow?.total_bytes ?? 0);
   const extraBytes = Math.max(0, Number(input.extraProjectBytes ?? 0));
-  const projectedProjectTotal = projectDebugTotal + extraBytes - input.existingSize + input.incomingBytes;
-  const bytesToFree = Math.max(0, projectedProjectTotal - input.projectMaxBytes);
+  const projectedBytes = async () => {
+    const total = await env.DB.prepare(
+      "SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM debug_files WHERE project_id = ?",
+    ).bind(input.projectId).first<{ total_bytes: number }>();
+    return Number(total?.total_bytes ?? 0) + extraBytes - input.existingSize + input.incomingBytes;
+  };
+  const bytesToFree = Math.max(0, await projectedBytes() - input.projectMaxBytes);
 
   if (bytesToFree === 0) {
     return { evictedCount: 0, freedBytes: 0 };
@@ -80,13 +82,7 @@ export async function planAndRotateProjectSymbols(
     freedBytes += Math.max(0, Number(row.size_bytes ?? 0));
   }
 
-  if (freedBytes < bytesToFree) {
-    throw new ApiError(
-      413,
-      "SYMBOL_QUOTA_EXCEEDED",
-      `この作品のデバッグシンボル容量上限（${projectMaxMiB}MiB）を超えています。`,
-    );
-  }
+  if (freedBytes < bytesToFree) throw quotaError();
 
   const deltaBytes = Math.max(0, input.incomingBytes - input.existingSize);
   const globalRow = await env.DB.prepare(
@@ -152,21 +148,12 @@ export async function planAndRotateProjectSymbols(
     await releaseR2Bytes(env.DB, "symbols", actualFreedBytes);
   }
 
-  if (actualFreedBytes < bytesToFree) {
-    const remainingTotalRow = await env.DB.prepare(
-      "SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM debug_files WHERE project_id = ?",
-    ).bind(input.projectId).first<{ total_bytes: number }>();
-    const remainingProjected = Number(remainingTotalRow?.total_bytes ?? 0)
-      + extraBytes
-      - input.existingSize
-      + input.incomingBytes;
-    if (remainingProjected > input.projectMaxBytes) {
-      throw new ApiError(
-        409,
-        "SYMBOL_ROTATION_CONFLICT",
-        "同時アップロードによりシンボル容量の確保に失敗しました。再試行してください。",
-      );
-    }
+  if (actualFreedBytes < bytesToFree && await projectedBytes() > input.projectMaxBytes) {
+    throw new ApiError(
+      409,
+      "SYMBOL_ROTATION_CONFLICT",
+      "同時アップロードによりシンボル容量の確保に失敗しました。再試行してください。",
+    );
   }
 
   return {

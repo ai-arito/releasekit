@@ -70,12 +70,12 @@ type ToolDescriptor = {
 export const ACCOUNT_TOOL_CATALOG: Record<AccountToolName, ToolDescriptor> = {
   get_account: {
     title: "アカウントを確認",
-    description: "ログイン中の本人の表示名、メールアドレス、テーマを取得します。",
+    description: "ログイン中の本人の表示名、メールアドレス、テーマ、ログイン時に開く画面を取得します。",
     readOnly: true,
   },
   update_account: {
     title: "アカウントを更新",
-    description: "本人の表示名または表示テーマを更新します。",
+    description: "本人の表示名、テーマ、ログイン時に開く画面を更新します。",
     readOnly: false,
   },
   set_account_avatar: {

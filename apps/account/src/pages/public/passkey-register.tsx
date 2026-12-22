@@ -1,7 +1,8 @@
+import { defaultHomePath, explicitOverviewReturnPath } from "../../../shared/account-types";
+import { trackFunnelEvent } from "../../lib/analytics";
 import { Heading } from '@astryxdesign/core/Heading';
 import { Input } from '@service-arito/ui';
 import { Fingerprint } from "@phosphor-icons/react";
-import type { PublicKeyCredentialCreationOptionsJSON } from "@simplewebauthn/server";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Button, LoadingScreen, Notice } from "../../components/ui";
@@ -66,7 +67,7 @@ export function PasskeyRegisterPage() {
     setBusy(true); setError(null);
     try {
       if (mode.status === "account") {
-        const nextPath = authReturnPath(search.get("next"));
+        const nextPath = search.has("next") ? explicitOverviewReturnPath(authReturnPath(search.get("next"))) : defaultHomePath(mode.account.user.defaultHomeService);
         if (mode.account.passkeys.length > 0) {
           continueTo(nextPath);
           return;
@@ -87,6 +88,7 @@ export function PasskeyRegisterPage() {
       });
       const response = await createPasskey(options);
       const result = await api<{ userId: string; redirectTo: string }>("/auth/passkey/registration/verify", { method: "POST", ...jsonBody(response) });
+      trackFunnelEvent("registration_complete", { method: "passkey" });
       showToast("パスキーを登録しました。");
       continueTo(result.redirectTo);
     } catch (caught) {

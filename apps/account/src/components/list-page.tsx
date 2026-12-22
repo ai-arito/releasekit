@@ -1,3 +1,4 @@
+import { cachedData } from "../lib/api-cache";
 import { useAccount } from "../context/account-context";
 import { useCallback, useEffect, useState } from "react";
 import { PAGE_SIZE, type ListPage } from "../../shared/list-page";
@@ -30,9 +31,10 @@ export function useListPage<T>(path: string | null) {
     return () => controller.abort();
   }, [path, url, offset, revision, snapshot.circles]);
   const current = result?.url === url ? result : null;
-  const total = result?.path === path ? result.page?.total ?? 0 : 0;
+  const page = current ? current.page : url ? cachedData<ListPage<T>>(url) : null;
+  const total = page?.total ?? (result?.path === path ? result.page?.total ?? 0 : 0);
   return {
-    items: path ? current?.page?.items ?? null : [],
+    items: path ? page?.items ?? null : [],
     error: current?.error ?? null,
     total, reload,
     controls: <PageControls pageSize={PAGE_SIZE} offset={offset} total={total} onChange={next => setCursor({ path, offset: next })} />,

@@ -1,0 +1,14 @@
+CREATE INDEX email_change_requests_unrestored_idx ON email_change_requests(user_id, reverted_at) WHERE restored_at IS NULL;
+CREATE INDEX email_change_requests_pending_user_idx ON email_change_requests(user_id) WHERE consumed_at IS NULL AND cancelled_at IS NULL;
+CREATE INDEX circle_integration_user_grants_user_idx ON circle_integration_user_grants(user_id, revoked_at, created_at DESC);
+CREATE INDEX circle_integration_tokens_active_grant_id_idx ON circle_integration_tokens(grant_id) WHERE revoked_at IS NULL;
+CREATE INDEX circle_integration_tokens_active_integration_id_idx ON circle_integration_tokens(integration_id) WHERE revoked_at IS NULL;
+CREATE INDEX circle_integration_tokens_active_user_id_idx ON circle_integration_tokens(user_id) WHERE revoked_at IS NULL;
+CREATE INDEX circle_integration_refresh_families_active_grant_id_idx ON circle_integration_refresh_families(grant_id) WHERE revoked_at IS NULL;
+CREATE INDEX circle_integration_refresh_families_active_integration_id_idx ON circle_integration_refresh_families(integration_id) WHERE revoked_at IS NULL;
+CREATE INDEX circle_integration_refresh_families_active_user_id_idx ON circle_integration_refresh_families(user_id) WHERE revoked_at IS NULL;
+CREATE INDEX circle_integration_authorization_codes_unused_user_idx ON circle_integration_authorization_codes(user_id) WHERE used_at IS NULL;
+CREATE INDEX sensitive_action_challenges_session_idx ON sensitive_action_challenges(user_id, session_id);
+CREATE INDEX member_permission_groups_group_idx ON member_permission_groups(group_id);
+CREATE INDEX works_circle_name_idx ON works(circle_id, status, name COLLATE NOCASE, id);
+CREATE INDEX invitations_circle_created_idx ON invitations(circle_id, created_at DESC);

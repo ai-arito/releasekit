@@ -73,13 +73,6 @@ export function parsePublicPageFilter(url: URL): PublicPageFilter | null {
   return filter;
 }
 
-export function canonicalPublicChangelogUrl(url: URL, filter: PublicChangelogFilter): URL {
-  const canonical = new URL(url.pathname, url.origin);
-  if (filter.channel) canonical.searchParams.set("channel", filter.channel);
-  if (filter.platform) canonical.searchParams.set("platform", filter.platform);
-  return canonical;
-}
-
 export function resolvePublicPageLocale(
   available: readonly string[],
   primaryLocale: string,
@@ -98,7 +91,8 @@ export function resolvePublicPageLocale(
   return primaryLocale;
 }
 
-function parseStoredStringArray(json: string): string[] {
+function parseStoredStringArray(json: string | string[]): string[] {
+  if (Array.isArray(json)) return json;
   try {
     const parsed: unknown = JSON.parse(json);
     if (Array.isArray(parsed)) {
@@ -112,9 +106,9 @@ function parseStoredStringArray(json: string): string[] {
 export function normalizePublicPageFilter(
   filter: PublicPageFilter,
   primaryLocale: string,
-  enabledLocalesJson: string,
-  updateTypesJson = "[]",
-  hiddenPublicUpdateTypesJson = "[]",
+  enabledLocalesJson: string | string[],
+  updateTypesJson: string | string[] = "[]",
+  hiddenPublicUpdateTypesJson: string | string[] = "[]",
 ): PublicPageFilter {
   const normalized: PublicPageFilter = {};
   if (filter.channel) normalized.channel = filter.channel;
@@ -194,12 +188,12 @@ export type PublicChangelogData = {
   nextPublishAt: number | null;
 };
 
-export async function loadPublicChangelogFromDb(
+export async function loadPublicPageFromDb(
   db: D1Database,
   publicId: string,
   publishedThrough: number,
   filter: PublicChangelogFilter,
-): Promise<PublicChangelogData | null> {
+): Promise<Omit<PublicChangelogData, "etag"> | null> {
   const source = await getPublicChangelogSource(db, publicId, publishedThrough);
   if (!source) return null;
   const hiddenUpdateTypes = new Set(source.settings.hiddenPublicUpdateTypes);
@@ -217,7 +211,15 @@ export async function loadPublicChangelogFromDb(
     output: source.output,
     hiddenPublicUpdateTypes: source.settings.hiddenPublicUpdateTypes,
     value,
-    etag: `"${await sha256(JSON.stringify(value))}"`,
     nextPublishAt: source.nextPublishAt,
   };
+}
+
+export async function loadPublicChangelogFromDb(
+  ...args: Parameters<typeof loadPublicPageFromDb>
+): Promise<(PublicChangelogData & { body: string }) | null> {
+  const page = await loadPublicPageFromDb(...args);
+  if (!page) return null;
+  const body = JSON.stringify(page.value);
+  return { ...page, body, etag: `"${await sha256(body)}"` };
 }

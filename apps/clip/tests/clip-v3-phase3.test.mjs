@@ -1,64 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { readdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { build as esbuild } from "esbuild";
-import { CIRCLE_ID, USER_ID, clipRuntime, seedAccount } from "./account-fixture.mjs";
+import { rm } from "node:fs/promises";
+import { resolve } from "node:path";
+import { CIRCLE_ID, USER_ID } from "./account-fixture.mjs";
+import {
+  PROJECT_ID,
+  PROJECT_B_ID,
+  seedProjects,
+  repo,
+  clipWorker,
+  createImporter,
+  buildBinaryEnvelope,
+  startClip,
+  standardLimits,
+  loadMigrations,
+} from "./v3-harness.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const repo = resolve(here, "..");
 const tmpDir = resolve(repo, "test-results/phase3-unit-bundles");
+const importTs = createImporter(tmpDir);
 
-function collectEsModules(rootDir, entryPath) {
-  const entry = resolve(entryPath);
-  const files = [];
-  const walk = (dir) => {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      const full = resolve(dir, d.name);
-      if (d.isDirectory()) walk(full);
-      else if (d.isFile() && full.endsWith(".js") && full !== entry) files.push(full);
-    }
-  };
-  walk(rootDir);
-  files.sort();
-  return [entry, ...files].map((path) => ({ type: "ESModule", path }));
-}
-
-const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
-const PROJECT_B_ID = "33333333-3333-4333-8333-333333333333";
 const SESSION_TOKEN = "phase3-session-token-value-1234567890";
 const TOKEN_ENCRYPTION_KEY = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC";
-
-async function importTs(relPath) {
-  await mkdir(tmpDir, { recursive: true });
-  const outFile = resolve(tmpDir, `${relPath.replace(/[^a-zA-Z0-9]/g, "_")}.mjs`);
-  await esbuild({
-    entryPoints: [resolve(repo, relPath)],
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node20",
-    outfile: outFile,
-  });
-  return import(`${pathToFileURL(outFile).href}?t=${Date.now()}`);
-}
-
-function buildBinaryEnvelope(headerObj, items) {
-  const parts = [Buffer.from(`${JSON.stringify(headerObj)}\n`, "utf8")];
-  for (const item of items) {
-    const payloadBuf = Buffer.isBuffer(item.payload)
-      ? item.payload
-      : Buffer.from(typeof item.payload === "string" ? item.payload : JSON.stringify(item.payload), "utf8");
-    const itemHeader = { ...item.header, length: payloadBuf.byteLength };
-    parts.push(Buffer.from(`${JSON.stringify(itemHeader)}\n`, "utf8"));
-    parts.push(payloadBuf);
-    parts.push(Buffer.from("\n", "utf8"));
-  }
-  return Buffer.concat(parts);
-}
 
 async function startMockSymbolicator() {
   const requests = [];
@@ -80,22 +43,10 @@ async function startMockSymbolicator() {
   };
 }
 
-async function runMigrationSql(db, sql) {
-  const stripped = sql
-    .split(/\r?\n/)
-    .filter((line) => !line.trim().startsWith("--"))
-    .join("\n");
-  for (const stmt of stripped.split(/;\s*(?:\r?\n|$)/)) {
-    const trimmed = stmt.trim();
-    if (!trimmed) continue;
-    await db.prepare(trimmed).run();
-  }
-}
-
 test("Phase 3 unit: scrubPiiText, AI prompt budget, and 24-tool catalog", async () => {
   const { scrubPiiText } = await importTs("shared/clip-sentry.ts");
   const { CLIP_TOOL_NAMES, CLIP_TOOL_CATALOG } = await importTs("shared/clip-tools.ts");
-  const { buildAiSetupPrompt, buildAiLauncherUrls } = await importTs("src/domain/ai-setup-prompt.ts");
+  const { buildAiSetupPrompt, buildAiLauncherUrls } = await importTs("../account/src/features/clip/lib/ai-setup-prompt.ts");
 
   assert.equal(CLIP_TOOL_NAMES.length, 24);
   for (const name of ["get_crash_forensics", "create_symbol_upload_token", "link_release_changelog"]) {
@@ -149,64 +100,26 @@ test("Phase 3 unit: scrubPiiText, AI prompt budget, and 24-tool catalog", async 
 });
 
 test("Phase 3 integration: migration 0006, spike sampling, text preview, logset linking, and 21 MCP tools", async () => {
-  const migrationsDir = resolve(repo, "database/migrations");
-  const migrationFiles = (await readdir(migrationsDir)).filter((f) => f.endsWith(".sql")).sort();
-  const migrationMap = new Map();
-  for (const file of migrationFiles) {
-    migrationMap.set(file, await readFile(resolve(migrationsDir, file), "utf8"));
-  }
+  const migrate = await loadMigrations();
 
   const mockSym = await startMockSymbolicator();
   let mf = null;
   try {
-    mf = clipRuntime({
-      host: "127.0.0.1",
-      port: 0,
-      workers: [
-        {
-          name: "releasekit-clip",
-          modulesRoot: resolve(repo, "dist/clip_arito"),
-          modules: collectEsModules(resolve(repo, "dist/clip_arito"), resolve(repo, "dist/clip_arito/index.js")),
-          compatibilityDate: "2026-08-08",
-          compatibilityFlags: ["nodejs_compat"],
-          assets: {
-            directory: resolve(repo, "dist/client"),
-            binding: "ASSETS",
-            routerConfig: { has_user_worker: true },
-            assetConfig: { not_found_handling: "single-page-application" },
-          },
-          d1Databases: { DB: "clip-p3-db" },
-          r2Buckets: {
-            CLIP_INGEST_RAW: "clip-p3-raw",
-            CLIP_EVENTS: "clip-p3-events",
-            CLIP_SYMBOLS: "clip-p3-symbols",
-          },
-          ratelimits: {
-            SSO_IP_LIMITER: { namespace_id: "3001", simple: { limit: 1000, period: 60 } },
-            SSO_TOTAL_LIMITER: { namespace_id: "3002", simple: { limit: 1000, period: 60 } },
-            INGEST_IP_LIMITER: { namespace_id: "3003", simple: { limit: 1000, period: 60 } },
-            INGEST_CONNECTOR_LIMITER: { namespace_id: "3004", simple: { limit: 1000, period: 60 } },
-          },
-          bindings: {
-            APP_ORIGIN: "https://clip.releasekit.example.com",
-            ACCOUNT_ORIGIN: "https://releasekit.app",
-            SSO_CLIENT_ID: "clip",
-            SESSION_TTL_DAYS: "30",
-            TOKEN_ENCRYPTION_KEY,
-            SERVICE_EMERGENCY_STOP: "false",
-            SYMBOLICATOR_URL: mockSym.url,
-          },
-        },
-      ],
+    mf = startClip({
+      name: "clip-p3",
+      token: TOKEN_ENCRYPTION_KEY,
+      namespace: 3001,
+      limits: standardLimits,
+      bindings: {
+        SYMBOLICATOR_URL: mockSym.url,
+      },
     });
     const mfUrl = await mf.ready;
-    const accountOrigin = await seedAccount(mf, SESSION_TOKEN, [PROJECT_ID, PROJECT_B_ID]);
+    const { accountOrigin, authHeaders } = await seedProjects(mf, SESSION_TOKEN);
     const clipOrigin = `http://localhost:${mfUrl.port}`;
     const db = await mf.getD1Database("DB");
 
-    for (const file of migrationFiles.filter((f) => f < "0006_")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file < "0006_");
     const nowMs = Date.now();
     await db.prepare(
       "INSERT INTO project_settings (project_id, circle_id, enabled, ingest_token_enc, ingest_token_digest, ingest_token_hint, token_rotated_at, created_at, updated_at) VALUES (?, ?, 1, 'e', 'd', '0000', ?, ?, ?)",
@@ -215,7 +128,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
       "INSERT INTO releases (project_id, circle_id, version, environment, first_seen_at, last_seen_at, sessions_total, sessions_crashed, sessions_errored, sessions_abnormal) VALUES (?, ?, '0.9.0', 'production', ?, ?, 5, 0, 0, 0)",
     ).bind(PROJECT_B_ID, CIRCLE_ID, nowMs, nowMs).run();
 
-    await runMigrationSql(db, migrationMap.get("0006_clip_v3_phase3_forensics.sql"));
+    await migrate(db, "0006_clip_v3_phase3_forensics.sql");
 
     const migratedSettings = await db.prepare(
       "SELECT project_id, spike_threshold_per_min FROM project_settings WHERE project_id = ?",
@@ -230,9 +143,7 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
     assert.equal(migratedRel.logset_url, null);
     assert.equal(migratedRel.logset_title, null);
 
-    for (const file of migrationFiles.filter((f) => f > "0006_clip_v3_phase3_forensics.sql")) {
-      await runMigrationSql(db, migrationMap.get(file));
-    }
+    await migrate(db, (file) => file > "0006_clip_v3_phase3_forensics.sql");
 
     const healthRes = await fetch(`${clipOrigin}/api/v3/health`);
     assert.equal(healthRes.status, 200);
@@ -240,10 +151,6 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
     assert.equal(healthJson.status, "ok");
     assert.equal(healthJson.model, "clip-sentry/3");
 
-    const authHeaders = {
-      Cookie: `__Host-account_session=${SESSION_TOKEN}`,
-      Origin: accountOrigin,
-    };
 
     const hubAuth = {
       account: { id: USER_ID, email: "creator@example.com", displayName: "Phase3 Creator", avatarUrl: null, theme: "dark" },
@@ -857,8 +764,8 @@ test("Phase 3 integration: migration 0006, spike sampling, text preview, logset 
     assert.ok(fenceForensics.body.data.markdown.includes("````\n"), "Fenced block must escalate beyond 3 backticks when content contains ```");
 
     // Per-project daily AI neuron sub-cap (420 neurons = 10 calls of 42) + AI trigger tightening
-    const aiMod = await importTs("worker/core/ai-explain.ts");
-    const storeMod = await importTs("worker/core/sentry-store.ts");
+    const aiMod = await importTs(clipWorker);
+    const storeMod = await importTs(clipWorker);
     const r2Raw = await mf.getR2Bucket("CLIP_INGEST_RAW");
     const r2Events = await mf.getR2Bucket("CLIP_EVENTS");
     const r2Symbols = await mf.getR2Bucket("CLIP_SYMBOLS");

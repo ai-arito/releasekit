@@ -1,16 +1,21 @@
+import { DEFAULT_HOME_SERVICES, type DefaultHomeService } from "../../../shared/account-types";
 import { Text } from '@astryxdesign/core/Text';
 import { Input, SavingIndicator, Surface, Switch, UploadProgress } from '@service-arito/ui';
 import { ArrowCounterClockwise, Camera, SealCheck, SignOut, Trash } from "@phosphor-icons/react";
 import { useUnsavedChanges } from "@service-arito/ui";
 import { useEffect, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { Avatar, Button, Field, FormModal, Modal, Notice, PageHeader, Section } from "../../components/ui";
+import { Avatar, Button, Field, FormModal, Modal, Notice, PageHeader, Section, Select } from "../../components/ui";
 import { ImageUpload, useStagedImage } from "../../components/image-upload";
 import { useAccount } from "../../context/account-context";
 import { useToast } from "../../context/toast-context";
 import { api, errorMessage, jsonBody } from "../../lib/api";
 import { ReauthenticationNotice } from "../../components/reauthentication-notice";
 import { reauthenticateSensitiveAction } from "../../lib/sensitive-action";
+
+const homeLabels: Record<DefaultHomeService, string> = {
+  account: "概要", li1: "リンク", banner: "バナー", logset: "更新履歴", clip: "エラー監視",
+};
 
 type DeletionImpact = {
   blockers: Array<{ id: string; name: string }>;
@@ -19,6 +24,9 @@ type DeletionImpact = {
 export function AccountProfilePage() {
   const { snapshot, refresh, patchUser } = useAccount();
   const [displayName, setDisplayName] = useState(snapshot.user.displayName);
+  const [defaultHomeService, setDefaultHomeService] = useState(snapshot.user.defaultHomeService);
+  const [homeBusy, setHomeBusy] = useState(false);
+  useEffect(() => { setDefaultHomeService(snapshot.user.defaultHomeService); }, [snapshot.user.defaultHomeService]);
   const [developerMode, setDeveloperMode] = useState(snapshot.user.developerMode);
   const [developerModeBusy, setDeveloperModeBusy] = useState(false);
   useEffect(() => { setDeveloperMode(snapshot.user.developerMode); }, [snapshot.user.developerMode]);
@@ -44,21 +52,31 @@ export function AccountProfilePage() {
     event.preventDefault(); setProfileError(null);
     if (displayName.trim() === "") { setProfileError("表示名を入力してください。空白だけの名前は使えません。"); return; }
     setBusy(true);
+    let imageSaved = false;
     try {
       if (stagedAvatar.image) {
         const image = stagedAvatar.image;
         await api("/account/me/avatar", { method: "PUT", headers: { "Content-Type": image.type }, body: image });
-        stagedAvatar.clear();
+        imageSaved = true;
       } else if (removeAvatar) {
         await api("/account/me/avatar", { method: "DELETE" });
         setRemoveAvatar(false);
       }
       if (displayName !== savedProfile.displayName) {
         await api("/account/me", { method: "PATCH", ...jsonBody({ displayName }) });
+        patchUser({ displayName });
         setSavedProfile({ displayName });
       }
       showToast("保存しました。");
-    } catch (caught) { setProfileError(errorMessage(caught)); } finally { await refresh(); setBusy(false); }
+    } catch (caught) { setProfileError(errorMessage(caught)); } finally {
+      if (imageSaved) {
+        await refresh();
+        stagedAvatar.clear();
+      } else {
+        void refresh();
+      }
+      setBusy(false);
+    }
   }
   async function requestEmailChange() {
     setEmailError(null);
@@ -93,6 +111,25 @@ export function AccountProfilePage() {
       setBusy(false);
     }
   }
+  async function changeHome(value: string) {
+    const next = DEFAULT_HOME_SERVICES.find(service => service === value);
+    if (!next || homeBusy || next === defaultHomeService) return;
+    const previous = defaultHomeService;
+    setDefaultHomeService(next);
+    patchUser({ defaultHomeService: next });
+    setHomeBusy(true);
+    try {
+      await api("/account/me", { method: "PATCH", ...jsonBody({ defaultHomeService: next }) });
+      showToast("ログイン時に開く画面を保存しました。");
+    } catch (caught) {
+      setDefaultHomeService(previous);
+      patchUser({ defaultHomeService: previous });
+      showToast(errorMessage(caught), "danger");
+    } finally {
+      setHomeBusy(false);
+    }
+  }
+
   async function changeDeveloperMode(next: boolean) {
     const previous = developerMode;
     setDeveloperMode(next);
@@ -141,6 +178,22 @@ export function AccountProfilePage() {
         </div>
         <div className="panel__foot"><Button type="submit" busy={busy} disabled={!profileChanged}>保存</Button></div>
       </form>
+      <Section title="ホーム画面">
+        <Surface padding={0} className="panel">
+          <div className="row row--stack">
+            <div className="row__main">
+              <Text as="span" type="body"><span className="row__title">ログイン時に開く画面</span></Text>
+            </div>
+            <div className="row__end">
+              {homeBusy && <SavingIndicator />}
+              <Select id="default-home-service" label="ログイン時に開く画面" value={defaultHomeService}
+                disabled={homeBusy} onChange={value => void changeHome(value)}>
+                {DEFAULT_HOME_SERVICES.map(service => <option key={service} value={service}>{homeLabels[service]}</option>)}
+              </Select>
+            </div>
+          </div>
+        </Surface>
+      </Section>
       <Section title="開発者向け表示">
         <Surface padding={0} className="panel">
           <div className="row row--stack">

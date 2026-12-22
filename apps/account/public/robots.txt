@@ -15,8 +15,6 @@ Allow: /terms$
 Allow: /terms?
 Allow: /privacy$
 Allow: /privacy?
-Allow: /tokushoho$
-Allow: /tokushoho?
 Allow: /terms/account$
 Allow: /terms/account?
 Allow: /terms/banner$

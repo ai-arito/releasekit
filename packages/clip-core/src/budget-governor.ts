@@ -53,24 +53,29 @@ function isMissingBudgetTableError(error: unknown): boolean {
     || msg.includes("no such table: r2_deletion_queue");
 }
 
+type BudgetCharge = {
+  scope: "daily" | "monthly";
+  metric: string;
+  units: number;
+  nowMs?: number;
+};
+
+function budgetPeriod({ scope, nowMs }: BudgetCharge) {
+  return scope === "daily"
+    ? { period: utcDayKey(nowMs), table: "resource_daily_budgets", col: "day" }
+    : { period: utcMonthKey(nowMs), table: "resource_monthly_budgets", col: "month" };
+}
+
 export async function reserveExactBudget(
   db: D1Database,
-  options: {
-    scope: "daily" | "monthly";
-    metric: string;
-    units: number;
-    limit: number;
-    nowMs?: number;
-  },
+  options: BudgetCharge & { limit: number },
 ): Promise<boolean> {
   const units = Math.max(0, Math.floor(options.units));
   const limit = Math.max(0, Math.floor(options.limit));
   if (units === 0) return true;
   if (units > limit) return false;
 
-  const period = options.scope === "daily" ? utcDayKey(options.nowMs) : utcMonthKey(options.nowMs);
-  const table = options.scope === "daily" ? "resource_daily_budgets" : "resource_monthly_budgets";
-  const col = options.scope === "daily" ? "day" : "month";
+  const { period, table, col } = budgetPeriod(options);
 
   try {
     const row = await db.prepare(
@@ -90,18 +95,11 @@ export async function reserveExactBudget(
 
 export async function releaseExactBudget(
   db: D1Database,
-  options: {
-    scope: "daily" | "monthly";
-    metric: string;
-    units: number;
-    nowMs?: number;
-  },
+  options: BudgetCharge,
 ): Promise<void> {
   const units = Math.max(0, Math.floor(options.units));
   if (units === 0) return;
-  const period = options.scope === "daily" ? utcDayKey(options.nowMs) : utcMonthKey(options.nowMs);
-  const table = options.scope === "daily" ? "resource_daily_budgets" : "resource_monthly_budgets";
-  const col = options.scope === "daily" ? "day" : "month";
+  const { period, table, col } = budgetPeriod(options);
   try {
     await db.prepare(
       `UPDATE ${table}
@@ -124,55 +122,19 @@ export async function reserveContainerBudget(
   const projectMetric = `container_gib_s:${projectId}`;
   const nowMs = Date.now();
 
-  const projectOk = await reserveExactBudget(env.DB, {
-    scope: "daily",
-    metric: projectMetric,
-    units: costGibS,
-    limit: projectDailyLimit,
-    nowMs,
-  });
-  if (!projectOk) return false;
-
-  const dailyOk = await reserveExactBudget(env.DB, {
-    scope: "daily",
-    metric: "container_gib_s",
-    units: costGibS,
-    limit: dailyLimit,
-    nowMs,
-  });
-  if (!dailyOk) {
-    await releaseExactBudget(env.DB, {
-      scope: "daily",
-      metric: projectMetric,
-      units: costGibS,
-      nowMs,
-    }).catch(() => undefined);
-    return false;
-  }
-
-  const monthlyOk = await reserveExactBudget(env.DB, {
-    scope: "monthly",
-    metric: "container_gib_s",
-    units: costGibS,
-    limit: monthlyLimit,
-    nowMs,
-  });
-  if (!monthlyOk) {
-    await Promise.allSettled([
-      releaseExactBudget(env.DB, {
-        scope: "daily",
-        metric: "container_gib_s",
-        units: costGibS,
-        nowMs,
-      }),
-      releaseExactBudget(env.DB, {
-        scope: "daily",
-        metric: projectMetric,
-        units: costGibS,
-        nowMs,
-      }),
-    ]);
-    return false;
+  const budgets = [
+    { scope: "daily", metric: projectMetric, limit: projectDailyLimit },
+    { scope: "daily", metric: "container_gib_s", limit: dailyLimit },
+    { scope: "monthly", metric: "container_gib_s", limit: monthlyLimit },
+  ] as const;
+  const reserved: BudgetCharge[] = [];
+  for (const budget of budgets) {
+    const charge = { ...budget, units: costGibS, nowMs };
+    if (!await reserveExactBudget(env.DB, charge)) {
+      await Promise.allSettled(reserved.map(previous => releaseExactBudget(env.DB, previous)));
+      return false;
+    }
+    reserved.unshift(charge);
   }
   return true;
 }

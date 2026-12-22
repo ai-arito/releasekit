@@ -15,7 +15,6 @@ export const BANNER_POST_COMMIT_TIMEOUT_MS = 5_000;
  */
 export const PURGE_SLOT_MS = 60_000;
 const PURGE_MAX_TAGS = 100;
-const PURGE_STALE_MS = 10 * 60 * 1_000;
 const DELETED_BANNER_RETRY_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 
 export type BannerCacheMutation = {
@@ -177,24 +176,4 @@ export async function drainLegacyBannerCacheMutations(db: D1Database): Promise<v
   await db.prepare(
     "DELETE FROM banner_cache_mutations WHERE deleted = 1 AND pending = 0 AND mutation_version < ?",
   ).bind(now() - DELETED_BANNER_RETRY_RETENTION_MS).run();
-}
-
-export async function flushCachePurgesOnScheduleWithPurger(
-  db: D1Database,
-  purgeTags: BannerTagPurger,
-): Promise<void> {
-  await drainLegacyBannerCacheMutations(db);
-  const result = await flushCachePurgesWithPurger(db, purgeTags);
-  if (result.outcome !== "idle") {
-    console.log(JSON.stringify({ message: "scheduled public banner cache purge", ...result }));
-  }
-  const oldest = await db
-    .prepare("SELECT MIN(requested_at) AS requested_at FROM cache_purges")
-    .first<{ requested_at: number | null }>();
-  if (oldest?.requested_at != null && now() - oldest.requested_at > PURGE_STALE_MS) {
-    console.error(JSON.stringify({
-      event: "banner_cache_purge_stale",
-      waitedSeconds: Math.round((now() - oldest.requested_at) / 1_000),
-    }));
-  }
 }

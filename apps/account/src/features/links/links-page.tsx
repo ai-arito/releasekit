@@ -1,7 +1,10 @@
+import { useDisclosure } from "../shared/hooks";
+import { InlineSelect, PageFetchError, missingActionSummary } from "../shared/ui";
 import { WorkPages, WORK_PAGE_SIZE } from "../../components/work-pages";
+import "../shared/styles.css";
 import "./styles.css";
 import { getService, type WorkContext } from "@service-arito/brand";
-import type { SavedWorkContext, WorkContextSnapshot } from "@service-arito/brand/contracts";
+import { saveWorkContext } from "../shared/api";
 import { parseContext, selectableCircles } from "@service-arito/li1-core/browser";
 import {
   Avatar,
@@ -21,7 +24,6 @@ import {
   ArrowsDownUp,
   BookOpen,
   Books,
-  CaretDown,
   CaretLeft,
   CaretRight,
   DownloadSimple,
@@ -35,10 +37,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { LoadingScreen } from "../../components/ui";
 import { useAccount } from "../../context/account-context";
-import { api as accountApi, jsonBody as accountJsonBody } from "../../lib/api";
+import { ApiClientError, errorMessage } from "../../lib/api";
+import { roleLabel } from "../../lib/format";
 import { CircleLinks } from "./components/circle-links";
-import { ApiClientError, download, errorMessage } from "./lib/api";
-import { loadCirclePage, PAGE_SIZE } from "./lib/dashboard-data";
+import { download } from "./lib/api";
+import { cachedData } from "../../lib/api-cache";
+import { dashboardPath, loadCirclePage, PAGE_SIZE } from "./lib/dashboard-data";
 import { embedGuidePath } from "./lib/guide-return";
 import { LINK_SORTS, listPath, parseListView, type LinkSort, type ListView } from "./lib/list-view";
 import type { CirclePage, Li1Permission } from "./lib/types";
@@ -51,17 +55,9 @@ const SOURCE_OPTIONS = [
   ...(["banner", "logset"] as const).map(id => ({ id, label: getService(id).name })),
 ];
 
-function roleLabel(role: "owner" | "admin" | "member"): string {
-  return role === "owner" ? "オーナー" : role === "admin" ? "管理者" : "メンバー";
-}
-
 function missingPermissionAction(permissions: readonly Li1Permission[]): string | null {
   if (!permissions.includes("link.view")) return "リンクの閲覧";
-  const missing: string[] = [];
-  if (!permissions.includes("link.create")) missing.push("作成");
-  if (!permissions.includes("link.update")) missing.push("編集");
-  if (!permissions.includes("link.delete")) missing.push("削除");
-  return missing.length > 0 ? `リンクの${missing.join("・")}` : null;
+  return missingActionSummary("リンク", permissions.includes("link.create"), permissions.includes("link.update"), permissions.includes("link.delete"));
 }
 
 export function LinksPage() {
@@ -95,8 +91,12 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
   const setOffset = (value: number) => setPage({ filterKey, offset: value });
 
   const [revision, setRevision] = useState(0);
-  const [snapshot, setSnapshot] = useState<{ key: string; offset: number; data: CirclePage } | null>(null);
-  const [loading, setLoading] = useState(true);
+  const pageKey = JSON.stringify([filterKey, offset]);
+  const [loaded, setSnapshot] = useState<{ key: string; offset: number; data: CirclePage } | null>(null);
+  const cached = context && loaded?.key !== pageKey
+    ? cachedData<CirclePage>("/li1" + dashboardPath(context, view, offset)) : undefined;
+  const snapshot = cached ? { key: pageKey, offset, data: cached } : loaded;
+  const [loading, setLoading] = useState(!snapshot);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState(view.query);
   const [exporting, setExporting] = useState(false);
@@ -153,31 +153,36 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
   const changed = useCallback(() => {
     if (mounted.current) setRevision(value => value + 1);
   }, []);
+  const patchRevision = useRef(0);
   const patchSnapshot = useCallback((updater: (current: CirclePage) => CirclePage) => {
     if (!mounted.current) return;
-    setSnapshot(current => (current ? { ...current, data: updater(current.data) } : current));
-  }, []);
+    patchRevision.current++;
+    setSnapshot(current => current?.key === pageKey ? { ...current, data: updater(current.data) } : current);
+  }, [pageKey]);
   const authenticationFailed = useCallback((caught: unknown) => {
     if (!mounted.current) return;
     if (caught instanceof ApiClientError && caught.status === 401) {
       void refreshAccount();
     }
-    if (caught instanceof ApiClientError && caught.status === 403) changed();
+    if (caught instanceof ApiClientError && [403, 409].includes(caught.status)) changed();
   }, [changed, refreshAccount]);
 
   const refresh = useSessionRevalidation(
     async signal => {
-      setLoading(true);
-      return { key: requestKey, offset, data: await loadCirclePage(context, view, offset, signal) };
+      if (cached) setSnapshot({ key: pageKey, offset, data: cached });
+      setLoading(snapshot?.key !== pageKey);
+      return { requestKey, patch: patchRevision.current, key: pageKey, offset, data: await loadCirclePage(context, view, offset, signal) };
     },
     result => {
-      if (result.key !== currentKey.current) return;
-      setSnapshot(result);
+      if (result.requestKey !== currentKey.current) return;
       setLoading(false);
+      if (result.patch !== patchRevision.current) return;
+      setSnapshot(result);
       setError(null);
     },
     caught => {
       setLoading(false);
+      if (caught instanceof ApiClientError && [401, 403].includes(caught.status)) setSnapshot(null);
       if (caught instanceof ApiClientError && caught.status === 401) {
         void refreshAccount();
         return;
@@ -187,30 +192,23 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
     requestKey,
   );
 
-  const ready = snapshot?.key === requestKey && !loading && !error;
+  const ready = snapshot?.key === pageKey && !error;
   const requestedWorkId = context?.workId ?? (context?.circleId === undefined ? work?.id : undefined);
   const requestedWork = circle?.works.find(item => item.id === requestedWorkId) ?? null;
   const keptView = { ...view, query: query.trim() };
 
   async function selectCircle(circleId: string) {
     try {
-      const current = await accountApi<WorkContextSnapshot>("/account/work-context").catch(() => null);
-      if (current) {
-        const nextContext: SavedWorkContext = { circleId, workId: null };
-        await accountApi<WorkContextSnapshot>("/account/work-context", {
-          method: "PUT",
-          ...accountJsonBody({ context: nextContext, expectedRevision: current.revision }),
-        }).catch(() => undefined);
-      }
+      await saveWorkContext({ circleId, workId: null }).catch(() => undefined);
       navigate(listPath({ circleId, source: "account" }, { ...keptView, withoutWork: false }));
     } catch (caught) {
       showToast(errorMessage(caught), "info");
     }
   }
 
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const picker = useDisclosure();
   function selectWork(id: string) {
-    setPickerOpen(false);
+    picker.onClose();
     if (!circle) return;
     guard.confirm(() =>
       navigate(
@@ -242,20 +240,8 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
     }
   }
 
-  if (!data) {
-    if (error) {
-      return (
-        <Notice
-          tone="danger"
-          announce
-          actions={<Button variant="secondary" size="sm" busy={loading} onClick={() => void refresh()}>再試行</Button>}
-        >
-          {error}
-        </Notice>
-      );
-    }
-    return <LoadingScreen label="リンクを読み込んでいます" />;
-  }
+  const loadError = error && <PageFetchError message={error} busy={loading} onRetry={() => void refresh()} />;
+  if (!data) return loadError || <LoadingScreen label="リンクを読み込んでいます" />;
 
   const links = circle && data.circleId === circle.id ? data.links : null;
   const displayedOffset = ready ? offset : snapshot.offset;
@@ -268,15 +254,7 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
 
   return (
     <div className="li1-page">
-      {error && (
-        <Notice
-          tone="danger"
-          announce
-          actions={<Button variant="secondary" size="sm" busy={loading} onClick={() => void refresh()}>再試行</Button>}
-        >
-          {error}
-        </Notice>
-      )}
+      {loadError}
       {!context && <Notice tone="danger">作業対象を確認してください</Notice>}
       {exportError && <Notice tone="danger">{exportError}</Notice>}
       {circle && (
@@ -316,7 +294,7 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
         </>
       ) : (
         <CircleLinks
-          selectionKey={JSON.stringify([filterKey, offset])}
+          selectionKey={pageKey}
           searchRef={searchRef}
           key={`${circle.id}:${context?.workId ?? ""}:${work?.id ?? ""}`}
           circle={circle}
@@ -369,17 +347,11 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
                     onChange={value => guard.confirm(() => navigate(listPath(filterContext, { ...keptView, source: value as ListView["source"] })))}
                   />
                 </span>
-                <span className="inline-select link-source-select">
-                  <Funnel size={16} className="inline-select__icon" aria-hidden="true" />
-                  <select
-                    aria-label="発行元で絞り込む"
-                    value={view.source}
-                    onChange={event => guard.confirm(() => navigate(listPath(filterContext, { ...keptView, source: event.target.value as ListView["source"] })))}
-                  >
-                    {SOURCE_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-                  </select>
-                  <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-                </span>
+                <InlineSelect as="span" className="inline-select link-source-select" icon={Funnel} iconSize={16}
+                  label="発行元で絞り込む" value={view.source}
+                  onChange={event => guard.confirm(() => navigate(listPath(filterContext, { ...keptView, source: event.target.value as ListView["source"] })))}>
+                  {SOURCE_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+                </InlineSelect>
               </>
             )
           }
@@ -411,10 +383,10 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
                 <div className="list-controls">
                   {!requestedWork && circle.works.length > 0 && (
                     circle.works.length > WORK_PAGE_SIZE ? <>
-                      <Button size="sm" variant="ghost" onClick={() => setPickerOpen(true)}>
+                      <Button size="sm" variant="ghost" onClick={picker.show}>
                         <Books size={16} aria-hidden="true" />{view.withoutWork ? "作品なし" : "作品で絞り込む"}
                       </Button>
-                      {pickerOpen && <Modal open title="作品で絞り込む" onClose={() => setPickerOpen(false)}>
+                      {picker.open && <Modal {...picker.props} title="作品で絞り込む">
                         <Button variant="ghost" onClick={() => selectWork("")}>すべての作品</Button>
                         <Button variant="ghost" onClick={() => selectWork(NO_WORK)}>作品なし</Button>
                         <WorkPages key={circle.id} works={circle.works}>{page => page.map(item => (
@@ -422,23 +394,19 @@ function LinksWorkspace({ context, view }: { context: WorkContext | null; view: 
                         ))}</WorkPages>
                       </Modal>}
                     </> :
-                    <span className="inline-select li1-inline-select">
-                      <Books size={16} className="inline-select__icon" aria-hidden="true" />
-                      <select aria-label="作品で絞り込む" value={view.withoutWork ? NO_WORK : ""} onChange={event => selectWork(event.target.value)}>
-                        <option value="">すべての作品</option>
-                        <option value={NO_WORK}>作品なし</option>
-                        {circle.works.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-                      </select>
-                      <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-                    </span>
+                    <InlineSelect as="span" className="inline-select li1-inline-select" icon={Books} iconSize={16}
+                      label="作品で絞り込む" value={view.withoutWork ? NO_WORK : ""}
+                      onChange={event => selectWork(event.target.value)}>
+                      <option value="">すべての作品</option>
+                      <option value={NO_WORK}>作品なし</option>
+                      {circle.works.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                    </InlineSelect>
                   )}
-                  <span className="inline-select li1-inline-select">
-                    <ArrowsDownUp size={16} className="inline-select__icon" aria-hidden="true" />
-                    <select aria-label="並び順" value={view.sort} onChange={event => selectSort(event.target.value as LinkSort)}>
-                      {sortEntries.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                    </select>
-                    <CaretDown size={14} className="inline-select__caret" aria-hidden="true" />
-                  </span>
+                  <InlineSelect as="span" className="inline-select li1-inline-select" icon={ArrowsDownUp} iconSize={16}
+                    label="並び順" value={view.sort}
+                    onChange={event => selectSort(event.target.value as LinkSort)}>
+                    {sortEntries.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </InlineSelect>
                 </div>
               </div>
             )

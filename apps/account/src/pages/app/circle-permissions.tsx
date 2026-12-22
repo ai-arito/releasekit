@@ -9,6 +9,7 @@ import { useDeferredValue, useEffect, useId, useState } from "react";
 import { useOutletContext } from "react-router-dom";
 import { Button, ConfirmModal, EmptyState, Field, FormModal, LoadErrorNotice, Notice, PageHeader, Select, SkeletonCards } from "../../components/ui";
 import type { CircleOutletContext } from "../../layouts/circle-layout";
+import { useDialogAction } from "./use-dialog-action";
 import { api, errorMessage, jsonBody } from "../../lib/api";
 import { useToast } from "../../context/toast-context";
 import { roleLabel } from "../../lib/format";
@@ -47,9 +48,8 @@ export function CirclePermissionsPage() {
   const [preset, setPreset] = useState("");
   const [activeSectionId, setActiveSectionId] = useState("all");
   const [permissionQuery, setPermissionQuery] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, setBusy, dialogError, setDialogError, runDialog } = useDialogAction();
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [dialogError, setDialogError] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const deferredQuery = useDeferredValue(permissionQuery.trim().toLocaleLowerCase("ja"));
   const { showToast } = useToast();
@@ -89,20 +89,14 @@ export function CirclePermissionsPage() {
   }
 
   async function save() {
-    setBusy(true);
-    setDialogError(null);
-    try {
+    return runDialog(async () => {
       const body = { name, description, permissions: expandPermissionSelection(permissions), default: isDefault };
       if (editing === "new") await api(`/circles/${circle.id}/permission-groups`, { method: "POST", ...jsonBody(body) });
       else if (editing) await api(`/circles/${circle.id}/permission-groups/${editing.id}`, { method: "PUT", ...jsonBody(body) });
       await load();
       setEditing(null);
       showToast(editing === "new" ? "権限グループを作成しました。" : "保存しました。");
-    } catch (caught) {
-      setDialogError(errorMessage(caught));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function remove() {

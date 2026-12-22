@@ -1,11 +1,11 @@
 import { Heading } from "@astryxdesign/core/Heading";
-import { ArrowDown, ArrowRight, CheckCircle, Question, SignIn } from "@phosphor-icons/react";
+import { ArrowRight, SignIn } from "@phosphor-icons/react";
 import { buttonClass } from "@service-arito/ui";
 import { useRef, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { CreatorPain, CreatorResolution } from "../lib/creator-stories";
 
-export type LpTabOption = {
+type LpTabOption = {
   readonly id: string;
   readonly label: string;
   readonly panelId: string;
@@ -81,34 +81,12 @@ export function StoryPairBlock({
   return (
     <div className="lp-pair">
       <div className="lp-pair__pane lp-pair__pane--pain">
-        <span className="lp-kicker lp-kicker--pain">
-          <Question size={15} weight="bold" aria-hidden="true" />
-          これを課題に感じてない？
-        </span>
         <Heading level={headingLevel} className="lp-pair__title">{pain.question}</Heading>
-        <p className="lp-pair__body">{pain.detail}</p>
-        <p className="lp-pair__delta">
-          <span className="lp-delta-badge">これまでは</span>
-          <span>{pain.before}</span>
-        </p>
-      </div>
-
-      <div className="lp-pair__bridge" aria-hidden="true">
-        <ArrowRight className="lp-bridge-icon lp-bridge-icon--h" size={18} />
-        <ArrowDown className="lp-bridge-icon lp-bridge-icon--v" size={18} />
       </div>
 
       <div className="lp-pair__pane lp-pair__pane--solve">
-        <span className="lp-kicker lp-kicker--solve">
-          <CheckCircle size={15} weight="bold" aria-hidden="true" />
-          これで解決できるよ！
-        </span>
         <Heading level={headingLevel} className="lp-pair__answer">{resolution.answer}</Heading>
         <p className="lp-pair__body">{resolution.mechanism}</p>
-        <p className="lp-pair__delta lp-pair__delta--solve">
-          <span className="lp-delta-badge lp-delta-badge--solve">これからは</span>
-          <span>{resolution.after}</span>
-        </p>
       </div>
     </div>
   );

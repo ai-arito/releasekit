@@ -1,3 +1,5 @@
+import "../../styles/landing.css";
+import { DocsTocRail } from "./docs-toc";
 import { pageTitle } from "@service-arito/brand";
 import { ActionLink, Button, Notice } from "../../components/ui";
 import { FileText } from "@phosphor-icons/react";
@@ -130,12 +132,7 @@ function IntegrationDoc({ doc }: { doc: IntegrationDoc }) {
         </article>
 
         {hasToc && (
-          <aside className="docs-toc-rail">
-            <nav className="docs-toc-rail__inner" aria-label="このページの目次">
-              <p className="docs-toc-rail__title">このページの目次</p>
-              {tocList}
-            </nav>
-          </aside>
+          <DocsTocRail>{tocList}</DocsTocRail>
         )}
       </div>
     </LandingLayout>

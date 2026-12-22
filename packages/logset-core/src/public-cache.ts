@@ -2,7 +2,6 @@ import { now } from "./crypto";
 
 export const PURGE_SLOT_MS = 60_000;
 const PURGE_MAX_TAGS = 100;
-export const PURGE_STALE_MS = 10 * 60 * 1000;
 
 type QueuedPurge = { tag: string; requested_at: number };
 

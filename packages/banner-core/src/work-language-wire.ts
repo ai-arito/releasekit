@@ -2,7 +2,6 @@ import { z } from "zod";
 
 export const PROTOCOL = 2 as const;
 export const MAX_REVISION = Number.MAX_SAFE_INTEGER;
-export const MAX_BODY_BYTES = 16 * 1024;
 export const OUTER_DEADLINE_MS = 10_000;
 export const RPC_DEADLINE_MS = 5_000;
 export const PENDING_CODES = [
@@ -35,38 +34,25 @@ function checkSettings(
     ctx.addIssue({ code: "custom", path: ["primaryLocale"], message: "Primary locale absent" });
   }
 }
-export const settingsSchema = z.object(settingsShape).strict().superRefine(checkSettings);
 const settingsFrameShape = {
   protocol: z.literal(PROTOCOL), ...scopeShape, ...settingsShape, payloadHash,
 };
 export const validateRequestSchema = z.object(settingsFrameShape).strict().superRefine(checkSettings);
-const unconfigured = z.object({
-  protocol: z.literal(PROTOCOL), ...scopeShape, configured: z.literal(false),
-}).strict();
-const baseline = z.object({
-  ...settingsFrameShape, configured: z.literal(true),
-  revision: z.literal(0), operationId: z.null(),
+export const applyRequestSchema = z.object({
+  ...settingsFrameShape, revision, operationId,
 }).strict().superRefine(checkSettings);
-const positiveCurrent = z.object({
-  ...settingsFrameShape, configured: z.literal(true), revision, operationId,
-}).strict().superRefine(checkSettings);
-export const currentResponseSchema = z.object({
-  data: z.union([unconfigured, baseline, positiveCurrent]),
-}).strict();
-const positiveShape = { ...settingsFrameShape, revision, operationId };
-export const applyRequestSchema = z.object(positiveShape).strict().superRefine(checkSettings);
-const applied = z.object({
-  ...positiveShape, result: z.enum(["applied", "duplicate"]), cachePending: z.boolean(),
-}).strict().superRefine(checkSettings);
-const superseded = z.object({
-  ...positiveShape, result: z.literal("superseded"), cachePending: z.literal(false),
-}).strict().superRefine(checkSettings);
-export const applyResponseSchema = z.object({ data: z.union([applied, superseded]) }).strict();
-export type Settings = z.infer<typeof settingsSchema>;
+
 export type SettingsFrame = z.infer<typeof validateRequestSchema>;
+export type Settings = Pick<SettingsFrame, "primaryLocale" | "locales">;
 export type ApplyFrame = z.infer<typeof applyRequestSchema>;
-export type CurrentFrame = z.infer<typeof currentResponseSchema>["data"];
-export type ApplyReceipt = z.infer<typeof applyResponseSchema>["data"];
+export type CurrentFrame =
+  | (Pick<SettingsFrame, "protocol" | "circleId" | "workId"> & { configured: false })
+  | (SettingsFrame & { configured: true; revision: 0; operationId: null })
+  | (ApplyFrame & { configured: true });
+export type ApplyReceipt = ApplyFrame & (
+  | { result: "applied" | "duplicate"; cachePending: boolean }
+  | { result: "superseded"; cachePending: false }
+);
 
 export class WireError extends Error {
   constructor(public readonly code: typeof PENDING_CODES[number] = "INVALID_RESPONSE") { super(code); }
@@ -99,12 +85,6 @@ export function sameOperation(a: ApplyFrame, b: ApplyFrame): boolean {
 }
 export async function parseValidateRequest(v: unknown): Promise<SettingsFrame> {
   return verified(strict(validateRequestSchema, v));
-}
-export async function parseCurrentResponse(v: unknown, scope: { circleId: string; workId: string }): Promise<CurrentFrame> {
-  const parsed = strict(currentResponseSchema, v).data;
-  if (parsed.circleId !== scope.circleId || parsed.workId !== scope.workId) throw new WireError();
-  if (parsed.configured) await verified(parsed);
-  return parsed;
 }
 export async function parseApplyRequest(v: unknown): Promise<ApplyFrame> {
   return verified(strict(applyRequestSchema, v));

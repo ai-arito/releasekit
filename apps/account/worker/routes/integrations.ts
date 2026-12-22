@@ -1,5 +1,6 @@
+import { isAllowedOAuthRedirectUri, isLoopbackHost } from "../core/oauth-redirect";
 import type { Context } from "hono";
-import type { CircleOperationContext } from "../core/circle-operations";
+import type { AuthorizedCircleOperationContext } from "../core/circle-operations";
 import { createManagedIntegration, deleteManagedIntegration, integrationGuideBase, listManagedIntegrations,
   managedIntegrationSchema, managedIntegrationUpdateSchema, rotateManagedIntegrationSecret,
   setManagedIntegrationStatus, updateManagedIntegration } from "../core/circle-integrations";
@@ -41,8 +42,10 @@ import type { AppEnv } from "../types";
 const integrations = new Hono<AppEnv>();
 integrations.use("*", requireAuth);
 
-function circleOperationContext(c: Context<AppEnv>, circleId: string): CircleOperationContext {
-  return { circleId, actor: { userId: c.get("user").id, auditMetadata: {}, allowedWorkIds: null } };
+async function managementContext(c: Context<AppEnv, "/circles/:circleId">): Promise<AuthorizedCircleOperationContext> {
+  const circleId = c.req.param("circleId");
+  const authorization = await requirePermission(c, circleId, "integration.manage");
+  return { circleId, authorization, actor: { userId: c.get("user").id, auditMetadata: {}, allowedWorkIds: null } };
 }
 
 type CircleChoice = {
@@ -126,7 +129,11 @@ async function parseAuthorizationRequest(c: import("hono").Context<AppEnv>, quer
   }
   const request = authorizationRequest(c, unfoldedAuthorizationQuery(query));
   try {
-    return await c.env.OAUTH_PROVIDER.parseAuthRequest(request);
+    const authRequest = await c.env.OAUTH_PROVIDER.parseAuthRequest(request);
+    if (!isAllowedOAuthRedirectUri(authRequest.redirectUri)) {
+      throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "このリダイレクト先URLは使用できません。");
+    }
+    return authRequest;
   } catch (error) {
     if (error instanceof AuthorizationError) {
       throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "連携リクエストを確認できませんでした。");
@@ -178,7 +185,7 @@ function redirectDestination(redirectUri: string): { uri: string; host: string; 
   return {
     uri: redirectUri,
     host: url.host,
-    local: ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname),
+    local: isLoopbackHost(url.hostname),
   };
 }
 
@@ -291,47 +298,42 @@ integrations.post("/authorization-request", async (c) => {
 });
 
 integrations.get("/circles/:circleId/clients", async (c) => {
-  const circleId = c.req.param("circleId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
-  return jsonData(c, await listManagedIntegrations(c.env, { ...circleOperationContext(c, circleId), authorization }));
+  const context = await managementContext(c);
+  return jsonData(c, await listManagedIntegrations(c.env, context));
 });
 
 integrations.get("/circles/:circleId/usage", async (c) => {
-  const circleId = c.req.param("circleId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
+  const context = await managementContext(c);
   const requested = c.req.query("period");
   if (requested !== undefined && requested !== "current" && requested !== "previous") {
     throw new ApiError(400, "INVALID_PERIOD", "期間の指定が正しくありません。");
   }
   const period = requested === "previous" ? previousApiMcpUsagePeriod() : apiMcpUsagePeriod();
-  return jsonData(c, await circleApiMcpUsage(c.env.DB, circleId, period, {
-    canViewMembers: authorization.permissions.has("member.view"),
+  return jsonData(c, await circleApiMcpUsage(c.env.DB, context.circleId, period, {
+    canViewMembers: context.authorization.permissions.has("member.view"),
     allowedWorkIds: null,
-    allowedPermissions: authorization.permissions,
+    allowedPermissions: context.authorization.permissions,
   }));
 });
 
 integrations.post("/circles/:circleId/clients", async (c) => {
-  const circleId = c.req.param("circleId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
+  const context = await managementContext(c);
   const input = await parseJson(c, managedIntegrationSchema);
-  return jsonData(c, await createManagedIntegration(c.env, { ...circleOperationContext(c, circleId), authorization }, input), 201);
+  return jsonData(c, await createManagedIntegration(c.env, context, input), 201);
 });
 
 integrations.put("/circles/:circleId/clients/:integrationId", async (c) => {
-  const circleId = c.req.param("circleId");
   const integrationId = c.req.param("integrationId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
+  const context = await managementContext(c);
   const input = await parseJson(c, managedIntegrationUpdateSchema);
-  return jsonData(c, await updateManagedIntegration(c.env, { ...circleOperationContext(c, circleId), authorization }, { integrationId, ...input }));
+  return jsonData(c, await updateManagedIntegration(c.env, context, { integrationId, ...input }));
 });
 
 integrations.post("/circles/:circleId/clients/:integrationId/disable", async (c) => {
-  const circleId = c.req.param("circleId");
   const integrationId = c.req.param("integrationId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
+  const context = await managementContext(c);
   try {
-    return jsonData(c, await setManagedIntegrationStatus(c.env, { ...circleOperationContext(c, circleId), authorization }, { integrationId, status: "disabled" }));
+    return jsonData(c, await setManagedIntegrationStatus(c.env, context, { integrationId, status: "disabled" }));
   } catch (error) {
     if (error instanceof ApiError && error.code === "INTEGRATION_STATUS_UNCHANGED") {
       throw new ApiError(404, "INTEGRATION_NOT_FOUND", "有効な外部連携が見つかりません。");
@@ -341,65 +343,43 @@ integrations.post("/circles/:circleId/clients/:integrationId/disable", async (c)
 });
 
 integrations.post("/circles/:circleId/clients/:integrationId/enable", async (c) => {
-  const circleId = c.req.param("circleId");
   const integrationId = c.req.param("integrationId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
-  return jsonData(c, await setManagedIntegrationStatus(c.env, { ...circleOperationContext(c, circleId), authorization }, { integrationId, status: "active" }));
+  const context = await managementContext(c);
+  return jsonData(c, await setManagedIntegrationStatus(c.env, context, { integrationId, status: "active" }));
 });
 
 integrations.delete("/circles/:circleId/clients/:integrationId", async (c) => {
-  const circleId = c.req.param("circleId");
   const integrationId = c.req.param("integrationId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
-  return jsonData(c, await deleteManagedIntegration(c.env, { ...circleOperationContext(c, circleId), authorization }, { integrationId }));
+  const context = await managementContext(c);
+  return jsonData(c, await deleteManagedIntegration(c.env, context, { integrationId }));
 });
 
 integrations.post("/circles/:circleId/clients/:integrationId/credentials/rotate", async (c) => {
-  const circleId = c.req.param("circleId");
   const integrationId = c.req.param("integrationId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
-  return jsonData(c, await rotateManagedIntegrationSecret(c.env, { ...circleOperationContext(c, circleId), authorization }, { integrationId }));
+  const context = await managementContext(c);
+  return jsonData(c, await rotateManagedIntegrationSecret(c.env, context, { integrationId }));
 });
 
 integrations.get("/circles/:circleId/clients/:integrationId/guide", async (c) => {
-  const circleId = c.req.param("circleId");
   const integrationId = c.req.param("integrationId");
-  const authorization = await requirePermission(c, circleId, "integration.manage");
-  const { integration, base } = await integrationGuideBase(c.env, {
-    ...circleOperationContext(c, circleId),
-    authorization,
-  }, integrationId);
+  const context = await managementContext(c);
+  const { integration, base } = await integrationGuideBase(c.env, context, integrationId);
   const authorizationUrl = `${c.env.APP_ORIGIN}/integration/authorize`;
-  const tokenRequest: { method: string; contentType: string; body: Record<string, string> } = integration.mode === "user_authorized"
-    ? {
+  function tokenExample(grantType: string, fields: Record<string, string> = {}) {
+    return {
       method: "POST",
       contentType: "application/x-www-form-urlencoded",
-      body: {
-        grant_type: "authorization_code",
-        client_id: integration.clientId,
-        client_secret: "<client_secret>",
-        code: "<authorization_code>",
-        redirect_uri: integration.redirectUris[0]!,
-        code_verifier: "<pkce_code_verifier>",
-      },
-    }
-    : {
-      method: "POST",
-      contentType: "application/x-www-form-urlencoded",
-      body: {
-        grant_type: "client_credentials",
-        client_id: integration.clientId,
-        client_secret: "<client_secret>",
-      },
+      body: { grant_type: grantType, client_id: integration.clientId, client_secret: "<client_secret>", ...fields },
     };
-  const refreshTokenRequest = {
-    method: "POST",
-    contentType: "application/x-www-form-urlencoded",
-    body: {
-      grant_type: "refresh_token", client_id: integration.clientId,
-      client_secret: "<client_secret>", refresh_token: "<refresh_token>",
-    },
-  };
+  }
+  const tokenRequest = integration.mode === "user_authorized"
+    ? tokenExample("authorization_code", {
+      code: "<authorization_code>",
+      redirect_uri: integration.redirectUris[0]!,
+      code_verifier: "<pkce_code_verifier>",
+    })
+    : tokenExample("client_credentials");
+  const refreshTokenRequest = tokenExample("refresh_token", { refresh_token: "<refresh_token>" });
   const tokenRequestSchema = (body: Record<string, string>) => ({
     type: "object", additionalProperties: false, required: Object.keys(body),
     properties: Object.fromEntries(Object.entries(body).map(([key, example]) => [key,
@@ -433,7 +413,7 @@ integrations.get("/circles/:circleId/clients/:integrationId/guide", async (c) =>
       method: "POST",
       contentType: "application/json",
       headers: { Authorization: "Bearer <access_token>" },
-      body: { name: "list_circle_works", input: { circleId } },
+      body: { name: "list_circle_works", input: { circleId: context.circleId } },
     },
     openapi: {
       openapi: "3.1.0",

@@ -17,7 +17,9 @@ export function clipRuntime(options) {
   const accountWorker = {
     name: "releasekit-account",
     modulesRoot: root,
-    modules: [{ type: "ESModule", path: resolve(root, "index.js") }],
+    modules: ["index.js", ...readdirSync(root, { recursive: true })
+      .filter(file => file !== "index.js" && file.endsWith(".js"))]
+      .map(file => ({ type: "ESModule", path: resolve(root, file) })),
     compatibilityDate: clip.compatibilityDate,
     compatibilityFlags: ["nodejs_compat"],
     unsafeDirectSockets: [{ host: "127.0.0.1", port: 0 }],

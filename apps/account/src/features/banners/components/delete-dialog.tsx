@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button, Input, Modal, useUnsavedChanges } from "@service-arito/ui";
 import { Trash } from "@phosphor-icons/react";
-import { ConflictNotice, fetchLatestBanner, isBannerConflict, useOperationScope, type BannerConflict } from "./banner-dialog";
+import { ConflictNotice, fetchLatestBanner, isBannerConflict, useOperationScope, type BannerConflict } from "./banner-operations";
 import { MediaPreview } from "./media-preview";
 import { Notice } from "./notice";
 import { ReauthNotice, RetryNotice } from "./reauth";
@@ -32,41 +32,34 @@ export function DeleteDialog({ target, context, writable, expired, retry, onClos
   const defaultLocale = context.languages.find((language) => language.isDefault)?.locale;
   const primary = target ? target.variants.find((variant) => variant.locale === defaultLocale) ?? target.variants[0] : undefined;
 
-  async function remove() {
-    if (!target || !writable || busyRef.current || conflict || (target.name && name !== target.name)) return;
+  async function run(action: "remove" | "reload") {
+    if (!target || busyRef.current) return;
+    if (action === "remove" && (!writable || conflict || nameMismatch)) return;
     busyRef.current = true;
     setBusy(true);
     const ticket = requests.begin();
     setError(null);
     try {
+      if (action === "reload") {
+        const latest = await fetchLatestBanner(context, target.id, ticket.signal);
+        if (!ticket.current()) return;
+        if (!latest) setConflict("deleted");
+        onLatest(target.id, latest);
+        return;
+      }
       const query = new URLSearchParams({ expectedUpdatedAt: String(target.updatedAt) });
       await api(`/banners/${target.id}?${query}`, { method: "DELETE", signal: ticket.signal });
       if (!ticket.current()) return;
       onDeleted(target.id);
       onClose();
     } catch (caught) {
-      if (caught instanceof ApiClientError && caught.status === 401) { setRetryAfterSignIn(true); return; }
+      if (action === "remove" && caught instanceof ApiClientError && caught.status === 401) {
+        setRetryAfterSignIn(true);
+        return;
+      }
       if (!ticket.current()) return;
-      if (isBannerConflict(caught)) setConflict("updated");
+      if (action === "remove" && isBannerConflict(caught)) setConflict("updated");
       else setError(errorMessage(caught));
-    } finally {
-      if (ticket.current()) { busyRef.current = false; setBusy(false); }
-    }
-  }
-
-  async function reloadLatest() {
-    if (!target || busyRef.current) return;
-    busyRef.current = true;
-    setBusy(true);
-    setError(null);
-    const ticket = requests.begin();
-    try {
-      const latest = await fetchLatestBanner(context, target.id, ticket.signal);
-      if (!ticket.current()) return;
-      if (!latest) setConflict("deleted");
-      onLatest(target.id, latest);
-    } catch (caught) {
-      if (ticket.current()) setError(errorMessage(caught));
     } finally {
       if (ticket.current()) { busyRef.current = false; setBusy(false); }
     }
@@ -75,7 +68,7 @@ export function DeleteDialog({ target, context, writable, expired, retry, onClos
   useEffect(() => {
     if (!retryAfterSignIn || !writable) return;
     setRetryAfterSignIn(false);
-    void remove();
+    void run("remove");
   }, [retryAfterSignIn, writable]);
 
   const nameMismatch = Boolean(target?.name && name !== target.name);
@@ -88,12 +81,12 @@ export function DeleteDialog({ target, context, writable, expired, retry, onClos
       footer={
         <>
           <Button variant="secondary" disabled={busy} onClick={requestClose}>キャンセル</Button>
-          <Button variant="danger-solid" aria-describedby="banner-delete-impact" busy={busy} disabled={!writable || conflict !== null || nameMismatch} onClick={() => void remove()}>削除</Button>
+          <Button variant="danger-solid" aria-describedby="banner-delete-impact" busy={busy} disabled={!writable || conflict !== null || nameMismatch} onClick={() => void run("remove")}>削除</Button>
         </>
       }
     >
       {!writable && (expired ? <ReauthNotice pendingAction={retryAfterSignIn ? "delete" : null} /> : <RetryNotice onRetry={retry} />)}
-      {conflict && <ConflictNotice conflict={conflict} busy={busy} discardsInput={false} onReload={() => void reloadLatest()} />}
+      {conflict && <ConflictNotice conflict={conflict} busy={busy} discardsInput={false} onReload={() => void run("reload")} />}
       {error && <Notice>{error}</Notice>}
       {target && primary && (
         <div className="delete-target">

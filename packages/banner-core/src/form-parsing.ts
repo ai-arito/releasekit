@@ -44,16 +44,10 @@ export function stringField(form: FormData, name: string, required = true): stri
   return trimmed;
 }
 
-function mediaField(form: FormData, name: string, required: boolean): File | undefined {
-  const value = form.get(name);
-  if (value === null && !required) return undefined;
-  if (!(value instanceof File)) throw new BannerApiError(422, "MEDIA_REQUIRED", "画像または動画を選択してください。");
-  return value;
-}
-
 async function parseMediaField(form: FormData, name: string, required: boolean): Promise<BannerMediaInput | undefined> {
-  const file = mediaField(form, name, required);
-  if (!file) return undefined;
+  const file = form.get(name);
+  if (file === null && !required) return undefined;
+  if (!(file instanceof File)) throw new BannerApiError(422, "MEDIA_REQUIRED", "画像または動画を選択してください。");
   return {
     bytes: new Uint8Array(await file.arrayBuffer()),
     contentType: file.type.toLowerCase(),
@@ -112,29 +106,21 @@ function variantMetadata(form: FormData, required: boolean): z.infer<typeof vari
   return variants;
 }
 
-export async function createVariantsFromForm(form: FormData, duplicating: boolean): Promise<BannerVariantInput[]> {
-  const variants = variantMetadata(form, true);
+function attachMedia(form: FormData, variants: z.infer<typeof variantsSchema>, required: boolean) {
   return Promise.all(variants.map(async (variant) => {
     if (variant.useDefaultContent) return variant;
-    const media = await parseMediaField(form, `media:${variant.locale}`, !duplicating);
-    if (!media && !duplicating) {
-      throw new BannerApiError(422, "MEDIA_REQUIRED", `${variant.locale}の画像または動画を選択してください。`);
-    }
+    const media = await parseMediaField(form, `media:${variant.locale}`, required);
     return { ...variant, media };
   }));
 }
 
+export async function createVariantsFromForm(form: FormData, duplicating: boolean): Promise<BannerVariantInput[]> {
+  return attachMedia(form, variantMetadata(form, true), !duplicating);
+}
+
 export async function updateVariantsFromForm(form: FormData): Promise<BannerVariantUpdateInput[] | undefined> {
   const variants = variantMetadata(form, false);
-  if (!variants) return undefined;
-  return Promise.all(variants.map(async (variant) => (
-    variant.useDefaultContent
-      ? variant
-      : {
-          ...variant,
-          media: await parseMediaField(form, `media:${variant.locale}`, false),
-        }
-  )));
+  if (variants) return attachMedia(form, variants, false);
 }
 
 export async function readBannerFormData(request: Request): Promise<FormData> {

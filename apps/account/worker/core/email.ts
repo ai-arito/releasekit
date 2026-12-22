@@ -1,12 +1,13 @@
 import type { Bindings, AuthenticationMethod, OAuthProvider } from "../types";
 
-export type LoginNotificationInput = {
+type DeviceNotification = {
   email: string;
-  authenticationMethod: AuthenticationMethod;
   userAgent: string;
   ipAddress: string;
   occurredAt: number;
 };
+
+export type LoginNotificationInput = DeviceNotification & { authenticationMethod: AuthenticationMethod };
 
 const authenticationMethodLabels: Record<AuthenticationMethod, string> = {
   passkey: "パスキー",
@@ -125,7 +126,7 @@ function renderEmailHtml(content: EmailContent): string {
           <tr>
             <td style="padding:32px;">
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;">
-                <tr><td style="color:${mailColors.ink};font-family:${fontFamily};font-size:16px;font-weight:600;line-height:1.4;">account<span style="color:${mailColors.ink2};font-weight:500;">.arito</span></td></tr>
+                <tr><td style="color:${mailColors.ink};font-family:${fontFamily};font-size:16px;font-weight:600;line-height:1.4;">ReleaseKit</td></tr>
                 ${block(`<h1 style="margin:0;color:${mailColors.ink};font-family:${fontFamily};font-size:24px;font-weight:600;line-height:1.35;">${escapeHtml(content.title)}</h1>`)}
                 ${block(renderRows(content.rows))}
                 ${block(actionHtml)}
@@ -153,7 +154,9 @@ ${content.action.label}:
 ${content.action.url}${trailing ? `\n\n${trailing}` : ""}`;
 }
 
-function renderEmail(content: EmailContent): { html: string; text: string } {
+type RenderedEmail = { html: string; text: string };
+
+function renderEmail(content: EmailContent): RenderedEmail {
   return { html: renderEmailHtml(content), text: renderEmailText(content) };
 }
 
@@ -195,32 +198,38 @@ export function maskEmail(email: string): string {
   return `${local.slice(0, local.length <= 6 ? 2 : 3)}***${local.slice(-1)}${email.slice(at)}`;
 }
 
+function deviceRows(input: Pick<LoginNotificationInput, "userAgent" | "ipAddress">): EmailRow[] {
+  return [
+    { label: "ブラウザ", value: formatBrowserSummary(input.userAgent) },
+    { label: "IP アドレス", value: input.ipAddress },
+  ];
+}
+
+function loginRows(input: LoginNotificationInput): EmailRow[] {
+  return [
+    { label: "日時", value: formatDateTime(input.occurredAt) },
+    { label: "認証方法", value: authenticationMethodLabels[input.authenticationMethod] },
+    ...deviceRows(input),
+  ];
+}
+
 export function renderLoginNotificationEmail(
   input: LoginNotificationInput,
   securitySettingsUrl: string,
-): { html: string; text: string } {
+): RenderedEmail {
   return renderEmail({
     title: "ログイン通知",
     preheader: `${input.email} へのログインがありました。`,
-    rows: [
-      { label: "日時", value: formatDateTime(input.occurredAt) },
-      { label: "認証方法", value: authenticationMethodLabels[input.authenticationMethod] },
-      { label: "ブラウザ", value: formatBrowserSummary(input.userAgent) },
-      { label: "IP アドレス", value: input.ipAddress },
-    ],
+    rows: loginRows(input),
     action: { label: "端末を確認", url: securitySettingsUrl },
     warning: "心当たりがなければ、「端末を確認」からその端末をログアウトしてください。",
   });
 }
 
-export type SecurityChangeNotificationInput = {
-  email: string;
+export type SecurityChangeNotificationInput = DeviceNotification & {
   change:
     | { kind: "passkey_added"; passkeyName: string; addedWithEmailCode: boolean }
     | { kind: "identity_linked"; provider: OAuthProvider; providerEmail: string };
-  userAgent: string;
-  ipAddress: string;
-  occurredAt: number;
 };
 
 export function renderSecurityChangeNotificationEmail(
@@ -254,8 +263,7 @@ export function renderSecurityChangeNotificationEmail(
     rows: [
       { label: "日時", value: formatDateTime(input.occurredAt) },
       ...change.rows,
-      { label: "ブラウザ", value: formatBrowserSummary(input.userAgent) },
-      { label: "IP アドレス", value: input.ipAddress },
+      ...deviceRows(input),
     ],
     action: { label: "ログイン方法を確認", url: securitySettingsUrl },
     warning: change.warning,
@@ -263,7 +271,7 @@ export function renderSecurityChangeNotificationEmail(
   return { ...content, title: change.title };
 }
 
-export function renderRegistrationEmail(email: string, url: string): { html: string; text: string } {
+export function renderRegistrationEmail(email: string, url: string): RenderedEmail {
   return renderEmail({
     title: "メールアドレスを確認",
     preheader: "メールアドレスを確認して、ReleaseKit の登録を続けてください。",
@@ -276,7 +284,7 @@ export function renderRegistrationEmail(email: string, url: string): { html: str
   });
 }
 
-export function renderEmailLoginEmail(email: string, url: string, serviceName: string | null): { html: string; text: string } {
+export function renderEmailLoginEmail(email: string, url: string, serviceName: string | null): RenderedEmail {
   return renderEmail({
     title: "ログインリンク",
     preheader: `${withParticle(serviceName ?? "ReleaseKit", "にログインするためのリンクです。")}`,
@@ -290,7 +298,7 @@ export function renderEmailLoginEmail(email: string, url: string, serviceName: s
   });
 }
 
-export function renderEmailChangeEmail(email: string, url: string): { html: string; text: string } {
+export function renderEmailChangeEmail(email: string, url: string): RenderedEmail {
   return renderEmail({
     title: "新しいメールアドレスを確認",
     preheader: `${email} へのメールアドレス変更を確認してください。`,
@@ -311,7 +319,7 @@ export function renderEmailChangeNoticeEmail(
   currentEmail: string,
   newEmail: string,
   cancelUrl: string,
-): { html: string; text: string } {
+): RenderedEmail {
   return renderEmail({
     title: "メールアドレス変更の申請",
     preheader: `${currentEmail} から ${newEmail} への変更が申請されました。`,
@@ -331,7 +339,7 @@ export type EmailChangedNotificationInput = {
   revertExpiresAt: number;
 };
 
-export function renderEmailChangedEmail(input: EmailChangedNotificationInput, revertUrl: string): { html: string; text: string } {
+export function renderEmailChangedEmail(input: EmailChangedNotificationInput, revertUrl: string): RenderedEmail {
   return renderEmail({
     title: emailSubjects.emailChanged,
     preheader: `ReleaseKit のメールアドレスが ${maskEmail(input.newEmail)} に変更されました。`,
@@ -346,14 +354,9 @@ export function renderEmailChangedEmail(input: EmailChangedNotificationInput, re
   });
 }
 
-export type EmailChangeRevertedNotificationInput = {
-  restoredEmail: string;
-  removedEmail: string;
-  occurredAt: number;
-  restoreExpiresAt: number;
-};
+export type EmailChangeRevertedNotificationInput = EmailChangeRestoredNotificationInput & { restoreExpiresAt: number };
 
-export function renderEmailChangeRevertedEmail(input: EmailChangeRevertedNotificationInput, loginUrl: string): { html: string; text: string } {
+export function renderEmailChangeRevertedEmail(input: EmailChangeRevertedNotificationInput, loginUrl: string): RenderedEmail {
   return renderEmail({
     title: emailSubjects.emailChangeReverted,
     preheader: `ReleaseKit のメールアドレスを ${maskEmail(input.restoredEmail)} に戻しました。`,
@@ -367,7 +370,7 @@ export function renderEmailChangeRevertedEmail(input: EmailChangeRevertedNotific
   });
 }
 
-export function renderEmailChangeRevertedFromOldEmail(input: EmailChangeRevertedNotificationInput, restoreUrl: string): { html: string; text: string } {
+export function renderEmailChangeRevertedFromOldEmail(input: EmailChangeRevertedNotificationInput, restoreUrl: string): RenderedEmail {
   return renderEmail({
     title: emailSubjects.emailChangeRevertedFromOld,
     preheader: `ReleaseKit のメールアドレスが、変更前の ${maskEmail(input.restoredEmail)} に戻されました。`,
@@ -388,7 +391,7 @@ export type EmailChangeRestoredNotificationInput = {
   occurredAt: number;
 };
 
-export function renderEmailChangeRestoredEmail(input: EmailChangeRestoredNotificationInput, securitySettingsUrl: string): { html: string; text: string } {
+export function renderEmailChangeRestoredEmail(input: EmailChangeRestoredNotificationInput, securitySettingsUrl: string): RenderedEmail {
   return renderEmail({
     title: emailSubjects.emailChangeRestored,
     preheader: `ReleaseKit のメールアドレスを ${maskEmail(input.restoredEmail)} に戻し直しました。`,
@@ -402,17 +405,11 @@ export function renderEmailChangeRestoredEmail(input: EmailChangeRestoredNotific
   });
 }
 
-export type PasskeyAddCodeEmailInput = {
-  email: string;
-  code: string;
-  userAgent: string;
-  ipAddress: string;
-  occurredAt: number;
-};
+export type PasskeyAddCodeEmailInput = DeviceNotification & { code: string };
 
 export const PASSKEY_ADD_CODE_TTL_MINUTES = 10;
 
-export function renderPasskeyAddCodeEmail(input: PasskeyAddCodeEmailInput, securitySettingsUrl: string): { html: string; text: string } {
+export function renderPasskeyAddCodeEmail(input: PasskeyAddCodeEmailInput, securitySettingsUrl: string): RenderedEmail {
   return renderEmail({
     title: emailSubjects.passkeyAddCode,
     preheader: `パスキーを追加するための確認コードは ${input.code} です。`,
@@ -420,33 +417,26 @@ export function renderPasskeyAddCodeEmail(input: PasskeyAddCodeEmailInput, secur
       { label: "確認コード", value: input.code },
       { label: "有効期限", value: `${PASSKEY_ADD_CODE_TTL_MINUTES}分` },
       { label: "日時", value: formatDateTime(input.occurredAt) },
-      { label: "ブラウザ", value: formatBrowserSummary(input.userAgent) },
-      { label: "IP アドレス", value: input.ipAddress },
+      ...deviceRows(input),
     ],
     action: { label: "端末を確認", url: securitySettingsUrl },
     warning: "このコードを誰にも伝えないでください。心当たりがなければ、コードは入力せず、ログイン中の端末を確認してください。",
   });
 }
 
-export type AccountDeletionNotificationInput = {
-  email: string;
-  userAgent: string;
-  ipAddress: string;
-  occurredAt: number;
-};
+export type AccountDeletionNotificationInput = DeviceNotification;
 
 export function renderAccountDeletionRequestedEmail(
   input: AccountDeletionNotificationInput & { deletesAt: number },
   loginUrl: string,
-): { html: string; text: string } {
+): RenderedEmail {
   return renderEmail({
     title: emailSubjects.accountDeletionRequested,
     preheader: `${formatDateTime(input.deletesAt)}にアカウントを削除します。それまでにログインすると取り消せます。`,
     rows: [
       { label: "申請日時", value: formatDateTime(input.occurredAt) },
       { label: "削除予定", value: formatDateTime(input.deletesAt) },
-      { label: "ブラウザ", value: formatBrowserSummary(input.userAgent) },
-      { label: "IP アドレス", value: input.ipAddress },
+      ...deviceRows(input),
     ],
     action: { label: "ログインして取り消す", url: loginUrl },
     warning: "削除予定日時までにログインし、表示される画面で「削除を取り消してログイン」を押すと、アカウントを元に戻せます。心当たりがなければ、すぐにログインして取り消してください。",
@@ -454,18 +444,13 @@ export function renderAccountDeletionRequestedEmail(
 }
 
 export function renderAccountRestoredEmail(
-  input: AccountDeletionNotificationInput & { authenticationMethod: AuthenticationMethod },
+  input: LoginNotificationInput,
   securitySettingsUrl: string,
-): { html: string; text: string } {
+): RenderedEmail {
   return renderEmail({
     title: emailSubjects.accountRestored,
     preheader: `${input.email} の削除申請を取り消し、ログインしました。`,
-    rows: [
-      { label: "日時", value: formatDateTime(input.occurredAt) },
-      { label: "認証方法", value: authenticationMethodLabels[input.authenticationMethod] },
-      { label: "ブラウザ", value: formatBrowserSummary(input.userAgent) },
-      { label: "IP アドレス", value: input.ipAddress },
-    ],
+    rows: loginRows(input),
     action: { label: "端末を確認", url: securitySettingsUrl },
     warning: "心当たりがなければ、「端末を確認」からその端末をログアウトし、パスキーを確認してください。",
   });
@@ -480,7 +465,7 @@ export type InvitationEmailInput = {
   grantLines: readonly string[];
 };
 
-export function renderInvitationEmail(input: InvitationEmailInput): { html: string; text: string } {
+export function renderInvitationEmail(input: InvitationEmailInput): RenderedEmail {
   return renderEmail({
     title: `${input.circleName}への招待`,
     preheader: `${input.inviterName}さんから、ReleaseKit のサークル「${input.circleName}」へ招待されています。`,
@@ -495,69 +480,37 @@ export function renderInvitationEmail(input: InvitationEmailInput): { html: stri
   });
 }
 
-async function send(env: Bindings, input: { to: string; subject: string; html: string; text: string }): Promise<void> {
+async function send(env: Bindings, to: string, subject: string, content: RenderedEmail): Promise<void> {
   await env.EMAIL.send({
-    to: input.to,
+    to,
     from: { email: env.EMAIL_FROM, name: "ReleaseKit" },
-    subject: input.subject,
-    html: input.html,
-    text: input.text,
-  });
-}
-
-export async function sendRegistrationEmail(env: Bindings, email: string, url: string): Promise<void> {
-  const content = renderRegistrationEmail(email, url);
-  await send(env, {
-    to: email,
-    subject: `${emailSubjects.registration} | ReleaseKit`,
+    subject: subject + " | ReleaseKit",
     html: content.html,
     text: content.text,
   });
 }
+
+function securityUrl(env: Bindings): string {
+  return new URL("/app/account/security", env.APP_ORIGIN).toString();
+}
+
+function linkSender<Args extends string[]>(subject: string, render: (email: string, ...args: Args) => RenderedEmail) {
+  return async (env: Bindings, email: string, ...args: Args) => send(env, email, subject, render(email, ...args));
+}
+
+export const sendRegistrationEmail = linkSender(emailSubjects.registration, renderRegistrationEmail);
+export const sendEmailChangeEmail = linkSender(emailSubjects.emailChange, renderEmailChangeEmail);
+export const sendEmailChangeNoticeEmail = linkSender(emailSubjects.emailChangeNotice, renderEmailChangeNoticeEmail);
 
 export async function sendEmailLoginEmail(env: Bindings, email: string, url: string, serviceName: string | null): Promise<void> {
+  const prefix = serviceName ? withParticle(serviceName, "の") : "";
   const content = renderEmailLoginEmail(email, url, serviceName);
-  await send(env, {
-    to: email,
-    subject: `${serviceName ? withParticle(serviceName, "の") : ""}${emailSubjects.emailLogin} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
-}
-
-export async function sendEmailChangeEmail(env: Bindings, email: string, url: string): Promise<void> {
-  const content = renderEmailChangeEmail(email, url);
-  await send(env, {
-    to: email,
-    subject: `${emailSubjects.emailChange} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
-}
-
-export async function sendEmailChangeNoticeEmail(
-  env: Bindings,
-  currentEmail: string,
-  newEmail: string,
-  cancelUrl: string,
-): Promise<void> {
-  const content = renderEmailChangeNoticeEmail(currentEmail, newEmail, cancelUrl);
-  await send(env, {
-    to: currentEmail,
-    subject: `${emailSubjects.emailChangeNotice} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
+  await send(env, email, prefix + emailSubjects.emailLogin, content);
 }
 
 export async function sendEmailChangedEmail(env: Bindings, input: EmailChangedNotificationInput, revertUrl: string): Promise<void> {
   const content = renderEmailChangedEmail(input, revertUrl);
-  await send(env, {
-    to: input.oldEmail,
-    subject: `${emailSubjects.emailChanged} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
+  await send(env, input.oldEmail, emailSubjects.emailChanged, content);
 }
 
 export async function sendEmailChangeRevertedEmail(env: Bindings, input: EmailChangeRevertedNotificationInput, restoreUrl: string): Promise<void> {
@@ -565,77 +518,39 @@ export async function sendEmailChangeRevertedEmail(env: Bindings, input: EmailCh
   const restored = renderEmailChangeRevertedEmail(input, loginUrl);
   const removed = renderEmailChangeRevertedFromOldEmail(input, restoreUrl);
   await Promise.all([
-    send(env, {
-      to: input.restoredEmail,
-      subject: `${emailSubjects.emailChangeReverted} | ReleaseKit`,
-      html: restored.html,
-      text: restored.text,
-    }),
-    send(env, {
-      to: input.removedEmail,
-      subject: `${emailSubjects.emailChangeRevertedFromOld} | ReleaseKit`,
-      html: removed.html,
-      text: removed.text,
-    }),
+    send(env, input.restoredEmail, emailSubjects.emailChangeReverted, restored),
+    send(env, input.removedEmail, emailSubjects.emailChangeRevertedFromOld, removed),
   ]);
 }
 
 export async function sendEmailChangeRestoredEmail(env: Bindings, input: EmailChangeRestoredNotificationInput): Promise<void> {
-  const securitySettingsUrl = new URL("/app/account/security", env.APP_ORIGIN).toString();
-  const content = renderEmailChangeRestoredEmail(input, securitySettingsUrl);
-  await Promise.all([input.restoredEmail, input.removedEmail].map((to) => send(env, {
-    to,
-    subject: `${emailSubjects.emailChangeRestored} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  })));
+  const content = renderEmailChangeRestoredEmail(input, securityUrl(env));
+  await Promise.all([input.restoredEmail, input.removedEmail].map((to) => send(env, to, emailSubjects.emailChangeRestored, content)));
 }
 
-export async function sendPasskeyAddCodeEmail(env: Bindings, input: PasskeyAddCodeEmailInput): Promise<void> {
-  const securitySettingsUrl = new URL("/app/account/security", env.APP_ORIGIN).toString();
-  const content = renderPasskeyAddCodeEmail(input, securitySettingsUrl);
-  await send(env, {
-    to: input.email,
-    subject: `${emailSubjects.passkeyAddCode} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
+function securitySender<Input extends DeviceNotification>(
+  subject: string,
+  render: (input: Input, securitySettingsUrl: string) => RenderedEmail,
+) {
+  return async (env: Bindings, input: Input) => send(env, input.email, subject, render(input, securityUrl(env)));
 }
 
-export async function sendLoginNotificationEmail(env: Bindings, input: LoginNotificationInput): Promise<void> {
-  const securitySettingsUrl = new URL("/app/account/security", env.APP_ORIGIN).toString();
-  const content = renderLoginNotificationEmail(input, securitySettingsUrl);
-  await send(env, {
-    to: input.email,
-    subject: `${emailSubjects.login} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
-}
+export const sendPasskeyAddCodeEmail = securitySender(emailSubjects.passkeyAddCode, renderPasskeyAddCodeEmail);
+export const sendLoginNotificationEmail = securitySender(emailSubjects.login, renderLoginNotificationEmail);
+export const sendAccountRestoredEmail = securitySender(emailSubjects.accountRestored, renderAccountRestoredEmail);
 
 export async function sendSecurityChangeNotificationEmail(
   env: Bindings,
   input: SecurityChangeNotificationInput,
 ): Promise<void> {
-  const securitySettingsUrl = new URL("/app/account/security", env.APP_ORIGIN).toString();
-  const content = renderSecurityChangeNotificationEmail(input, securitySettingsUrl);
-  await send(env, {
-    to: input.email,
-    subject: `${content.title} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
+  const content = renderSecurityChangeNotificationEmail(input, securityUrl(env));
+  await send(env, input.email, content.title, content);
 }
 
 export async function sendInvitationEmail(env: Bindings, input: InvitationEmailInput): Promise<void> {
   const title = `${input.circleName}への招待`;
   const content = renderInvitationEmail(input);
-  await send(env, {
-    to: input.to,
-    subject: `${title} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
+  await send(env, input.to, title, content);
 }
 
 export async function sendAccountDeletionRequestedEmail(
@@ -644,24 +559,5 @@ export async function sendAccountDeletionRequestedEmail(
 ): Promise<void> {
   const loginUrl = new URL("/login", env.APP_ORIGIN).toString();
   const content = renderAccountDeletionRequestedEmail(input, loginUrl);
-  await send(env, {
-    to: input.email,
-    subject: `${emailSubjects.accountDeletionRequested} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
-}
-
-export async function sendAccountRestoredEmail(
-  env: Bindings,
-  input: AccountDeletionNotificationInput & { authenticationMethod: AuthenticationMethod },
-): Promise<void> {
-  const securitySettingsUrl = new URL("/app/account/security", env.APP_ORIGIN).toString();
-  const content = renderAccountRestoredEmail(input, securitySettingsUrl);
-  await send(env, {
-    to: input.email,
-    subject: `${emailSubjects.accountRestored} | ReleaseKit`,
-    html: content.html,
-    text: content.text,
-  });
+  await send(env, input.email, emailSubjects.accountDeletionRequested, content);
 }

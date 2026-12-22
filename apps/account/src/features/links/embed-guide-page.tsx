@@ -1,10 +1,26 @@
+import "../shared/styles.css";
 import "./styles.css";
 import { pageTitle, ACCOUNT_ORIGIN } from "@service-arito/brand";
 import { Brand, buttonClass, Button, Notice, Tabs, Tag, type TabOption } from "@service-arito/ui";
 import { ArrowLeft, ArrowRight } from "@phosphor-icons/react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { guideReturn } from "./lib/guide-return";
+
+type Triple<T> = [T, T, T];
+
+function GuideTable({ labels, rows }: { labels: Triple<string>; rows: Triple<ReactNode>[] }) {
+  return <div className="guide__table"><table role="table">
+    <thead role="rowgroup"><tr role="row">
+      {labels.map(label => <th key={label} scope="col" role="columnheader">{label}</th>)}
+    </tr></thead>
+    <tbody role="rowgroup">
+      {rows.map((cells, index) => <tr key={index} role="row">
+        {cells.map((cell, column) => <td key={labels[column]} role="cell" data-label={labels[column]}>{cell}</td>)}
+      </tr>)}
+    </tbody>
+  </table></div>;
+}
 
 type GuideTab = "nocode" | "developer";
 
@@ -27,20 +43,20 @@ const DEV_TOC: readonly { id: string; label: string; opensAutomation?: boolean }
 
 const DEVELOPER_ANCHORS = new Set(DEV_TOC.map(item => item.id));
 
-function initialTabFromHash(): GuideTab {
-  if (typeof window === "undefined" || !window.location.hash) return "nocode";
-  try {
-    const heading = decodeURIComponent(window.location.hash.slice(1));
-    return DEVELOPER_ANCHORS.has(heading) ? "developer" : "nocode";
-  } catch {
-    return "nocode";
-  }
+function hashTarget() {
+  if (typeof window === "undefined") return "";
+  try { return decodeURIComponent(window.location.hash.slice(1)); }
+  catch { return ""; }
+}
+
+function scrollToHeading(anchor: string) {
+  requestAnimationFrame(() => document.getElementById(anchor)?.scrollIntoView());
 }
 
 export function EmbedGuidePage() {
   const { search } = useLocation();
   const [current, setCurrent] = useState(Date.now);
-  const [tab, setTab] = useState<GuideTab>(initialTabFromHash);
+  const [tab, setTab] = useState<GuideTab>(() => DEVELOPER_ANCHORS.has(hashTarget()) ? "developer" : "nocode");
   const [automationOpen, setAutomationOpen] = useState(() =>
     typeof window !== "undefined" && window.location.hash === "#automation",
   );
@@ -56,26 +72,15 @@ export function EmbedGuidePage() {
   useEffect(() => {
     document.title = pageTitle("li1", "リンクの使い方・埋め込みガイド");
     if (!window.location.hash) return;
-    let heading: string;
-    try { heading = decodeURIComponent(window.location.hash.slice(1)); }
-    catch { return; }
-    if (DEVELOPER_ANCHORS.has(heading)) {
-      setTab("developer");
-      if (heading === "automation") setAutomationOpen(true);
-    }
-    requestAnimationFrame(() => {
-      document.getElementById(heading)?.scrollIntoView();
-    });
+    const heading = hashTarget();
+    if (DEVELOPER_ANCHORS.has(heading)) openDeveloperTab(heading);
+    else scrollToHeading(heading);
   }, []);
 
   function openDeveloperTab(anchor?: string) {
     setTab("developer");
     if (anchor === "automation") setAutomationOpen(true);
-    if (anchor) {
-      requestAnimationFrame(() => {
-        document.getElementById(anchor)?.scrollIntoView();
-      });
-    }
+    if (anchor) scrollToHeading(anchor);
   }
 
   const tocList = (
@@ -173,18 +178,15 @@ export function EmbedGuidePage() {
               <section className="guide__section" aria-labelledby="response">
                 <h2 id="response">応答（HTTP ステータス）</h2>
                 <p><code>https://links.releasekit.example.com/{"{コード}"}</code>（コードは 7 文字）へのアクセスには次の応答を返します。認証も Cookie も使いません。</p>
-                <div className="guide__table"><table role="table">
-                  <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">状況</th><th scope="col" role="columnheader">ステータス</th><th scope="col" role="columnheader">内容</th></tr></thead>
-                  <tbody role="rowgroup">
-                    <tr role="row"><td role="cell" data-label="状況">転送中</td><td role="cell" data-label="ステータス">302</td><td role="cell" data-label="内容"><code>Location</code> にリンク先。本文なし</td></tr>
-                    <tr role="row"><td role="cell" data-label="状況">コードが無い・削除済み</td><td role="cell" data-label="ステータス">404</td><td role="cell" data-label="内容">「このリンクは無効です」</td></tr>
-                    <tr role="row"><td role="cell" data-label="状況">運営者が停止したリンク</td><td role="cell" data-label="ステータス">410</td><td role="cell" data-label="内容">「このリンクは運営者が停止しました」</td></tr>
-                    <tr role="row"><td role="cell" data-label="状況">サークルの削除手続き中</td><td role="cell" data-label="ステータス">410</td><td role="cell" data-label="内容">「このリンクは現在利用できません」</td></tr>
-                    <tr role="row"><td role="cell" data-label="状況">リンクを管理する人が一時停止中</td><td role="cell" data-label="ステータス">503</td><td role="cell" data-label="内容">「このリンクは現在一時停止中です」</td></tr>
-                    <tr role="row"><td role="cell" data-label="状況">アクセスが多すぎる</td><td role="cell" data-label="ステータス">429</td><td role="cell" data-label="内容"><code>Retry-After: 60</code></td></tr>
-                    <tr role="row"><td role="cell" data-label="状況">GET・HEAD・OPTIONS 以外</td><td role="cell" data-label="ステータス">405</td><td role="cell" data-label="内容">—</td></tr>
-                  </tbody>
-                </table></div>
+                <GuideTable labels={["状況", "ステータス", "内容"]} rows={[
+                  ["転送中", "302", <><code>Location</code> にリンク先。本文なし</>],
+                  ["コードが無い・削除済み", "404", "「このリンクは無効です」"],
+                  ["運営者が停止したリンク", "410", "「このリンクは運営者が停止しました」"],
+                  ["サークルの削除手続き中", "410", "「このリンクは現在利用できません」"],
+                  ["リンクを管理する人が一時停止中", "503", "「このリンクは現在一時停止中です」"],
+                  ["アクセスが多すぎる", "429", <code>Retry-After: 60</code>],
+                  ["GET・HEAD・OPTIONS 以外", "405", "—"],
+                ]} />
                 <p>302 は一時的な転送のため、ブラウザや HTTP クライアントに転送先が記憶されません。JavaScript の <code>fetch</code>、Unity の <code>UnityWebRequest</code>、Godot の <code>HTTPRequest</code> は転送を自動で追い、最後にリンク先の応答を受け取ります。</p>
               </section>
 
@@ -222,14 +224,11 @@ export function EmbedGuidePage() {
                   <li>固定 URL のクエリのうち、<strong>リンク先に無いキーだけを追加</strong>します。</li>
                   <li>リンク先に同じキーがあれば、リンク先の値のままになります。固定 URL 側の値は使われません。</li>
                 </ul>
-                <div className="guide__table"><table role="table">
-                  <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">リンク先</th><th scope="col" role="columnheader">アクセスした固定 URL</th><th scope="col" role="columnheader">転送先</th></tr></thead>
-                  <tbody role="rowgroup">
-                    <tr role="row"><td role="cell" data-label="リンク先"><code>…/banners.json</code></td><td role="cell" data-label="アクセスした固定 URL"><code>links.releasekit.example.com/AbCdEf1?locale=en</code></td><td role="cell" data-label="転送先"><code>…/banners.json?locale=en</code></td></tr>
-                    <tr role="row"><td role="cell" data-label="リンク先"><code>…/banners.json?locale=ja</code></td><td role="cell" data-label="アクセスした固定 URL"><code>links.releasekit.example.com/AbCdEf1?locale=en</code></td><td role="cell" data-label="転送先"><code>…/banners.json?locale=ja</code></td></tr>
-                    <tr role="row"><td role="cell" data-label="リンク先"><code>…/banners.json?locale=ja</code></td><td role="cell" data-label="アクセスした固定 URL"><code>links.releasekit.example.com/AbCdEf1?platform=steam</code></td><td role="cell" data-label="転送先"><code>…/banners.json?locale=ja&amp;platform=steam</code></td></tr>
-                  </tbody>
-                </table></div>
+                <GuideTable labels={["リンク先", "アクセスした固定 URL", "転送先"]} rows={[
+                  [<code>…/banners.json</code>, <code>links.releasekit.example.com/AbCdEf1?locale=en</code>, <code>…/banners.json?locale=en</code>],
+                  [<code>…/banners.json?locale=ja</code>, <code>links.releasekit.example.com/AbCdEf1?locale=en</code>, <code>…/banners.json?locale=ja</code>],
+                  [<code>…/banners.json?locale=ja</code>, <code>links.releasekit.example.com/AbCdEf1?platform=steam</code>, <code>…/banners.json?locale=ja&amp;platform=steam</code>],
+                ]} />
                 <Notice tone="info"><span>バナーの公開 JSON を <code>?locale=ja</code> 付きでリンク先に登録すると、ゲームから <code>locale</code> を切り替えられません（2 行目）。言語を切り替える場合は、リンク先から <code>locale</code> を外して「クエリを引き継ぐ」をオンにし、ゲーム側で必ず <code>locale</code> を付けてください。付け忘れるとバナーの公開 JSON は 400（<code>INVALID_LOCALE</code>）を返します。言語ごとに固定 URL を分ける方法もあります。</span></Notice>
                 <p>更新履歴の公開 JSON は <code>channel</code>・<code>platform</code> 以外のキーを付けると 422（<code>UNSUPPORTED_QUERY</code>）を返します。更新履歴に向けた固定 URL には、この 2 つ以外のクエリを付けないでください。</p>
               </section>
@@ -248,16 +247,13 @@ export function EmbedGuidePage() {
 Content-Type: application/json; charset=utf-8
 
 {"error":{"code":"LINK_STOPPED","message":"このリンクは運営者が停止しました。"}}`}</code></pre>
-                <div className="guide__table"><table role="table">
-                  <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">code</th><th scope="col" role="columnheader">ステータス</th><th scope="col" role="columnheader">意味</th></tr></thead>
-                  <tbody role="rowgroup">
-                    <tr role="row"><td role="cell" data-label="code"><code>LINK_NOT_FOUND</code></td><td role="cell" data-label="ステータス">404</td><td role="cell" data-label="意味">コードが無い・削除済み</td></tr>
-                    <tr role="row"><td role="cell" data-label="code"><code>LINK_STOPPED</code></td><td role="cell" data-label="ステータス">410</td><td role="cell" data-label="意味">運営者が停止した</td></tr>
-                    <tr role="row"><td role="cell" data-label="code"><code>LINK_UNAVAILABLE</code></td><td role="cell" data-label="ステータス">410</td><td role="cell" data-label="意味">サークルの削除手続き中</td></tr>
-                    <tr role="row"><td role="cell" data-label="code"><code>LINK_PAUSED</code></td><td role="cell" data-label="ステータス">503</td><td role="cell" data-label="意味">リンクを管理する人が一時停止している</td></tr>
-                    <tr role="row"><td role="cell" data-label="code"><code>RATE_LIMITED</code></td><td role="cell" data-label="ステータス">429</td><td role="cell" data-label="意味">アクセスが多すぎる</td></tr>
-                  </tbody>
-                </table></div>
+                <GuideTable labels={["code", "ステータス", "意味"]} rows={[
+                  [<code>LINK_NOT_FOUND</code>, "404", "コードが無い・削除済み"],
+                  [<code>LINK_STOPPED</code>, "410", "運営者が停止した"],
+                  [<code>LINK_UNAVAILABLE</code>, "410", "サークルの削除手続き中"],
+                  [<code>LINK_PAUSED</code>, "503", "リンクを管理する人が一時停止している"],
+                  [<code>RATE_LIMITED</code>, "429", "アクセスが多すぎる"],
+                ]} />
               </section>
 
               <section className="guide__section" aria-labelledby="rate-limit">
@@ -272,14 +268,14 @@ Content-Type: application/json; charset=utf-8
 
               <section className="guide__section" aria-labelledby="public-json">
                 <h2 id="public-json">バナー・更新履歴と組み合わせる</h2>
-                <h3>バナー（banner.arito）</h3>
+                <h3>バナー</h3>
                 <ol>
                   <li>リンク先に、<code>locale</code> を外した公開 JSON の URL を登録します。<br /><code>https://banner.releasekit.example.com/public/v1/works/{"{作品ID}"}/banners.json</code></li>
                   <li>リンクの詳細設定で「クエリを引き継ぐ」をオンにします。</li>
                   <li>ゲームからは <code>https://links.releasekit.example.com/AbCdEf1?locale=ja</code> のように、必ず言語を付けて読み込みます。</li>
                 </ol>
                 <p>作品を作り直したり、別の配信元に移したりしても、固定 URL のリンク先を差し替えるだけで済みます。仕様は <a href={`${ACCOUNT_ORIGIN}/docs/integrations/banner-public-json.md`}>バナーの公開 JSON 仕様</a> をご覧ください。</p>
-                <h3>更新履歴（logset.arito）</h3>
+                <h3>更新履歴</h3>
                 <ol>
                   <li>リンク先に、出力の公開 JSON の URL を登録します。<br /><code>https://logset.releasekit.example.com/o/{"{publicId}"}.json</code></li>
                   <li>チャンネルやプラットフォームで絞り込む場合は「クエリを引き継ぐ」をオンにします。</li>

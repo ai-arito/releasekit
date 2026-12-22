@@ -9,7 +9,7 @@ import {
 } from "../../shared/settings-navigation";
 import type { Bindings } from "../types";
 import { ApiError } from "./http";
-import { permissionsForUser } from "./permissions";
+import { permissionBatch } from "./permissions";
 import { readBoundedJson } from "./bounded-json";
 
 const CLEF_BINDING_MODEL = "@cf/cloudflare/clef";
@@ -49,36 +49,32 @@ export async function availableSettingsScreens(
   db: D1Database,
   userId: string,
   target: SettingsScreenTarget,
-): Promise<SettingsScreen[]> {
+  developerMode: boolean,
+  budgetAt?: number,
+) {
   if (target.workId && !target.circleId) {
     throw new ApiError(422, "INVALID_TARGET", "作業対象を選び直してください。");
   }
-  const userRow = await db.prepare(
-    "SELECT developer_mode FROM users WHERE id = ? AND status = 'active'",
-  ).bind(userId).first<{ developer_mode: number }>();
-  const developerMode = Boolean(userRow?.developer_mode);
-  let permissions: ReadonlySet<string> | null = null;
-  if (target.circleId) {
-    const authorization = await permissionsForUser(db, userId, target.circleId);
-    permissions = authorization.permissions;
-    if (target.workId) {
-      if (!permissions.has("work.view")) throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
-      const work = await db.prepare(
-        "SELECT id FROM works WHERE id = ? AND circle_id = ? AND status = 'active'",
-      ).bind(target.workId, target.circleId).first<{ id: string }>();
-      if (!work) throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
-    }
+  const reads: D1PreparedStatement[] = [];
+  if (target.workId) reads.push(db.prepare(
+    "SELECT id FROM works WHERE id = ? AND circle_id = ? AND status = 'active'",
+  ).bind(target.workId, target.circleId));
+  if (budgetAt !== undefined) {
+    const date = new Date(budgetAt);
+    reads.push(db.prepare(
+      "SELECT COALESCE(SUM(input_tokens), 0) AS total FROM intent_navigation_requests WHERE created_at >= ?",
+    ).bind(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1)));
   }
-  return SETTINGS_SCREENS.filter((screen) => settingsScreenAvailable(screen, target, permissions, developerMode));
-}
-
-export async function monthlyInputTokens(db: D1Database, current: number): Promise<number> {
-  const date = new Date(current);
-  const monthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
-  const row = await db.prepare(
-    "SELECT COALESCE(SUM(input_tokens), 0) AS total FROM intent_navigation_requests WHERE created_at >= ?",
-  ).bind(monthStart).first<{ total: number }>();
-  return row?.total ?? 0;
+  const { authorization, results } = target.circleId
+    ? await permissionBatch(db, userId, target.circleId, reads)
+    : { authorization: null, results: reads.length ? await db.batch(reads) : [] };
+  const permissions = authorization?.permissions ?? null;
+  if (target.workId && (!permissions?.has("work.view") || !results.shift()?.results.length)) {
+    throw new ApiError(404, "WORK_NOT_FOUND", "作品が見つかりません。");
+  }
+  const monthlyTokens = (results[0]?.results[0] as { total: number } | undefined)?.total ?? 0;
+  const screens = SETTINGS_SCREENS.filter(screen => settingsScreenAvailable(screen, target, permissions, developerMode));
+  return { screens, monthlyTokens };
 }
 
 const choiceAnswerSchema = z.object({

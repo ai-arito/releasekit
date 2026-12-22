@@ -1,3 +1,4 @@
+import { EXPLICIT_OVERVIEW_PATH } from "../../../shared/account-types";
 import { Heading } from '@astryxdesign/core/Heading';
 import { ActionLink } from '../../components/ui';
 import { Surface } from '@service-arito/ui';
@@ -113,7 +114,7 @@ export function InvitationPage({ pending = false }: { pending?: boolean }) {
         <Heading level={1}>この招待は使えません</Heading>
         {(error || providerError) && <Notice announce tone="danger">{error ?? providerError}</Notice>}
         <Notice tone="danger">{closedReason ?? "この招待は利用できません。"}</Notice>
-        <ActionLink variant={"secondary"} size={"lg"} block={true} to={preview.authenticated ? "/app" : "/"}>{preview.authenticated ? "概要を開く" : "トップへ戻る"}</ActionLink>
+        <ActionLink variant={"secondary"} size={"lg"} block={true} to={preview.authenticated ? EXPLICIT_OVERVIEW_PATH : "/"}>{preview.authenticated ? "概要を開く" : "トップへ戻る"}</ActionLink>
       </AuthLayout>
     );
   }
@@ -161,7 +162,7 @@ export function InvitationPage({ pending = false }: { pending?: boolean }) {
       {preview.alreadyMember ? (
         <ActionLink size={"lg"} block={true} to={`/app/circles/${preview.circle.id}`}>サークルを開く</ActionLink>
       ) : closedReason ? (
-        <ActionLink variant={"secondary"} size={"lg"} block={true} to={preview.authenticated ? "/app" : "/"}>{preview.authenticated ? "概要を開く" : "トップへ戻る"}</ActionLink>
+        <ActionLink variant={"secondary"} size={"lg"} block={true} to={preview.authenticated ? EXPLICIT_OVERVIEW_PATH : "/"}>{preview.authenticated ? "概要を開く" : "トップへ戻る"}</ActionLink>
       ) : (emailMismatch || domainMismatch) ? (
         pending ? (
           <div className="stack">

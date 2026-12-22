@@ -1,6 +1,8 @@
+import { secondsUntil } from "@service-arito/banner-core/worker";
 import {
   PUBLIC_HTML_CSP,
   loadPublicChangelogFromDb,
+  loadPublicPageFromDb,
   normalizePublicPageFilter,
   now,
   parsePublicChangelogFilter,
@@ -71,12 +73,6 @@ const LOGSET_STATIC_DOCS: Readonly<Record<string, { assetPath: string; contentTy
   "/favicon.png": { assetPath: "/edge/logset/favicon.png", contentType: "image/png" },
 };
 
-function secondsUntil(nextPublishAt: number | null, currentMs: number, maxSeconds: number): number {
-  if (nextPublishAt === null) return maxSeconds;
-  const remaining = Math.ceil((nextPublishAt - currentMs) / 1000);
-  return Math.max(1, Math.min(maxSeconds, remaining));
-}
-
 function publicJsonHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
     ...LOGSET_SECURITY_HEADERS,
@@ -121,6 +117,8 @@ function redirectToAccount(env: Bindings, url: URL, targetPath: string): Respons
   });
 }
 
+const edgeAssets = new Map<string, { body: ArrayBuffer; headers: Headers; statusText: string }>();
+
 async function serveEdgeAsset(
   env: Bindings,
   request: Request,
@@ -129,7 +127,9 @@ async function serveEdgeAsset(
   securityHeaders: Readonly<Record<string, string>>,
 ): Promise<Response> {
   const assetUrl = new URL(assetPath, request.url);
-  const assetResponse = await env.ASSETS.fetch(new Request(assetUrl.toString(), { method: request.method }));
+  const cached = edgeAssets.get(assetUrl.href);
+  if (cached) return new Response(request.method === "HEAD" ? null : cached.body, cached);
+  const assetResponse = await env.ASSETS.fetch(new Request(assetUrl, { method: "GET" }));
   const headers = new Headers(assetResponse.headers);
   for (const [name, value] of Object.entries(securityHeaders)) {
     headers.set(name, value);
@@ -142,6 +142,11 @@ async function serveEdgeAsset(
   }
   // Never store host-specific static docs in shared Workers Cache across Custom Domains.
   headers.set("Cloudflare-CDN-Cache-Control", "no-store");
+  if (assetResponse.status === 200) {
+    const asset = { body: await assetResponse.arrayBuffer(), headers, statusText: assetResponse.statusText };
+    if (edgeAssets.size < 8) edgeAssets.set(assetUrl.href, asset);
+    return new Response(request.method === "HEAD" ? null : asset.body, asset);
+  }
   return new Response(request.method === "HEAD" ? null : assetResponse.body, {
     status: assetResponse.status,
     statusText: assetResponse.statusText,
@@ -149,78 +154,68 @@ async function serveEdgeAsset(
   });
 }
 
-async function handlePublicJson(request: Request, env: Bindings, url: URL): Promise<Response> {
-  const publicId = /^\/o\/([A-Za-z0-9_-]{16})\.json$/u.exec(url.pathname)?.[1];
-  if (!publicId) {
-    return Response.json(
-      { error: { code: "NOT_FOUND", message: "更新履歴が見つかりません。" } },
-      {
-        status: 404,
-        headers: publicJsonHeaders({
-          "Cache-Control": `public, max-age=${PUBLIC_INVALID_ERROR_TTL_SECONDS}`,
-          "Cloudflare-CDN-Cache-Control": `public, max-age=${PUBLIC_INVALID_ERROR_TTL_SECONDS}`,
-        }),
-      },
-    );
-  }
-  const filter = parsePublicChangelogFilter(url);
-  if (!filter) {
-    return Response.json(
-      { error: { code: "UNSUPPORTED_QUERY", message: "このURLでは channel と platform を1つずつだけ指定できます。" } },
-      {
-        status: 422,
-        headers: publicJsonHeaders({
-          "Cache-Control": `public, max-age=${PUBLIC_INVALID_ERROR_TTL_SECONDS}`,
-          "Cloudflare-CDN-Cache-Control": `public, max-age=${PUBLIC_INVALID_ERROR_TTL_SECONDS}`,
-        }),
-      },
-    );
-  }
+function publicError(status: 404 | 422, tag?: string): Response {
+  const error = status === 404
+    ? { code: "NOT_FOUND", message: "更新履歴が見つかりません。" }
+    : { code: "UNSUPPORTED_QUERY", message: "このURLでは channel と platform を1つずつだけ指定できます。" };
+  const ttl = tag ? PUBLIC_VALID_NOT_FOUND_TTL_SECONDS : PUBLIC_INVALID_ERROR_TTL_SECONDS;
+  const headers = publicJsonHeaders({
+    "Cache-Control": `public, max-age=${ttl}`,
+    "Cloudflare-CDN-Cache-Control": `public, max-age=${ttl}`,
+  });
+  if (tag) headers["Cache-Tag"] = tag;
+  return Response.json({ error }, { status, headers });
+}
+
+const RATE_LIMIT_HEADERS = {
+  "Cache-Control": "no-store",
+  "Cloudflare-CDN-Cache-Control": "no-store",
+  "Retry-After": "60",
+};
+
+async function allowPublicRead(request: Request, env: Bindings) {
   const network = request.headers.get("CF-Connecting-IP");
   const limiter = env.LOGSET_PUBLIC_IP_LIMITER ?? env.PUBLIC_IP_LIMITER;
-  if (!network || !(await limiter.limit({ key: network })).success) {
-    return Response.json(
-      { error: { code: "RATE_LIMITED" } },
-      {
-        status: 429,
-        headers: publicJsonHeaders({
-          "Cache-Control": "no-store",
-          "Cloudflare-CDN-Cache-Control": "no-store",
-          "Retry-After": "60",
-        }),
-      },
-    );
-  }
+  return !!network && (await limiter.limit({ key: network })).success;
+}
 
-  const currentMs = now();
-  const changelog = await loadPublicChangelogFromDb(env.LOGSET_DB, publicId, currentMs, filter);
-  const tag = publicChangelogCacheTag(publicId);
-  if (!changelog) {
-    return Response.json(
-      { error: { code: "NOT_FOUND", message: "更新履歴が見つかりません。" } },
-      {
-        status: 404,
-        headers: publicJsonHeaders({
-          "Cache-Control": `public, max-age=${PUBLIC_VALID_NOT_FOUND_TTL_SECONDS}`,
-          "Cloudflare-CDN-Cache-Control": `public, max-age=${PUBLIC_VALID_NOT_FOUND_TTL_SECONDS}`,
-          "Cache-Tag": tag,
-        }),
-      },
-    );
-  }
-
-  const edgeTtl = secondsUntil(changelog.nextPublishAt, currentMs, PUBLIC_EDGE_MAX_TTL_SECONDS);
-  const headers = new Headers(publicJsonHeaders({
+function publicResponse(
+  request: Request,
+  baseHeaders: Record<string, string>,
+  body: string,
+  etag: string,
+  tag: string,
+  nextPublishAt: number | null,
+  currentMs: number,
+): Response {
+  const edgeTtl = secondsUntil(nextPublishAt, currentMs, PUBLIC_EDGE_MAX_TTL_SECONDS);
+  const headers = new Headers({
+    ...baseHeaders,
     "Cache-Control": `public, max-age=${PUBLIC_BROWSER_MAX_TTL_SECONDS}, stale-while-revalidate=3600`,
     "Cloudflare-CDN-Cache-Control": `public, max-age=${edgeTtl}`,
     "Cache-Tag": tag,
-    ETag: changelog.etag,
-  }));
-  if (request.headers.get("If-None-Match") === changelog.etag) {
-    return new Response(null, { status: 304, headers });
+    ETag: etag,
+  });
+  if (request.headers.get("If-None-Match") === etag) return new Response(null, { status: 304, headers });
+  return new Response(request.method === "HEAD" ? null : body, { headers });
+}
+
+async function handlePublicJson(request: Request, env: Bindings, url: URL): Promise<Response> {
+  const publicId = /^\/o\/([A-Za-z0-9_-]{16})\.json$/u.exec(url.pathname)?.[1];
+  if (!publicId) return publicError(404);
+  const filter = parsePublicChangelogFilter(url);
+  if (!filter) return publicError(422);
+  if (!await allowPublicRead(request, env)) {
+    return Response.json({ error: { code: "RATE_LIMITED" } }, {
+      status: 429,
+      headers: publicJsonHeaders(RATE_LIMIT_HEADERS),
+    });
   }
-  const body = JSON.stringify(changelog.value);
-  return new Response(request.method === "HEAD" ? null : body, { status: 200, headers });
+  const currentMs = now();
+  const changelog = await loadPublicChangelogFromDb(env.LOGSET_DB, publicId, currentMs, filter);
+  const tag = publicChangelogCacheTag(publicId);
+  if (!changelog) return publicError(404, tag);
+  return publicResponse(request, publicJsonHeaders(), changelog.body, changelog.etag, tag, changelog.nextPublishAt, currentMs);
 }
 
 async function handlePublicHtml(request: Request, env: Bindings, url: URL): Promise<Response> {
@@ -232,23 +227,19 @@ async function handlePublicHtml(request: Request, env: Bindings, url: URL): Prom
   if (!filter) {
     return publicHtmlNotFound(request.method, PUBLIC_INVALID_ERROR_TTL_SECONDS);
   }
-  const network = request.headers.get("CF-Connecting-IP");
-  const limiter = env.LOGSET_PUBLIC_IP_LIMITER ?? env.PUBLIC_IP_LIMITER;
-  if (!network || !(await limiter.limit({ key: network })).success) {
+  if (!await allowPublicRead(request, env)) {
     return new Response(request.method === "HEAD" ? null : "Too Many Requests", {
       status: 429,
       headers: {
         ...publicHtmlBaseHeaders(),
         "Content-Type": "text/plain; charset=UTF-8",
-        "Cache-Control": "no-store",
-        "Cloudflare-CDN-Cache-Control": "no-store",
-        "Retry-After": "60",
+        ...RATE_LIMIT_HEADERS,
       },
     });
   }
 
   const currentMs = now();
-  const changelog = await loadPublicChangelogFromDb(env.LOGSET_DB, publicId, currentMs, filter);
+  const changelog = await loadPublicPageFromDb(env.LOGSET_DB, publicId, currentMs, filter);
   const tag = publicChangelogCacheTag(publicId);
   if (!changelog) {
     return publicHtmlNotFound(request.method, PUBLIC_VALID_NOT_FOUND_TTL_SECONDS, tag);
@@ -257,9 +248,9 @@ async function handlePublicHtml(request: Request, env: Bindings, url: URL): Prom
   const normalizedFilter = normalizePublicPageFilter(
     filter,
     changelog.value.primaryLocale,
-    JSON.stringify(changelog.value.locales),
-    JSON.stringify(changelog.value.updateTypes),
-    JSON.stringify(changelog.hiddenPublicUpdateTypes),
+    changelog.value.locales,
+    changelog.value.updateTypes,
+    changelog.hiddenPublicUpdateTypes,
   );
   const html = renderPublicChangelogHtml(changelog, {
     requestedLocale: normalizedFilter.lang,
@@ -269,18 +260,7 @@ async function handlePublicHtml(request: Request, env: Bindings, url: URL): Prom
     hiddenTypes: normalizedFilter.hide,
   });
   const etag = `"${await sha256(html)}"`;
-  const edgeTtl = secondsUntil(changelog.nextPublishAt, currentMs, PUBLIC_EDGE_MAX_TTL_SECONDS);
-  const headers = new Headers({
-    ...publicHtmlBaseHeaders(),
-    "Cache-Control": `public, max-age=${PUBLIC_BROWSER_MAX_TTL_SECONDS}, stale-while-revalidate=3600`,
-    "Cloudflare-CDN-Cache-Control": `public, max-age=${edgeTtl}`,
-    "Cache-Tag": tag,
-    ETag: etag,
-  });
-  if (request.headers.get("If-None-Match") === etag) {
-    return new Response(null, { status: 304, headers });
-  }
-  return new Response(request.method === "HEAD" ? null : html, { status: 200, headers });
+  return publicResponse(request, publicHtmlBaseHeaders(), html, etag, tag, changelog.nextPublishAt, currentMs);
 }
 
 export async function handleLogsetEdgeRequest(request: Request, env: Bindings): Promise<Response> {

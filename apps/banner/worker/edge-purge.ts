@@ -2,7 +2,7 @@ import { now } from "@service-arito/banner-core/worker";
 
 export const UNIFIED_PURGE_SLOT_MS = 60_000;
 const UNIFIED_PURGE_MAX_TAGS = 100;
-const UNIFIED_PURGE_STALE_MS = 10 * 60 * 1000;
+const UNIFIED_PURGE_STALE_MS = 30 * 60 * 1000;
 
 type QueuedPurgeRow = { tag: string; requested_at: number };
 

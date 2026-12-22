@@ -4,10 +4,10 @@ import { versionedMediaUrl } from "../../shared/media";
 import { ACCOUNT_ORIGIN } from "../../shared/services";
 import type { AccountToolActor } from "./account-tools";
 import { ApiError } from "./http";
-import { permissionsForUser, type Permission } from "./permissions";
+import { permissionsForRole, type Permission } from "./permissions";
 import { circleServiceAccess, integrationServicePermissions, loadAuthorizationRows, type WorkAuthorizationRow as WorkRow } from "./service-access";
 import { workLanguagesFromRow } from "./work-languages";
-import type { Bindings } from "../types";
+import type { Bindings, CircleRole } from "../types";
 
 export const HUB_SERVICE_IDS = ["li1", "banner", "logset", "clip"] as const;
 export type HubServiceId = (typeof HUB_SERVICE_IDS)[number];
@@ -103,17 +103,10 @@ async function userAuthorization(
     throw new ApiError(422, "INVALID_CIRCLE_SELECTION", "許可するサークルを確認してください。");
   }
   const allowedVocabulary = scopeFilteredServicePermissions(serviceId, scopes, permissionVocabulary);
-  const entitlementFilter = filterSql(circleIds, "circle_id");
-  const [{ account, permissionRows, workRows }, enabledCircles] = await Promise.all([
-    loadAuthorizationRows(db, userId, null, circleIds),
-    db.prepare(
-      `SELECT circle_id FROM circle_entitlements WHERE external_integrations_enabled = 1${entitlementFilter.sql}`,
-    ).bind(...entitlementFilter.values).all<{ circle_id: string }>(),
-  ]);
-  const enabledCircleIds = new Set(enabledCircles.results.map((row) => row.circle_id));
+  const { account, permissionRows, workRows } = await loadAuthorizationRows(db, userId, null, circleIds, "all", true);
   const circles = new Map(
     [...circleServiceAccess(permissionRows, allowedVocabulary)]
-      .filter(([id, circle]) => enabledCircleIds.has(id) && (serviceId !== "banner" || circle.canViewWorks))
+      .filter(([, circle]) => serviceId !== "banner" || circle.canViewWorks)
       .map(([id, circle]) => [id, { ...circle, works: [] as HubCircle["works"] }]),
   );
   for (const work of workRows) {
@@ -150,38 +143,53 @@ async function integrationAuthorization(
   }
   const circleFilter = filterSql(circleIds, "c.id");
   const workFilter = filterSql(circleIds, "circle_id");
-  const [integration, circleRows, workRows] = await Promise.all([
+  const [integrations, circlesResult, worksResult, memberships] = await env.DB.batch([
     env.DB.prepare("SELECT name FROM circle_integrations WHERE id = ? AND status = 'active'")
-      .bind(actor.integrationId).first<{ name: string }>(),
+      .bind(actor.integrationId),
     env.DB.prepare(
       `SELECT c.id, c.name
        FROM circles c
        JOIN circle_entitlements ce ON ce.circle_id = c.id AND ce.external_integrations_enabled = 1
        WHERE c.status = 'active'${circleFilter.sql}
        ORDER BY c.name COLLATE NOCASE`,
-    ).bind(...circleFilter.values).all<{ id: string; name: string }>(),
+    ).bind(...circleFilter.values),
     env.DB.prepare(
       `SELECT id, circle_id, name, primary_locale, enabled_locales_json
        FROM works WHERE status = 'active'${workFilter.sql}
        ORDER BY name COLLATE NOCASE`,
-    ).bind(...workFilter.values).all<WorkRow>(),
+    ).bind(...workFilter.values),
+    ...(actor.requireUserPermissions && actor.userId ? [
+      env.DB.prepare(`SELECT DISTINCT m.circle_id, m.role, pgp.permission
+        FROM circle_members m
+        JOIN users u ON u.id = m.user_id AND u.status = 'active'
+        LEFT JOIN member_permission_groups mpg ON mpg.circle_id = m.circle_id AND mpg.user_id = m.user_id
+        LEFT JOIN permission_group_permissions pgp ON pgp.group_id = mpg.group_id
+        WHERE m.user_id = ? AND m.circle_id IN (SELECT value FROM json_each(?))`)
+        .bind(actor.userId, JSON.stringify(circleIds)),
+    ] : []),
   ]);
+  const integration = (integrations!.results as { name: string }[])[0];
+  const circleRows = circlesResult!.results as { id: string; name: string }[];
+  const workRows = worksResult!.results as WorkRow[];
+  const memberRows = memberships?.results as { circle_id: string; role: CircleRole; permission: Permission | null }[] | undefined;
   if (!integration) throw new ApiError(403, "INTEGRATION_UNAVAILABLE", "外部連携を利用できません。");
 
   const servicePermissions = permissionVocabulary;
   const circles: HubCircle[] = [];
-  for (const row of circleRows.results) {
+  for (const row of circleRows) {
     let permissions = integrationServicePermissions(servicePermissions.filter((permission) => actor.allowedPermissions.has(permission)), actor.allowedWorkIds);
     let canViewWorks = actor.allowedPermissions.has("work.view");
     if (actor.requireUserPermissions) {
       if (!actor.userId) throw new ApiError(403, "INTEGRATION_USER_REQUIRED", "利用者を確認できませんでした。");
-      const user = await permissionsForUser(env.DB, actor.userId, row.id);
-      permissions = permissions.filter((permission) => user.permissions.has(permission));
-      canViewWorks = canViewWorks && user.permissions.has("work.view");
+      const groups = memberRows?.filter(member => member.circle_id === row.id);
+      if (!groups?.[0]) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
+      const userPermissions = permissionsForRole(groups[0].role, groups.flatMap(group => group.permission ?? []));
+      permissions = permissions.filter((permission) => userPermissions.has(permission));
+      canViewWorks = canViewWorks && userPermissions.has("work.view");
     }
     if (serviceId === "banner" && !canViewWorks) continue;
     const works = canViewWorks
-      ? workRows.results
+      ? workRows
         .filter((work) => work.circle_id === row.id)
         .filter((work) => actor.allowedWorkIds === null || actor.allowedWorkIds.includes(work.id))
         .map((work) => ({
