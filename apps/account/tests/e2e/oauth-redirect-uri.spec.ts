@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { createOAuthAuthorization } from '../../worker/core/oauth';
 import { expect, test } from '@playwright/test';
 import { CompactSign, exportJWK, generateKeyPair } from 'jose';
 import { managedIntegrationSchema } from '../../worker/core/circle-integrations';
@@ -79,4 +81,24 @@ test('EVP checks only the first five candidates after kid selection', async () =
   expect(await verifyCompactSignature(data, signature, alg, [wrong, ...five])).toBe(false);
   expect(await verifyCompactSignature(data, signature, alg, [wrong, ...five], 'issuer')).toBe(false);
   expect(await verifyCompactSignature(data, signature, alg, [{ ...wrong, kid: 'other' }, ...five], 'issuer')).toBe(true);
+});
+
+test('Discord authorization binds the code to the verifier', async () => {
+  const env = {
+    APP_ORIGIN: 'https://example.com', DISCORD_CLIENT_ID: 'client', DISCORD_CLIENT_SECRET: 'test',
+  };
+  const { url, codeVerifier } = await createOAuthAuthorization(env as Parameters<typeof createOAuthAuthorization>[0], 'discord');
+  expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+  expect(url.searchParams.get('code_challenge')).toBe(createHash('sha256').update(codeVerifier).digest('base64url'));
+});
+
+test('registration explains permitted redirect schemes', async ({ request }) => {
+  const response = await request.post('/oauth/register', {
+    data: { client_name: 'Redirect test', redirect_uris: ['ftp://example.com/cb'], token_endpoint_auth_method: 'none' },
+  });
+  expect(response.status()).toBe(400);
+  expect(await response.json()).toMatchObject({
+    error: 'invalid_client_metadata',
+    error_description: 'redirect_uri must be an HTTPS URL, a loopback HTTP URL (localhost, 127.0.0.1, [::1]), or an allowed native app custom scheme without userinfo or fragments.',
+  });
 });

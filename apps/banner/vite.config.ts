@@ -4,5 +4,5 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   plugins: [cloudflare(existsSync("wrangler.jsonc") ? {} : { configPath: "./wrangler.example.jsonc" })],
-  build: { sourcemap: true },
+  build: { sourcemap: "hidden" },
 });

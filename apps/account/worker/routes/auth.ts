@@ -428,9 +428,9 @@ auth.post("/registration/verify", async (c) => {
   const signupSession = randomToken(32);
   const verified = await c.env.DB.prepare(
     `UPDATE signup_requests
-     SET email_verified_at = ?, signup_session_hash = ?, verification_token_hash = NULL
+     SET email_verified_at = ?, signup_session_hash = ?, expires_at = ?, verification_token_hash = NULL
      WHERE id = ? AND verification_token_hash = ? RETURNING email, return_to`,
-  ).bind(current, await sha256(signupSession), signup.id, tokenHash).first<{ email: string; return_to: string | null }>();
+  ).bind(current, await sha256(signupSession), expiresIn(30), signup.id, tokenHash).first<{ email: string; return_to: string | null }>();
   if (!verified) throw new ApiError(410, "VERIFICATION_LINK_EXPIRED", "確認リンクが無効か、期限切れです。もう一度メールアドレスを入力してください。");
   try {
     await assertEmailNotRegistered(c.env.DB, verified.email);
@@ -1290,7 +1290,7 @@ auth.post("/email-change/restore", async (c) => {
 });
 
 export const logoutRequestSchema = z.object({
-  scope: z.enum(["local", "all"]),
+  scope: z.literal("all"),
 }).strict();
 
 auth.post("/logout", async (c) => {

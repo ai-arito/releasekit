@@ -39,10 +39,13 @@ app.use("*", async (c, next) => {
 });
 
 const appSecureHeaders = secureHeaders({
+  xFrameOptions: "DENY",
   strictTransportSecurity: "max-age=63072000; includeSubDomains; preload",
   crossOriginResourcePolicy: false,
   contentSecurityPolicy: {
     defaultSrc: ["'self'"],
+    baseUri: ["'none'"],
+    formAction: ["'self'"],
     // GA4 はGoogle シグナルが有効なプロパティでは www.google.com/g/collect にも送る。
     connectSrc: ["'self'", "https://logset.releasekit.example.com", "https://clip.releasekit.example.com", "https://*.google-analytics.com", "https://*.analytics.google.com", "https://www.googletagmanager.com", "https://www.google.com"],
     fontSrc: ["'self'"],

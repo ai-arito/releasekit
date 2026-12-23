@@ -33,7 +33,7 @@ const providerMetadata: Record<OAuthProvider, {
     authorizationEndpoint: "https://discord.com/oauth2/authorize",
     tokenEndpoint: "https://discord.com/api/v10/oauth2/token",
     scopes: ["identify", "email"],
-    usesPkce: false,
+    usesPkce: true,
   },
   github: {
     authorizationEndpoint: "https://github.com/login/oauth/authorize",

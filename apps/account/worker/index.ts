@@ -306,7 +306,7 @@ const oauthProviderOptions = {
     if (Array.isArray(redirects) && redirects.some(uri => typeof uri !== "string" || !isAllowedOAuthRedirectUri(uri))) {
       return {
         code: "invalid_client_metadata",
-        description: "Plaintext HTTP redirect_uri is only allowed for loopback hosts (localhost, 127.0.0.1, [::1]).",
+        description: "redirect_uri must be an HTTPS URL, a loopback HTTP URL (localhost, 127.0.0.1, [::1]), or an allowed native app custom scheme without userinfo or fragments.",
         status: 400,
       };
     }
@@ -374,6 +374,8 @@ function contentSecurityPolicy(env: Bindings, reporting: boolean) {
     "default-src 'self'",
     `connect-src 'self' https://cloudflareinsights.com ${services.join(" ")} https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com`,
     "font-src 'self'",
+    "base-uri 'none'",
+    "form-action 'self'",
     "frame-ancestors 'none'",
     "img-src 'self' data: blob: https://*.google-analytics.com https://www.googletagmanager.com",
     "media-src 'self' blob:",
@@ -427,6 +429,11 @@ export function applySecurityHeaders(
   requestUrl?: URL,
 ): Response {
   const secured = new Response(response.body, response);
+  const allowedOrigin = secured.headers.get("Access-Control-Allow-Origin");
+  const vary = secured.headers.get("Vary");
+  if (allowedOrigin && allowedOrigin !== "*" && !vary?.split(",").some((field) => field.trim().toLowerCase() === "origin")) {
+    secured.headers.append("Vary", "Origin");
+  }
   const allowCspReporting = Boolean(cspReportEndpoint) && !shouldSuppressCspReporting(requestUrl);
   secured.headers.set(
     "Content-Security-Policy",
@@ -527,6 +534,7 @@ async function boundedProviderRequest(
 
 function isOAuthMetadataPath(pathname: string): boolean {
   return pathname === "/.well-known/oauth-authorization-server"
+    || pathname === "/.well-known/oauth-protected-resource"
     || pathname === "/.well-known/oauth-protected-resource/mcp";
 }
 

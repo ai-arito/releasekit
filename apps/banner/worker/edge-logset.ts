@@ -22,6 +22,8 @@ const PUBLIC_INVALID_ERROR_TTL_SECONDS = 300;
 const LOGSET_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Content-Security-Policy": [
     "default-src 'self'",
+    "base-uri 'none'",
+    "form-action 'self'",
     "connect-src 'self' https://clip.releasekit.example.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com",
     "font-src 'self'",
     "frame-ancestors 'none'",
@@ -325,7 +327,7 @@ const BANNER_STATIC_DOCS: Readonly<Record<string, { assetPath: string; contentTy
 
 const BANNER_STATIC_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
-  "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'",
+  "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'self'; connect-src 'self' https://logset.releasekit.example.com https://clip.releasekit.example.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://www.google.com; font-src 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https://releasekit.app https://*.google-analytics.com https://www.googletagmanager.com; media-src 'self' blob:; object-src 'none'; script-src 'self' https://www.googletagmanager.com; style-src 'self'; worker-src 'self' blob:",
   "Cross-Origin-Opener-Policy": "same-origin",
   "Cross-Origin-Resource-Policy": "same-origin",
   "Origin-Agent-Cluster": "?1",
@@ -333,7 +335,7 @@ const BANNER_STATIC_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   "X-Content-Type-Options": "nosniff",
   "X-DNS-Prefetch-Control": "off",
   "X-Download-Options": "noopen",
-  "X-Frame-Options": "SAMEORIGIN",
+  "X-Frame-Options": "DENY",
   "X-Permitted-Cross-Domain-Policies": "none",
   "X-XSS-Protection": "0",
 };

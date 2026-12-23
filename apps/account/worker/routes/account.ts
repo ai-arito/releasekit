@@ -115,10 +115,13 @@ type SavedContextRow = {
   active_work: string | null;
 };
 
+const PASSKEY_BOOTSTRAP_WINDOW_MS = 10 * 60_000;
+
 async function loadAccountSnapshot(c: import("hono").Context<AppEnv>, bootstrap = false) {
   const user = c.get("user");
   const session = c.get("session");
   const db = c.env.DB;
+  const current = now();
   const window = emailCodeWindow(db, session);
   const check = session.authentication_method === "passkey" ? passkeyReviewStatement(db, session) : window?.reverted;
   const statements = [
@@ -135,7 +138,7 @@ async function loadAccountSnapshot(c: import("hono").Context<AppEnv>, bootstrap 
               last_used_at, expires_at, revoked_at, authentication_method
        FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
        ORDER BY last_used_at DESC`,
-    ).bind(user.id, now()),
+    ).bind(user.id, current),
     c.env.DB.prepare(
       `SELECT c.id, c.name, c.icon_key, m.role, m.joined_at, c.created_at, c.updated_at,
               CASE WHEN m.role IN ('owner', 'admin') OR EXISTS (
@@ -195,6 +198,7 @@ async function loadAccountSnapshot(c: import("hono").Context<AppEnv>, bootstrap 
       createdAt: identity.created_at,
       lastUsedAt: identity.last_used_at,
     })),
+    passkeyBootstrapRequiresReauth: passkeys.results.length === 0 && session.created_at < current - PASSKEY_BOOTSTRAP_WINDOW_MS,
     passkeys: passkeys.results.map((passkey) => ({
       id: passkey.credential_id,
       name: passkey.name,
@@ -652,7 +656,7 @@ account.post("/me/passkeys/bootstrap/options", async (c) => {
   if (await passkeyCount(c) !== 0) {
     throw new ApiError(409, "PASSKEY_ALREADY_REGISTERED", "追加のパスキーは本人確認後に登録してください。");
   }
-  if (c.get("session").created_at < now() - 10 * 60_000) {
+  if (c.get("session").created_at < now() - PASSKEY_BOOTSTRAP_WINDOW_MS) {
     throw new ApiError(401, "RECENT_LOGIN_REQUIRED", "もう一度ログインしてからパスキーを登録してください。");
   }
   return jsonData(c, await createPasskeyRegistrationOptions(c, null));

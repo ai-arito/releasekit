@@ -421,7 +421,7 @@ test("Wave 2 Integration & UI (Miniflare + Playwright): P0-2 feedback, P1-5 cust
         body: JSON.stringify({
           authorization: {
             account: { id: USER_ID, email: "creator@example.com", displayName: "Wave2 Creator", avatarUrl: null, theme: "dark", developerMode: true },
-            circles: [{ id: CIRCLE_ID, name: "テストサークル", role: "owner", permissions: ["clip.view", "clip.manage"], works: [{ id: PROJECT_ID, name: "os-kotone" }, { id: PROJECT_B_ID, name: "other-game" }] }],
+            circles: [{ id: CIRCLE_ID, name: "テストサークル", role: "owner", permissions: ["clip.view", "clip.raw.view", "clip.manage"], works: [{ id: PROJECT_ID, name: "os-kotone" }, { id: PROJECT_B_ID, name: "other-game" }] }],
           },
           name,
           input,

@@ -51,6 +51,22 @@ test('HTML policy permits Cloudflare Web Analytics', async ({ request }) => {
   expect(response.ok()).toBeTruthy();
   expect(response.headers()['content-type']).toContain('text/html');
   const directives = response.headers()['content-security-policy']?.split(';').map(value => value.trim().split(/\s+/));
+  expect(directives).toContainEqual(['base-uri', "'none'"]);
+  expect(directives).toContainEqual(['form-action', "'self'"]);
   expect(directives?.find(([name]) => name === 'script-src')).toContain('https://static.cloudflareinsights.com');
   expect(directives?.find(([name]) => name === 'connect-src')).toContain('https://cloudflareinsights.com');
+});
+
+test('MCP preflight varies by origin while public metadata is shared', async ({ request }) => {
+  const headers = { Origin: 'https://example.com' };
+  const preflight = await request.fetch('/mcp', { method: 'OPTIONS', headers });
+  expect(preflight.ok()).toBeTruthy();
+  expect(preflight.headers()['access-control-allow-origin']).toBe(headers.Origin);
+  expect((preflight.headers().vary ?? '').toLowerCase().split(',').map(v => v.trim()).filter(v => v === 'origin')).toHaveLength(1);
+  for (const path of ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp']) {
+    const response = await request.get(path, { headers });
+    expect(response.ok()).toBeTruthy();
+    expect(response.headers()['access-control-allow-origin']).toBe('*');
+    expect(response.headers().vary ?? '').not.toMatch(/\borigin\b/i);
+  }
 });

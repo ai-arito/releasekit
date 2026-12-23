@@ -107,6 +107,20 @@ function createEdge() {
   }));
 }
 
+test("Logset health response restricts base URLs and form submissions", async () => {
+  const mf = createEdge();
+  try {
+    const response = await mf.dispatchFetch("https://logset.releasekit.example.com/api/health");
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("Content-Type"), /^application\/json/);
+    const directives = response.headers.get("Content-Security-Policy").split(/;\s*/);
+    assert.ok(directives.includes("base-uri 'none'"));
+    assert.ok(directives.includes("form-action 'self'"));
+  } finally {
+    await mf.dispose();
+  }
+});
+
 test("Public changelog excludes hidden update types and does not leak future publish times in browser Cache-Control", async () => {
   const mf = createEdge();
   try {

@@ -582,7 +582,7 @@ test("Wave 3 Integration (Miniflare): Bug A, Bug B, facets, search, deletions, 1
           id: CIRCLE_ID,
           name: "テストサークル",
           role: "owner",
-          permissions: ["clip.view", "clip.manage"],
+          permissions: ["clip.view", "clip.raw.view", "clip.manage"],
           works: [
             { id: PROJECT_ID, name: "os-kotone" },
             { id: PROJECT_B_ID, name: "delete-target" },
@@ -1365,6 +1365,15 @@ test("Wave 3 Rotation & Idempotency (Miniflare): old releases evicted before rel
   } finally {
     await mf?.dispose();
   }
+});
+
+test("Clip static assets restrict base URLs and form submissions", async () => {
+  const headers = await readFile(resolve(repo, "public/_headers"), "utf8");
+  const policy = headers.match(/^ +Content-Security-Policy: (.+)$/m);
+  assert.ok(policy);
+  const directives = policy[1].split(/;\s*/);
+  assert.ok(directives.includes("base-uri 'none'"));
+  assert.ok(directives.includes("form-action 'self'"));
 });
 
 test("Weekly Security Integration (Miniflare): workScoped, store/bomb limits, pre-decompress limiter, revocable clip_sym_, Account session revocation", { timeout: 180000 }, async () => {

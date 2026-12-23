@@ -1,11 +1,12 @@
 import { defaultHomePath, explicitOverviewReturnPath } from "../../../shared/account-types";
+import { parseAuthReturnPath } from "../../../shared/auth-return-path";
 import { trackFunnelEvent } from "../../lib/analytics";
 import { Heading } from '@astryxdesign/core/Heading';
 import { Input } from '@service-arito/ui';
 import { Fingerprint } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { useSearchParams } from "react-router-dom";
-import { Button, LoadingScreen, Notice } from "../../components/ui";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { ActionLink, Button, LoadingScreen, Notice } from "../../components/ui";
 import { AuthErrorState, AuthLayout, AuthMark } from "../../components/auth-layout";
 import { useToast } from "../../context/toast-context";
 import { api, ApiClientError, errorMessage, jsonBody } from "../../lib/api";
@@ -17,6 +18,7 @@ type RegisterMode =
   | { status: "checking" }
   | { status: "signup" }
   | { status: "account"; account: AccountSnapshot }
+  | { status: "reauth" | "expired"; message: string }
   | { status: "error"; message: string };
 
 export function PasskeyRegisterPage() {
@@ -29,13 +31,19 @@ export function PasskeyRegisterPage() {
   const displayNameRef = useRef<HTMLInputElement>(null);
   const continueTo = useContinueTo();
   const [search] = useSearchParams();
+  const navigate = useNavigate();
+  const parsedNext = parseAuthReturnPath(search.get("next") ?? "");
+  const next = parsedNext && explicitOverviewReturnPath(parsedNext);
+  const loginPath = next ? "/login?next=" + encodeURIComponent(next) : "/login";
   const { showToast } = useToast();
 
   useEffect(() => {
     const controller = new AbortController();
     setMode({ status: "checking" });
     void api<AccountSnapshot>("/account/me", { signal: controller.signal })
-      .then((account) => setMode({ status: "account", account }))
+      .then((account) => setMode(account.passkeyBootstrapRequiresReauth
+        ? { status: "reauth", message: "ログインから時間が経ったため、もう一度ログインしてからパスキーを登録してください。" }
+        : { status: "account", account }))
       .catch((caught: unknown) => {
         if (controller.signal.aborted) return;
         if (caught instanceof ApiClientError && caught.status === 401) {
@@ -56,6 +64,19 @@ export function PasskeyRegisterPage() {
     return credential.toJSON();
   }
 
+  async function logout(destination: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await api("/auth/logout", { method: "POST", ...jsonBody({ scope: "all" }) });
+      navigate(destination, { replace: true });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function register(event: FormEvent) {
     event.preventDefault();
     if (mode.status === "signup" && displayName.trim() === "") {
@@ -67,7 +88,7 @@ export function PasskeyRegisterPage() {
     setBusy(true); setError(null);
     try {
       if (mode.status === "account") {
-        const nextPath = search.has("next") ? explicitOverviewReturnPath(authReturnPath(search.get("next"))) : defaultHomePath(mode.account.user.defaultHomeService);
+        const nextPath = next ?? defaultHomePath(mode.account.user.defaultHomeService);
         if (mode.account.passkeys.length > 0) {
           continueTo(nextPath);
           return;
@@ -92,6 +113,17 @@ export function PasskeyRegisterPage() {
       showToast("パスキーを登録しました。");
       continueTo(authReturnPath(result.redirectTo));
     } catch (caught) {
+      if (caught instanceof ApiClientError) {
+        if (mode.status === "account" && caught.status === 401 &&
+          ["RECENT_LOGIN_REQUIRED", "AUTHENTICATION_REQUIRED", "ACCOUNT_INACTIVE"].includes(caught.code)) {
+          setMode({ status: "reauth", message: caught.message });
+          return;
+        }
+        if (mode.status === "signup" && ["SIGNUP_SESSION_EXPIRED", "SIGNUP_SESSION_REQUIRED"].includes(caught.code)) {
+          setMode({ status: "expired", message: caught.message });
+          return;
+        }
+      }
       setError(passkeyErrorMessage(caught));
     } finally {
       setBusy(false);
@@ -107,6 +139,23 @@ export function PasskeyRegisterPage() {
     );
   }
 
+  if (mode.status === "reauth" || mode.status === "expired") {
+    return (
+      <AuthLayout>
+        <div className="auth-form">
+          <AuthMark><Fingerprint size={26} /></AuthMark>
+          <Heading level={1}>パスキーを登録</Heading>
+          <Notice announce tone="danger">{error ?? mode.message}</Notice>
+          {mode.status === "reauth" ? (
+            <Button size="lg" block busy={busy} onClick={() => void logout(loginPath)}>もう一度ログイン</Button>
+          ) : (
+            <ActionLink size="lg" block to="/register">登録をやり直す</ActionLink>
+          )}
+        </div>
+      </AuthLayout>
+    );
+  }
+
   if (mode.status === "account") {
     return (
       <AuthLayout>
@@ -116,6 +165,7 @@ export function PasskeyRegisterPage() {
           <p className="auth-text">この端末の PIN・顔認証・指紋などで安全にログインできます。</p>
           {error && <Notice announce tone="danger">{error}</Notice>}
           <Button type="submit" size="lg" block busy={busy}>{!busy && <Fingerprint size={18} aria-hidden="true" />}この端末で作成</Button>
+          <Button type="button" variant="ghost" size="lg" block disabled={busy} onClick={() => void logout("/login")}>ログアウト</Button>
         </form>
       </AuthLayout>
     );

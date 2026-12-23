@@ -122,17 +122,15 @@ type PublishedLink = {
 export async function publicRedirect(request: Request, env: Bindings): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "OPTIONS") {
-    const requestedHeaders = request.headers.get("Access-Control-Request-Headers")?.trim();
     return new Response(null, {
       status: 204,
       headers: {
         ...securityHeaders,
         ...noStore,
         "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-        ...(requestedHeaders ? { "Access-Control-Allow-Headers": requestedHeaders } : {}),
+        "Access-Control-Allow-Headers": "Accept, Content-Type",
         "Access-Control-Max-Age": "86400",
         Allow: "GET, HEAD, OPTIONS",
-        Vary: "Access-Control-Request-Headers",
       },
     });
   }

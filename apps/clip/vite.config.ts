@@ -6,6 +6,6 @@ export default defineConfig({
   plugins: [cloudflare(existsSync("wrangler.jsonc") ? {} : { configPath: "./wrangler.example.jsonc" })],
   build: {
     assetsDir: "app-assets",
-    sourcemap: true,
+    sourcemap: "hidden",
   },
 });

@@ -46,7 +46,7 @@ test('default home persists and respects explicit destinations and overview navi
   await expect(overview).toBeVisible();
 
   const logout = await page.request.post('/api/v1/auth/logout', {
-    headers: { Origin: new URL(page.url()).origin }, data: { scope: 'local' },
+    headers: { Origin: new URL(page.url()).origin }, data: { scope: 'all' },
   });
   expect(logout.ok()).toBeTruthy();
   await page.goto('/app');

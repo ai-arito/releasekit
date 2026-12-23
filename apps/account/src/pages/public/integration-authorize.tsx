@@ -24,6 +24,16 @@ type ManagedAuthorizationPreview = {
   previouslyAuthorized: boolean;
 };
 
+function httpUrl(value: string | null): string | null {
+  if (!value || !/^https?:\/\//iu.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function submitAuthorizationDecision(
   authorizationQuery: string,
   approved: boolean,
@@ -91,6 +101,8 @@ export function IntegrationAuthorizePage() {
   if (error && !request) return <AuthErrorState title="続けられませんでした" message={error}><ActionLink variant={"secondary"} size={"lg"} block={true} to="/">トップへ戻る</ActionLink></AuthErrorState>;
   if (!request) return <LoadingScreen label="連携内容を確認しています" />;
 
+  const privacyPolicyUrl = httpUrl(request.privacyPolicyUrl);
+  const termsOfServiceUrl = httpUrl(request.termsOfServiceUrl);
   return (
     <AuthLayout>
       <div className="auth-head">
@@ -109,9 +121,9 @@ export function IntegrationAuthorizePage() {
           : request.works.map((work) => <li key={work.id} className="tag"><Cube size={14} aria-hidden="true" />{work.name}</li>)}
         {request.memberOnly && <li className="tag"><UsersThree size={14} aria-hidden="true" />メンバーとして利用</li>}
       </ul>
-      {(request.privacyPolicyUrl || request.termsOfServiceUrl) && <nav className="outside__links auth-links" aria-label="連携先の規約">
-        {request.privacyPolicyUrl && <a className="link" href={request.privacyPolicyUrl} target="_blank" rel="noopener noreferrer">プライバシーポリシー</a>}
-        {request.termsOfServiceUrl && <a className="link" href={request.termsOfServiceUrl} target="_blank" rel="noopener noreferrer">利用規約</a>}
+      {(privacyPolicyUrl || termsOfServiceUrl) && <nav className="outside__links auth-links" aria-label="連携先の規約">
+        {privacyPolicyUrl && <a className="link" href={privacyPolicyUrl} target="_blank" rel="noopener noreferrer">プライバシーポリシー</a>}
+        {termsOfServiceUrl && <a className="link" href={termsOfServiceUrl} target="_blank" rel="noopener noreferrer">利用規約</a>}
       </nav>}
       <div className="grid-2 auth-actions">
         <Button variant="secondary" size="lg" busy={busy} onClick={() => void finish(false)}>許可しない</Button>

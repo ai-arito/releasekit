@@ -1186,7 +1186,7 @@ async function createInProcessAccountMiniflare(stateDir: string) {
   return { mf, accountDb, bannerDb, li1Db, logsetDb, clipDb };
 }
 
-test('local logout rejects replay of the original session cookie', () =>
+test('account logout preserves the session on invalid input and rejects cookie replay after successful logout', () =>
   withAccountWorker('logout-state', async ({ mf, accountDb }) => {
     const now = Date.now();
     const user = randomUUID();
@@ -1198,9 +1198,21 @@ test('local logout rejects replay of the original session cookie', () =>
     const headers = { Origin: origin, Cookie: '__Host-account_session=' + token, 'Content-Type': 'application/json' };
     const me = () => mf.dispatchFetch(origin + '/api/v1/account/me', { headers });
     expect((await me()).status).toBe(200);
-    expect((await mf.dispatchFetch(origin + '/api/v1/auth/logout', {
-      method: 'POST', headers, body: JSON.stringify({ scope: 'local' }),
-    })).status).toBe(200);
+    const logout = (body: string) => mf.dispatchFetch(origin + '/api/v1/auth/logout', {
+      method: 'POST', headers, body,
+    });
+    for (const body of ['', '{}', '{"scope":"local"}', '{"scope":"all","extra":true}']) {
+      const rejected = await logout(body);
+      expect(rejected.status, body).toBe(body === '' ? 400 : 422);
+      expect(await rejected.json()).toMatchObject({
+        error: { code: body === '' ? 'INVALID_JSON' : 'VALIDATION_ERROR' },
+      });
+      expect(rejected.headers.has('Set-Cookie')).toBe(false);
+      expect((await me()).status).toBe(200);
+    }
+    const accepted = await logout(JSON.stringify({ scope: 'all' }));
+    expect(accepted.status).toBe(200);
+    expect(accepted.headers.get('Set-Cookie')).toContain('__Host-account_session=');
     expect((await me()).status).toBe(401);
   }));
 

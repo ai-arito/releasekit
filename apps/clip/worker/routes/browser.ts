@@ -29,8 +29,12 @@ import type { AppEnv, Bindings } from "../types";
 export const domainBrowser = new Hono<AppEnv>();
 
 const securityHeaders = secureHeaders({
+  xFrameOptions: "DENY",
+  strictTransportSecurity: "max-age=63072000; includeSubDomains; preload",
   contentSecurityPolicy: {
     defaultSrc: ["'self'"],
+    baseUri: ["'none'"],
+    formAction: ["'self'"],
     connectSrc: [
       "'self'",
       "https://logset.releasekit.example.com",

@@ -33,7 +33,24 @@ test('account integrated /app/links supports SPA navigation, link CRUD, CSV expo
   await expect(row).toContainText('example.com/e2e-li1-target');
   const inspector = page.locator('.link-inspector');
   await expect(inspector).toBeVisible();
-  await expect(inspector.locator('.qr-code__image svg')).toBeVisible();
+  const qr = inspector.locator('img.qr-code__image');
+  await expect(qr).toBeVisible();
+  await expect(qr).toHaveAccessibleName(/ の QR コード$/);
+  await expect(qr).toHaveAttribute('src', /^blob:/);
+  const size = await qr.evaluate(async (image: HTMLImageElement) => {
+    await image.decode();
+    return { width: image.clientWidth, height: image.clientHeight };
+  });
+  expect(size.width).toBeGreaterThan(0);
+  expect(size.width).toBeLessThanOrEqual(240);
+  expect(size.height).toBe(size.width);
+  for (const extension of ['svg', 'png']) {
+    const download = page.waitForEvent('download');
+    await inspector.getByRole('button', { name: new RegExp('^' + extension, 'i') }).click();
+    const file = await download;
+    expect(file.suggestedFilename()).toMatch(new RegExp('[.]' + extension + '$'));
+    expect(await file.failure()).toBeNull();
+  }
 
   // Switch inspector to inline Edit tab and update destination URL without a modal
   await inspector.getByRole('radio', { name: '編集', exact: true }).click();

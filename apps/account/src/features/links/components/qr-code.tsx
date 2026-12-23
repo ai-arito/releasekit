@@ -16,24 +16,29 @@ function save(href: string, filename: string) {
 }
 
 export function QrCodePanel({ link }: { link: ManagedLink }) {
-  const [svg, setSvg] = useState<string | null>(null);
+  const [svgUrl, setSvgUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
-    setSvg(null);
+    let url: string | undefined;
+    setSvgUrl(null);
     setError(null);
     QRCode.toString(link.fixedUrl, { ...QR_OPTIONS, type: "svg" })
-      .then((value) => { if (alive) setSvg(value); })
+      .then((svg) => {
+        if (!alive) return;
+        url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+        setSvgUrl(url);
+      })
       .catch(() => { if (alive) setError("QR コードを作成できませんでした。"); });
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+      if (url) URL.revokeObjectURL(url);
+    };
   }, [link.fixedUrl]);
 
   const filename = `li1-${link.code}`;
   function downloadSvg() {
-    if (!svg) return;
-    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
-    save(url, `${filename}.svg`);
-    URL.revokeObjectURL(url);
+    if (svgUrl) save(svgUrl, `${filename}.svg`);
   }
   async function downloadPng() {
     setError(null);
@@ -47,19 +52,16 @@ export function QrCodePanel({ link }: { link: ManagedLink }) {
   return (
     <div className="qr-panel">
       <figure className="qr-code">
-        <div
-          className="qr-code__image"
-          role="img"
-          aria-label={`${link.fixedUrl} の QR コード`}
-          dangerouslySetInnerHTML={svg ? { __html: svg } : undefined}
-        />
+        {svgUrl
+          ? <img className="qr-code__image" src={svgUrl} alt={`${link.fixedUrl} の QR コード`} />
+          : <div className="qr-code__image" />}
         <figcaption>{link.fixedUrl.replace(/^https?:\/\//u, "")}</figcaption>
       </figure>
       <div className="qr-panel__actions">
-        <Button variant="secondary" size="sm" disabled={!svg} onClick={downloadSvg}>
+        <Button variant="secondary" size="sm" disabled={!svgUrl} onClick={downloadSvg}>
           <DownloadSimple size={16} aria-hidden="true" />SVG
         </Button>
-        <Button size="sm" disabled={!svg} onClick={() => void downloadPng()}>
+        <Button size="sm" disabled={!svgUrl} onClick={() => void downloadPng()}>
           <DownloadSimple size={16} aria-hidden="true" />PNG（{PNG_WIDTH}px）
         </Button>
       </div>

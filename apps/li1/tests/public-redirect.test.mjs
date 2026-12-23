@@ -11,7 +11,7 @@ test("link destinations reject local hosts and allow public addresses", () => {
   checkDestinations(url => normalizeDestinationUrl(url, origins));
 });
 
-test("redirects honor schedule boundaries without cron and preserve manual edits", async () => {
+test("redirects honor schedule boundaries without cron and preserve manual edits", async (t) => {
   const root = resolve(import.meta.dirname, "..");
   const modulesRoot = resolve(root, "dist/li1_arito");
   const mf = new Miniflare(convertV4MiniflareOptions({
@@ -29,6 +29,20 @@ test("redirects honor schedule boundaries without cron and preserve manual edits
     }],
   }));
   try {
+    await t.test("preflight allows only Accept and Content-Type", async () => {
+      const response = await mf.dispatchFetch("https://links.releasekit.example.com/example", {
+        method: "OPTIONS",
+        headers: {
+          Origin: "https://example.com",
+          "Access-Control-Request-Method": "GET",
+          "Access-Control-Request-Headers": "Authorization, X-Custom, Content-Type",
+        },
+      });
+      assert.equal(response.status, 204);
+      assert.equal(response.headers.get("Access-Control-Allow-Headers"), "Accept, Content-Type");
+      assert.doesNotMatch(response.headers.get("Vary") ?? "", /access-control-request-headers/i);
+    });
+
     const db = await mf.getD1Database("DB");
     for (const file of readdirSync(resolve(root, "migrations")).filter(f => f.endsWith(".sql")).sort()) {
       const sql = readFileSync(resolve(root, "migrations", file), "utf8");

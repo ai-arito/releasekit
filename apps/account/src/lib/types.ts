@@ -26,6 +26,7 @@ export type AccountSnapshot = {
     createdAt: number;
     lastUsedAt: number;
   }>;
+  passkeyBootstrapRequiresReauth: boolean;
   passkeys: Array<{
     id: string;
     name: string;
