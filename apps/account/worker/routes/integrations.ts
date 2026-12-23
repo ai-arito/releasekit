@@ -1,4 +1,3 @@
-import { getOwnedBotMailDomain } from "../core/bot-mail";
 import { isAllowedOAuthRedirectUri, isLoopbackHost } from "../core/oauth-redirect";
 import type { Context } from "hono";
 import type { AuthorizedCircleOperationContext } from "../core/circle-operations";
@@ -140,20 +139,13 @@ async function parseAuthorizationRequest(c: import("hono").Context<AppEnv>, quer
   }
 }
 
-function supportedScopes(c: Context<AppEnv>, request: AuthRequest, granted: AccountMcpScope[] = []): AccountMcpScope[] {
+function supportedScopes(request: AuthRequest): AccountMcpScope[] {
   const scopes = request.scope.filter(isAccountMcpScope);
   if (scopes.length !== request.scope.length) {
     throw new ApiError(422, "UNSUPPORTED_OAUTH_SCOPE", "この連携が要求する権限には対応していません。");
   }
-  if (getOwnedBotMailDomain(c.env, c.get("user").id) !== null) return scopes;
-
-  const available = scopes.filter(scope => !scope.startsWith("bot_mail."));
-  if ((scopes.length > 0 && available.length === 0) || granted.some(scope => scope.startsWith("bot_mail."))) {
-    throw new ApiError(403, "BOT_MAIL_UNAVAILABLE", "Botメールを利用できません。");
-  }
-  return available;
+  return scopes;
 }
-
 
 async function circlesForUser(c: import("hono").Context<AppEnv>): Promise<CircleChoice[]> {
   const rows = await c.env.DB.prepare(
@@ -196,7 +188,7 @@ function redirectDestination(redirectUri: string): { uri: string; host: string; 
 integrations.get("/authorization-request", async (c) => {
   const query = new URL(c.req.url).search;
   const request = await parseAuthorizationRequest(c, query);
-  const scopes = supportedScopes(c, request);
+  const scopes = supportedScopes(request);
   const [client, circles] = await Promise.all([
     c.env.OAUTH_PROVIDER.lookupClient(request.clientId),
     circlesForUser(c),
@@ -238,7 +230,7 @@ integrations.post("/authorization-request", async (c) => {
     return jsonData(c, { redirectTo: redirect.toString() });
   }
 
-  const requestedScopes = supportedScopes(c, request, input.scopes);
+  const requestedScopes = supportedScopes(request);
   const grantedScopes = [...new Set(input.scopes)];
   if (grantedScopes.some((scope) => !requestedScopes.includes(scope))) {
     throw new ApiError(422, "OAUTH_SCOPE_NOT_REQUESTED", "要求されていない権限は許可できません。");

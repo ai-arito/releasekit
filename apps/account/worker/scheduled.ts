@@ -1,4 +1,3 @@
-import { purgeExpiredBotMailMessages } from "./core/bot-mail";
 import { purgeExpiredDeletionRequests } from "./core/deletion";
 import { purgeExpiredIntegrationAccess } from "./core/integration-access";
 import { purgeExpiredEmailVerificationChallenges } from "./core/email-verification";
@@ -58,7 +57,6 @@ export function runScheduled(
         results.push({ name, error: error instanceof Error ? error.message : String(error) });
       }
     };
-    await cleanup("botMailMessages", () => purgeExpiredBotMailMessages(env.DB));
     await cleanup("temporaryData", () => purgeExpiredTemporaryData(env.DB));
     await cleanup("serviceDeletionNotifications", () => purgeDeliveredServiceDeletionNotifications(env.DB));
     await cleanup("integrations", () => purgeExpiredIntegrationAccess(env.DB));

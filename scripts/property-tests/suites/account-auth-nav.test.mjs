@@ -147,7 +147,7 @@ property("F2 f541b8f1 e8797972 880d2e08 MCP scope projection", array(constantFro
       assert.equal(a.readScopeForWrite(scope), scope.endsWith(".write") ? scope.replace(".write", ".read") : null);
       assert.equal(a.isAccountMcpScope(scope + ".unknown"), false);
     }
-    assert.equal(a.requiresReauthentication(scopes), scopes.some(s => /^(security\.|bot_mail\.)|\.write$/.test(s)));
+    assert.equal(a.requiresReauthentication(scopes), scopes.some(s => /^security\.|\.write$/.test(s)));
     // Approval requires the corresponding read scope before circle selection.
     const grants = scopes.flatMap(s => [s, ...(s.endsWith(".write") ? [s.replace(".write", ".read")] : [])]);
     assert.equal(a.needsCircleSelection(grants), scopes.some(s => /^(circles|integrations|links|banners|changelogs|clip)\./.test(s)));

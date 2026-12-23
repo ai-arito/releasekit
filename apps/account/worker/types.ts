@@ -101,9 +101,6 @@ export type Bindings = Env & OAuthSecrets & RateLimitBindings & {
   EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN?: string;
   INTERNAL_STAFF_CIRCLE_ID?: string;
   INTERNAL_NAV_ITEMS_JSON?: string;
-  BOT_EMAIL?: SendEmail;
-  BOT_MAIL_DOMAIN?: string;
-  BOT_MAIL_OWNER_USER_ID?: string;
 };
 
 export type UserRow = {

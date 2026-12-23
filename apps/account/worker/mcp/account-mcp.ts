@@ -17,15 +17,6 @@ import { ACCOUNT_TOOL_INPUT_SCHEMAS } from "../core/account-tools";
 import { findHubTool } from "../core/hub-tools";
 import { externalToolCatalog } from "../core/external-tool-catalog";
 import { executeExternalAccountTool, executeExternalHubTool } from "../core/external-tool-execution";
-import {
-  BOT_MAIL_TOOL_CATALOG,
-  BOT_MAIL_TOOL_INPUT_SCHEMAS,
-  BOT_MAIL_TOOL_NAMES,
-  executeBotMailTool,
-  getOwnedBotMailDomain,
-  isBotMailToolName,
-  requireBotMailOwner,
-} from "../core/bot-mail";
 import { ApiError } from "../core/http";
 import { readBoundedJson } from "../core/bounded-json";
 import { recordIntegrationClientUse } from "../core/oauth-grants";
@@ -126,10 +117,6 @@ function confirmationResult(
   });
 }
 
-const botMailInputSchemas = new Map(BOT_MAIL_TOOL_NAMES.map(name => [
-  name, z.toJSONSchema(BOT_MAIL_TOOL_INPUT_SCHEMAS[name], { io: "input" }) as Tool["inputSchema"],
-]));
-
 function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, ctx: Pick<ExecutionContext, "waitUntil">, legacyProjectionServer?: Server): Server {
   const server = new Server({ name: "ReleaseKit", version: "3.0.0" }, {
     capabilities: { tools: {} },
@@ -149,43 +136,22 @@ function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, ctx:
 
   server.setRequestHandler("tools/list", async () => {
     const catalog = await externalToolCatalog(env, "remote_mcp");
-    const domain = getOwnedBotMailDomain(env, props.userId);
-    const botMailTools: Tool[] = domain !== null
-      ? BOT_MAIL_TOOL_NAMES.map((toolName): Tool => {
-        const descriptor = BOT_MAIL_TOOL_CATALOG[toolName];
-        return {
-          name: toolName,
-          title: descriptor.title,
-          description: descriptor.description(domain),
-          inputSchema: botMailInputSchemas.get(toolName)!,
-          annotations: { readOnlyHint: descriptor.readOnly, destructiveHint: descriptor.destructive },
-          _meta: {
-            requiredScope: descriptor.requiredScope,
-            usageScope: "account",
-            catalogVersion: catalog.catalogVersion,
-          },
-        };
-      })
-      : [];
     return {
-      tools: [
-        ...catalog.tools.map((tool): Tool => ({
-          name: tool.name,
-          title: tool.title,
-          description: tool.description,
-          inputSchema: tool.inputSchema as Tool["inputSchema"],
-          ...("outputSchema" in tool ? { outputSchema: { type: "object", ...tool.outputSchema } as Tool["outputSchema"] } : {}),
-          annotations: { readOnlyHint: tool.readOnly, destructiveHint: tool.destructive },
-          _meta: {
-            requiredScope: tool.requiredScope,
-            requiredPermissions: tool.requiredPermissions,
-            ...(tool.service === "account" ? {} : { service: tool.service }),
-            usageScope: tool.usageScope,
-            catalogVersion: catalog.catalogVersion,
-          },
-        })),
-        ...botMailTools,
-      ],
+      tools: catalog.tools.map((tool): Tool => ({
+        name: tool.name,
+        title: tool.title,
+        description: tool.description,
+        inputSchema: tool.inputSchema as Tool["inputSchema"],
+        ...("outputSchema" in tool ? { outputSchema: { type: "object", ...tool.outputSchema } as Tool["outputSchema"] } : {}),
+        annotations: { readOnlyHint: tool.readOnly, destructiveHint: tool.destructive },
+        _meta: {
+          requiredScope: tool.requiredScope,
+          requiredPermissions: tool.requiredPermissions,
+          ...(tool.service === "account" ? {} : { service: tool.service }),
+          usageScope: tool.usageScope,
+          catalogVersion: catalog.catalogVersion,
+        },
+      })),
       _meta: {
         catalogVersion: catalog.catalogVersion,
         unavailableServices: catalog.unavailableServices ?? [],
@@ -200,23 +166,6 @@ function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, ctx:
         throw new ApiError(422, "TOOL_INPUT_ELEMENT_LIMIT_EXCEEDED",
           `Tool arguments exceed the limit of ${MAX_TOOL_INPUT_ELEMENTS} combined array elements and object members.`,
           { maximumElements: MAX_TOOL_INPUT_ELEMENTS });
-      }
-      if (isBotMailToolName(name)) {
-        requireBotMailOwner(env, props.userId);
-        const descriptor = BOT_MAIL_TOOL_CATALOG[name];
-        if (!scopes.has(descriptor.requiredScope)) {
-          throw new ApiError(403, "OAUTH_SCOPE_REQUIRED", "この連携には必要な許可がありません。", { scope: descriptor.requiredScope });
-        }
-        const parsed = BOT_MAIL_TOOL_INPUT_SCHEMAS[name].safeParse(input);
-        if (!parsed.success) throw new ApiError(422, "VALIDATION_ERROR", "入力内容を確認してください。");
-        const confirmation = confirmationResult(descriptor.title, context, descriptor.destructive || descriptor.requireConfirmation);
-        if (confirmation) return confirmation;
-        const response = (legacyProjectionServer ?? server).projectCallToolResult(
-          toolResult(await executeBotMailTool(env, props.userId, name, parsed.data)),
-          undefined,
-        );
-        if (!response.isError) ctx.waitUntil(recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId));
-        return response;
       }
       if (ACCOUNT_TOOL_NAMES.includes(name as typeof ACCOUNT_TOOL_NAMES[number])) {
         const accountName = name as typeof ACCOUNT_TOOL_NAMES[number];

@@ -687,8 +687,6 @@ const accountWorker = {
     return handleRegistrationEmailQueue(batch, env);
   },
   async email(message, env) {
-    const { handleBotInboundEmail } = await import("./core/bot-mail");
-    if (await handleBotInboundEmail(message, env)) return;
     return handleClipInboundEmail(message, env);
   },
   async scheduled(event, env, ctx) {
