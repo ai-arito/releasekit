@@ -1,6 +1,7 @@
 import { Input } from "@service-arito/ui";
 import { useId, useState } from "react";
 import type { ManagedLink, Session } from "../lib/types";
+import { CopyDestination } from "../../shared/inspector";
 import { WorkSelect } from "./work-select";
 
 type Work = Session["circles"][number]["works"][number];
@@ -42,13 +43,17 @@ export function LinkFields({ draft, works, link, disabled, inspector = false }: 
   inspector?: boolean;
 }) {
   const destId = useId();
+  const destinationLabel = <label className="field__label" htmlFor={destId}>リンク先 URL</label>;
   const memoId = useId();
   const { destinationUrl, memo, workId } = draft.value;
   const unknownWork = link?.work && !works.some(item => item.id === link.work?.id);
   const selected = works.find(item => item.id === workId);
   return <>
     <div className="field">
-      <label className="field__label" htmlFor={destId}>リンク先 URL</label>
+      {inspector ? <div className="button-row">
+        {destinationLabel}
+        <CopyDestination label="リンク先 URL" url={destinationUrl.trim()} />
+      </div> : destinationLabel}
       <Input id={destId} className="input" name={inspector ? undefined : "destinationUrl"}
         type="text" inputMode="url" autoCapitalize="none" spellCheck={false} autoFocus={!inspector}
         required maxLength={2_048} placeholder={link ? undefined : "https://"} disabled={disabled}

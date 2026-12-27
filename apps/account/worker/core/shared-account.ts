@@ -239,6 +239,25 @@ export async function navigationSearch(env: Bindings, userId: string, input: z.i
   for (const [id, title, path] of [["overview", "概要", "/app"], ["support", "サポート", "/app/support"]] as const) if (matches(title)) results.push({ id: `account:screen:${id}`, group: "screens", service: "account", title, href: `${ACCOUNT_ORIGIN}${path}${contextSearch(target, "account")}`, ...target });
   if (current) for (const service of HUB_SERVICES) if (current.permissions.has(readPermission[service]) && (matches(service) || matches(getService(service).name))) results.push({ id: `${service}:screen:overview`, group: "screens", service, title: getService(service).name, href: serviceHref(service, target, "account"), ...target });
   if (current?.permissions.has("member.invite") && matches("メンバーを招待")) results.push({ id: "account:action:invite", group: "actions", service: "account", title: "メンバーを招待", href: `${ACCOUNT_ORIGIN}/app/circles/${target.circleId}/members${contextSearch(target, "account")}`, ...target });
+  function addCreate(result: Omit<SearchResult, "group">, keywords: string) {
+    if (matches(result.title) || matches(`作成 追加 新規 create add new ${keywords}`)) {
+      results.push({ ...result, group: "actions" });
+    }
+  }
+  addCreate({ id: "account:action:create-circle", service: "account", title: "サークルを作成", href: `${ACCOUNT_ORIGIN}/app/circles` }, "circle");
+  const permissions = current?.permissions;
+  if (permissions?.has("work.create")) {
+    addCreate({ id: "account:action:create-work", service: "account", title: "作品を追加", circleId: target.circleId, href: `${ACCOUNT_ORIGIN}/app/circles/${target.circleId}` }, "work");
+  }
+  if (permissions?.has("link.create")) {
+    addCreate({ id: "li1:action:create-link", service: "li1", title: "リンクを作成", href: serviceHref("li1", target, "account"), ...target }, "link li1");
+  }
+  if (permissions?.has("banner.create") && permissions.has("work.view")) {
+    addCreate({ id: "banner:action:create-banner", service: "banner", title: "バナーを作成", href: serviceHref("banner", target, "account"), ...target }, "banner");
+  }
+  if (permissions?.has("logset.create") && permissions.has("work.view") && target.workId) {
+    addCreate({ id: "logset:action:create-entry", service: "logset", title: "更新履歴を追加", href: serviceHref("logset", target, "account"), ...target }, "changelog logset entry");
+  }
   for (const circle of authorizations.values()) {
     if (matches(circle.name)) results.push({ id: `account:circle:${circle.id}`, group: "circles", service: "account", title: circle.name, href: `${ACCOUNT_ORIGIN}/app/circles/${circle.id}`, circleId: circle.id });
     if (!circle.permissions.has("work.view")) continue;

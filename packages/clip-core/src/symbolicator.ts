@@ -1062,9 +1062,9 @@ export async function symbolicateEventWithContainer(
           ...mergeBucketStmts,
           env.DB.prepare(
             `UPDATE error_issues
-             SET status = ?,
-                 resolved_at = CASE WHEN ? = 'open' THEN NULL ELSE resolved_at END,
-                 regressed_at = CASE WHEN ? = 1 THEN ? ELSE regressed_at END,
+             SET status = CASE WHEN status = 'ignored' THEN status ELSE ? END,
+                 resolved_at = CASE WHEN status = 'ignored' THEN resolved_at WHEN ? = 'open' THEN NULL ELSE resolved_at END,
+                 regressed_at = CASE WHEN status = 'ignored' THEN regressed_at WHEN ? = 1 THEN ? ELSE regressed_at END,
                  engine = ?,
                  error_name = ?,
                  message = ?,

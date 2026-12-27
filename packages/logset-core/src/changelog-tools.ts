@@ -22,7 +22,10 @@ const outputIdInput = z.object({ outputId: z.uuid().describe("更新履歴出力
 const entryIdInput = z.object({ entryId: z.uuid().describe("更新履歴ID") }).strict();
 
 export const CHANGELOG_TOOL_INPUT_SCHEMAS = {
-  list_changelog_outputs: z.object({}).strict(),
+  list_changelog_outputs: z.object({
+    offset: z.number().int().min(0).default(0),
+    workId: z.uuid().optional().describe("指定した作品の出力だけを取得します"),
+  }).strict(),
   configure_changelog_output: z.object({
     workId: z.uuid().describe("作品ID"),
     ...outputSettingsInputSchema.shape,
@@ -63,8 +66,8 @@ export async function executeChangelogTool(
     throw new LogsetApiError(404, "TOOL_NOT_FOUND", "ツールが見つかりません。");
   }
   if (name === "list_changelog_outputs") {
-    parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.list_changelog_outputs, rawInput);
-    return listOutputs(runtime, authorization);
+    const input = parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.list_changelog_outputs, rawInput);
+    return listOutputs(runtime, authorization, input);
   }
   if (name === "configure_changelog_output") {
     const { workId, ...settings } = parseInput(CHANGELOG_TOOL_INPUT_SCHEMAS.configure_changelog_output, rawInput);

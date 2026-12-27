@@ -94,7 +94,7 @@ const ACCOUNT_ONBOARDING_STEPS: readonly OnboardingStep[] = [
   },
   {
     title: "言語とメンバー管理",
-    description: "多言語はバナー・更新履歴から、招待はメンバーから",
+    description: "言語は作品ホームから、招待はサークルのメンバーから",
     visual: (
       <div className="ob-vis ob-vis--team">
         <div className="ob-vis__pills">
@@ -319,7 +319,8 @@ export function AppShell() {
       for (const id of circleTabOrder) {
         const page = circlePages[id];
         if (!page || (page.permission !== null && !allowed.includes(page.permission))) continue;
-        if (id === "integrations" && !developerMode && circleSection !== "integrations") continue;
+        if (id === "overview" && !context?.workId) continue;
+        if (id === "integrations" && !developerMode) continue;
         items.push({
           id,
           label: page.label ?? page.name,
@@ -331,16 +332,7 @@ export function AppShell() {
       items.push({ id: "circles", label: "すべてのサークル", href: href("/app/circles"), active: true });
     }
     return items;
-  }, [base, allowed, developerMode, circleSection, href, isIntegratedService, accountSection, support, workRouteMatch, normalizedPath]);
-
-  const workHomeItem: SidebarNavItem | null = !support && !accountSection && currentWork && base
-    ? {
-      id: "work-home",
-      label: "作品ホーム",
-      href: href(`${base}/works/${currentWork.id}`),
-      active: !isIntegratedService && Boolean(workRouteMatch && workRouteMatch[1] === currentWork.id),
-    }
-    : null;
+  }, [context?.workId, base, allowed, developerMode, circleSection, href, isIntegratedService, accountSection, support, workRouteMatch, normalizedPath]);
 
   const subNavItems: SidebarNavItem[] = (() => {
     if (isClip) {
@@ -395,45 +387,36 @@ export function AppShell() {
         active: accountSection === tab.id,
       }));
     }
-    return circleMgmtItems;
+    return [];
   })();
 
-  const hasActiveSub = (!isIntegratedService && Boolean(workHomeItem?.active)) || subNavItems.some(item => item.active);
+  const hasActiveSub = subNavItems.some(item => item.active) || circleMgmtItems.some(item => item.active);
   const prefetch = (path: string) => prefetchPath(path, bootstrap);
   const renderSidebarLink = (item: SidebarNavItem, { href: linkHref, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => (
     <Link {...props} to={linkHref ?? item.href}
       onPointerEnter={event => { props.onPointerEnter?.(event); prefetch(linkHref ?? item.href); }}
       onFocus={event => { props.onFocus?.(event); prefetch(linkHref ?? item.href); }} />
   );
-  const inlineWorkHome = !isIntegratedService ? workHomeItem : null;
-  const subNavigation = (inlineWorkHome || subNavItems.length > 0) ? (
+  const subNavigation = isClip && subNavItems.length
+    ? <SidebarNavigation items={subNavItems} renderLink={renderSidebarLink} />
+    : undefined;
+  const persistentScopeNav = (
     <>
-      {inlineWorkHome && (
-        <SidebarNavigation items={[inlineWorkHome]} renderLink={renderSidebarLink} />
-      )}
-      {inlineWorkHome && subNavItems.length > 0 ? (
-        <div role="group" aria-labelledby="sidebar-circle-mgmt">
-          <div id="sidebar-circle-mgmt" className="side-sub-group__label">サークル管理</div>
-          <SidebarNavigation items={subNavItems} renderLink={renderSidebarLink} />
+      {!isClip && subNavItems.length > 0 && <SidebarNavigation items={subNavItems} renderLink={renderSidebarLink} />}
+      {circleMgmtItems.length > 0 && (
+        <div className="side-mgmt-group" role="group" aria-labelledby="sidebar-persistent-mgmt">
+          <div id="sidebar-persistent-mgmt" className="side-sub-group__label">{currentCircle ? `サークル · ${currentCircle.name}` : "サークル"}</div>
+          <SidebarNavigation items={circleMgmtItems} renderLink={renderSidebarLink} />
         </div>
-      ) : subNavItems.length > 0 ? (
-        <SidebarNavigation items={subNavItems} renderLink={renderSidebarLink} />
-      ) : null}
+      )}
     </>
-  ) : undefined;
-  const persistentScopeNav = isIntegratedService && (workHomeItem || circleMgmtItems.length > 0) ? (
-    <div className="side-mgmt-group" role="group" aria-labelledby="sidebar-persistent-mgmt">
-      <div id="sidebar-persistent-mgmt" className="side-sub-group__label">サークル・作品</div>
-      {workHomeItem && <SidebarNavigation items={[workHomeItem]} renderLink={renderSidebarLink} />}
-      {circleMgmtItems.length > 0 && <SidebarNavigation items={circleMgmtItems} renderLink={renderSidebarLink} />}
-    </div>
-  ) : null;
+  );
 
   const serviceTitle = isClip ? clipTitle(normalizedPath) : isIntegratedService ? accountPages[normalizedPath] : undefined;
   const pageTitleText = documentTitle(normalizedPath, serviceTitle, currentCircle?.name, currentWork?.name);
   const breadcrumb = (() => {
     if (support) return <span className="topbar__title" aria-current="page">サポート</span>;
-    if (serviceTitle) {
+    if (serviceTitle || (normalizedPath === "/app" && currentCircle)) {
       return (
         <>
           {currentCircle && base && (
@@ -444,7 +427,7 @@ export function AppShell() {
           ) : isBanners && currentCircle ? (
             <span>サークル共通<span className="topbar__sep" aria-hidden="true"> / </span></span>
           ) : null}
-          <span className="topbar__title" aria-current="page">{serviceTitle}</span>
+          <span className="topbar__title" aria-current="page">{serviceTitle ?? (currentWork ? "作品ホーム" : "サークルホーム")}</span>
         </>
       );
     }
@@ -464,8 +447,8 @@ export function AppShell() {
       return (
         <>
           <span><Link to={href(base)}>{currentCircle.name}</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          <span><Link to={href(`${base}/works`)}>作品一覧</Link><span className="topbar__sep" aria-hidden="true"> / </span></span>
-          <span className="topbar__title" aria-current="page">{currentWork?.name ?? "作品ホーム"}</span>
+          <span>{currentWork?.name}<span className="topbar__sep" aria-hidden="true"> / </span></span>
+          <span className="topbar__title" aria-current="page">作品ホーム</span>
         </>
       );
     }

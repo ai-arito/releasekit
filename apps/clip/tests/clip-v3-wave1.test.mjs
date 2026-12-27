@@ -1,3 +1,4 @@
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -478,6 +479,42 @@ test("Wave 1 Unit: P1-9 QUEUE_MAX_RETRIES=1 & P0-4 AI toggle + no neuron refund 
   assert.equal(typeof updateProjectSettings, "function");
 });
 
+test("I7: alternating queued events across UTC midnight reuse each day's stored-event lease", async t => {
+  const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
+    name: "leases", compatibilityDate: "2026-12-01", modules: true, script: "export default {}",
+    d1Databases: ["DB"], r2Buckets: ["CLIP_INGEST_RAW"],
+  }] }));
+  t.after(() => mf.dispose());
+  const DB = await mf.getD1Database("DB");
+  const CLIP_INGEST_RAW = await mf.getR2Bucket("CLIP_INGEST_RAW");
+  const migrate = await loadMigrations();
+  await migrate(DB);
+  const { handleIngestQueueBatch } = await importTs(clipWorker);
+  const messages = [];
+  const pending = [];
+  for (let i = 0; i < 6; i++) {
+    const rawKey = `event-${i}`;
+    const receivedAt = Date.parse(i % 2 ? "2026-01-02T00:00:01Z" : "2026-01-01T23:59:59Z");
+    await CLIP_INGEST_RAW.put(rawKey, JSON.stringify({ event_id: String(i + 1).repeat(32), message: rawKey }));
+    messages.push({
+      body: { projectId: PROJECT_ID, circleId: CIRCLE_ID, kind: "sentry_store", rawKey, receivedAt },
+      ack() {}, retry() { assert.fail("unexpected queue retry"); },
+    });
+  }
+  await handleIngestQueueBatch({ messages }, {
+    DB, CLIP_INGEST_RAW, TOKEN_ENCRYPTION_KEY, CLIP_DAILY_STORED_EVENT_LIMIT: "1000",
+  }, { waitUntil(promise) { pending.push(promise); } });
+  await Promise.all(pending);
+  assert.equal(await DB.prepare("SELECT COUNT(*) AS n FROM error_events").first("n"), 6);
+  const budgets = await DB.prepare(
+    "SELECT day, used_units FROM resource_daily_budgets WHERE metric = 'stored_events' ORDER BY day",
+  ).all();
+  assert.deepEqual(budgets.results, [
+    { day: "2026-01-01", used_units: 500 },
+    { day: "2026-01-02", used_units: 500 },
+  ]);
+});
+
 test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4 AI toggle, P1-7 rate limits & queue sub-cap, P1-9 Cron cleanup", { timeout: 180000 }, async (t) => {
   const migrate = await loadMigrations();
 
@@ -818,10 +855,11 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
     // P1-7: Per-project queue_msgs sub-cap protects PROJECT_B from PROJECT_A heavy flood
     const budgetMod = await importTs(clipWorker);
     budgetMod.resetBudgetGovernorCachesForTests();
+    const queued = [];
     const queuePutEnv = {
       DB: db,
       CLIP_INGEST_RAW: r2Raw,
-      CLIP_INGEST_QUEUE: { async send() {} },
+      CLIP_INGEST_QUEUE: { async send(payload) { queued.push(payload); } },
       CLIP_DAILY_QUEUE_LIMIT: "10",
       CLIP_PROJECT_DAILY_QUEUE_LIMIT: "2",
     };
@@ -844,6 +882,27 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
       { contentType: "application/x-sentry-envelope" },
     );
     assert.equal(projBQueued.queued, true, "Project B must keep its own queue quota");
+
+    const receivedAt = Date.UTC(2026, 0, 1);
+    await db.prepare("INSERT INTO resource_daily_budgets(day, metric, used_units) VALUES ('2026-01-01', 'stored_events', 1)").run();
+    const beforeCount = await db.prepare("SELECT COUNT(*) AS n FROM error_events").first("n");
+    const decisions = [];
+    const consume = (bucket, attempts) => storeMod.handleIngestQueueBatch({ messages: [{
+      body: { ...queued[0], receivedAt },
+      attempts,
+      ack() { decisions.push("ack"); },
+      retry() { decisions.push("retry"); },
+    }] }, { ...queuePutEnv, CLIP_INGEST_RAW: bucket, CLIP_DAILY_STORED_EVENT_LIMIT: "1", TOKEN_ENCRYPTION_KEY }, { waitUntil() {} });
+    await consume({
+      get: key => r2Raw.get(key),
+      async delete() { throw new Error("temporary R2 failure"); },
+    }, 1);
+    assert.deepEqual(decisions, ["retry"]);
+    assert.ok(await r2Raw.head(queued[0].rawKey));
+    await consume(r2Raw, 2);
+    assert.deepEqual(decisions, ["retry", "ack"]);
+    assert.equal(await r2Raw.head(queued[0].rawKey), null);
+    assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM error_events").first("n"), beforeCount);
 
     // P1-7: Check tiered X-Sentry-Rate-Limits on connector (60:default) vs global (300:default)
     const browserMod = await importTs("worker/routes/browser.ts");
@@ -1095,8 +1154,20 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
     ).bind(ownerIssueId, fixedHour).first();
     assert.equal(ownerBucketMid.occurrence_count, 2);
 
+    let ignored = false;
+    const ignoreBeforeMerge = {
+      prepare: sql => db.prepare(sql),
+      async batch(statements) {
+        if (!ignored) {
+          const updated = await storeMod.updateIssue(db, scope, ownerIssueId, { status: "ignored" });
+          assert.equal(updated.status, "ignored");
+          ignored = true;
+        }
+        return db.batch(statements);
+      },
+    };
     const mergeRes1 = await symbolicatorMod.symbolicateEventWithContainer(
-      symEnv,
+      { ...symEnv, DB: ignoreBeforeMerge },
       { circleId: CIRCLE_ID, projectId: PROJECT_B_ID },
       {
         issueId: phIssueId1,
@@ -1113,6 +1184,10 @@ test("Wave 1 Integration (Miniflare): P0-1 /minidump, P0-3 merge & staging, P0-4
     );
     assert.equal(mergeRes1.mergedIntoExisting, true);
     assert.equal(mergeRes1.resolvedIssueId, ownerIssueId);
+    await t.test("I7: ignoring the owner after lookup survives symbolication merge", async () => {
+      assert.ok(ignored);
+      assert.equal(await db.prepare("SELECT status FROM error_issues WHERE id = ?").bind(ownerIssueId).first("status"), "ignored");
+    });
     const ownerBucketAfter = await db.prepare(
       "SELECT occurrence_count FROM issue_hourly_buckets WHERE issue_id = ? AND bucket_hour = ?",
     ).bind(ownerIssueId, fixedHour).first();

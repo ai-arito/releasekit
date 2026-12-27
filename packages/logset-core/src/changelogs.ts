@@ -243,6 +243,7 @@ async function outputRowForWork(db: D1Database, workId: string): Promise<OutputR
     .bind(workId).first<OutputRow>();
 }
 
+export const OUTPUT_PAGE_SIZE = 100;
 const ENTRY_PAGE_SIZE = 100;
 
 function buildOutputRow(
@@ -521,21 +522,61 @@ async function validateSettingsChange(
 export async function listOutputs(
   runtime: LogsetRuntime,
   authorization: LogsetAuthorizationContext,
+  input?: { offset?: number; circleId?: string; workId?: string },
 ): Promise<ManagedOutput[]> {
+  const offset = input?.offset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new LogsetApiError(422, "INVALID_OFFSET", "ページ番号を確認してください。");
+  }
+
   const byCircle = new Map<string, Map<string, AuthorizedContext>>();
+  const unrestricted: string[] = [];
+  const scoped: [string, string][] = [];
   for (const circle of authorization.circles) {
+    if (input?.circleId !== undefined && circle.id !== input.circleId) continue;
     if (!circle.permissions.includes("logset.view") || !circle.works.length) continue;
     byCircle.set(circle.id, new Map(circle.works.map((work) => [work.id, { circle, work }])));
+    if (circle.workScoped) {
+      for (const work of circle.works) scoped.push([circle.id, work.id]);
+    } else {
+      unrestricted.push(circle.id);
+    }
   }
-  const circleIds = [...byCircle.keys()];
-  if (circleIds.length === 0) return [];
+  if (!byCircle.size) return [];
 
+  if (input?.workId !== undefined) {
+    if (offset > 0) return [];
+    for (const works of byCircle.values()) {
+      const context = works.get(input.workId);
+      if (!context) continue;
+      const row = await runtime.db.prepare(
+        `SELECT ${OUTPUT_COLUMNS} FROM changelog_outputs WHERE work_id = ? AND circle_id = ?`,
+      ).bind(input.workId, context.circle.id).first<OutputRow>();
+      return row ? [managedOutput(row, context, runtime.publicOrigin)] : [];
+    }
+    return [];
+  }
+
+  const conditions: string[] = [];
+  const bindings: string[] = [];
+  const [firstCircle] = unrestricted;
+  if (firstCircle !== undefined && unrestricted.length === 1) {
+    conditions.push("circle_id = ?");
+    bindings.push(firstCircle);
+  } else if (unrestricted.length) {
+    conditions.push("circle_id IN (SELECT value FROM json_each(?))");
+    bindings.push(JSON.stringify(unrestricted));
+  }
+  if (scoped.length) {
+    conditions.push("(circle_id, work_id) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))");
+    bindings.push(JSON.stringify(scoped));
+  }
   const { results } = await runtime.db.prepare(
     `SELECT ${OUTPUT_COLUMNS}
      FROM changelog_outputs
-     WHERE circle_id IN (SELECT value FROM json_each(?))
-     ORDER BY updated_at DESC`,
-  ).bind(JSON.stringify(circleIds)).all<OutputRow>();
+     WHERE ${conditions.join(" OR ")}
+     ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`,
+  ).bind(...bindings, OUTPUT_PAGE_SIZE, offset).all<OutputRow>();
 
   const outputs: ManagedOutput[] = [];
   for (const row of results) {
@@ -552,15 +593,15 @@ export async function getDashboardBootstrap<TSnapshot extends LogsetSessionAutho
   selectedOnly?: { saved: SavedWorkContext },
 ): Promise<DashboardBootstrap<TSnapshot>> {
   const { selectedWork } = dashboardSelection(authorization.circles, search, selectedOnly?.saved);
-  let outputs: ManagedOutput[];
-  if (selectedOnly) {
-    const row = selectedWork ? await outputRowForWork(runtime.db, selectedWork.id) : null;
-    outputs = row && row.circle_id === selectedWork?.circle.id
-      ? [outputFromRow(row, authorization, runtime.publicOrigin)] : [];
-  } else {
-    outputs = await listOutputs(runtime, authorization);
+  const outputs = selectedOnly ? [] : await listOutputs(runtime, authorization);
+  let selectedOutput = outputs.find((output) => output.work.id === selectedWork?.id);
+  if (selectedWork && !selectedOutput) {
+    const row = await outputRowForWork(runtime.db, selectedWork.id);
+    if (row?.circle_id === selectedWork.circle.id) {
+      selectedOutput = outputFromRow(row, authorization, runtime.publicOrigin);
+      if (selectedOnly) outputs.push(selectedOutput);
+    }
   }
-  const selectedOutput = outputs.find((output) => output.work.id === selectedWork?.id);
   return {
     snapshot: authorization,
     outputs,

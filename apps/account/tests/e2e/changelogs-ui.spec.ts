@@ -46,6 +46,17 @@ test('changelogs uses the desktop studio, locale chips and multilingual share im
   const missing = page.getByRole('button', { name: /未翻訳あり/ });
   await expect(missing).toHaveCount(0);
 
+  await page.setViewportSize({ width: 390, height: 844 });
+  const actions = page.locator('.page-head__actions .btn');
+  await expect(actions).toHaveCount(4);
+  await page.evaluate(() => document.fonts.ready);
+  for (const action of await actions.all()) {
+    await expect(action).toBeVisible();
+    expect(await action.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
   await page.getByRole('button', { name: '公開 URL' }).click();
   const urlDialog = page.getByRole('dialog', { name: '公開 URL' });
   await expect(urlDialog.locator('.public-url-panel')).toBeVisible();

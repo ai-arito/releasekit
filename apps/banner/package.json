@@ -16,23 +16,23 @@
     "typecheck": "npm run cf-typegen && tsc --noEmit"
   },
   "dependencies": {
-    "@sentry/cloudflare": "^11.23.0",
+    "@sentry/cloudflare": "^11.29.0",
     "@service-arito/banner-core": "0.1.0",
-    "@service-arito/brand": "5.3.1",
+    "@service-arito/brand": "5.3.6",
     "@service-arito/logset-core": "0.1.0",
-    "@service-arito/ui": "7.9.5",
-    "hono": "^5.0.3",
+    "@service-arito/ui": "7.9.11",
+    "hono": "^5.0.5",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.72.1",
+    "@cloudflare/vite-plugin": "^1.72.4",
     "@cloudflare/vitest-pool-workers": "^0.23.0",
-    "@playwright/test": "^1.65.2",
+    "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.11",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.4",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
     "vitest": "^4.1.12",
-    "wrangler": "^4.171.0"
+    "wrangler": "^4.177.0"
   },
   "engines": {
     "node": ">=22.0.0"

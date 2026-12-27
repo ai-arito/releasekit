@@ -14,7 +14,7 @@ export const CHANGELOG_TOOL_USAGE_SCOPE = "circle" as const;
 export const CHANGELOG_TOOL_CATALOG = {
   list_changelog_outputs: {
     title: "更新履歴出力を一覧表示",
-    description: "本人が閲覧を許可された作品の更新履歴出力、公開HTML URL、公開JSON URL、発行済みのli1 URLを取得します。",
+    description: "本人が閲覧を許可された作品の更新履歴出力、公開HTML URL、公開JSON URL、発行済みのli1 URLを更新順に最大100件取得します。続きはoffset（0、100、200…）、作品の絞り込みはworkIdで指定します。",
     readOnly: true,
     destructive: false,
   },

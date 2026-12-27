@@ -44,11 +44,6 @@
   .usage-table { min-width: 560px; }
   .usage-actions { display: flex; justify-content: flex-end; margin-top: var(--space-3); }
 
-  .work-languages { scroll-margin-top: var(--space-6); }
-  .work-languages:focus:not(:focus-visible) { outline: none; }
-  .work-languages--landed { min-height: calc(100dvh - 120px); }
-  .work-languages--landed:focus { outline: 2px solid var(--focus); outline-offset: var(--space-3); border-radius: var(--radius-md); }
-  .work-languages__saved { display: inline-flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
   .work-delete-rule { width: 100%; height: 0; margin: 0; border: 0; border-top: 1px solid var(--rule); }
   .work-delete { align-self: flex-start; }
   /* Scoped to this dialog: the shared danger variant stays a ghost until the design system decides otherwise. Astryx sets the label colour with an ID-level selector, so this one declaration is important. */

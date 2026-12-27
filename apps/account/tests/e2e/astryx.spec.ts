@@ -161,7 +161,7 @@ for (const theme of ['dark', 'light'] as const) {
     const drawer = page.locator('.sidebar');
     await expect(drawer).toBeVisible();
     await expect(drawer.locator('.wtabs--sidebar')).toHaveCount(0);
-    await expect(drawer.getByRole('link', { name: '作品ホーム', exact: true })).toBeVisible();
+    await expect(drawer.getByRole('link', { name: '作品一覧', exact: true })).toBeVisible();
     await expect(page.locator('.wtabs--mobile').getByRole('link', { name: '更新履歴', exact: true })).toBeVisible();
     await expect(page.locator('.wtabs--mobile').getByRole('link', { name: 'エラー監視', exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -183,18 +183,25 @@ test('統合サイドバーのサービス一覧とインラインサブ階層�
   await expect(page.locator('.sidebar')).toBeVisible();
   const workTabs = page.locator('.wtabs--sidebar');
   await expect(workTabs.locator('.wtabs__item')).toHaveCount(5);
-  const overviewTab = workTabs.locator('.wtabs__item', { hasText: '概要' });
-  const overviewHref = await overviewTab.getAttribute('href');
-  expect(overviewHref).toContain(`circle=${account.circleId}`);
-  expect(overviewHref).toContain(`work=${account.workId}`);
+  const overviewTab = workTabs.getByRole('link', { name: '作品ホーム' });
+  await expect(overviewTab).toHaveAttribute('href', `/app/circles/${account.circleId}/works/${account.workId}`);
+  const positions = () => workTabs.locator('.wtabs__item').evaluateAll(items => items.map(item => item.getBoundingClientRect().y));
+  await page.evaluate(() => document.fonts.ready);
+  const initial = await positions();
   for (const name of ['リンク', 'バナー', '更新履歴', 'エラー監視']) {
-    expect(await workTabs.locator('.wtabs__item', { hasText: name }).getAttribute('href')).toMatch(/^\/app\/(?:links|banners|changelogs|clip(?:\/projects\/[^/]+\/issues)?)\?/);
+    const tab = workTabs.locator('.wtabs__item', { hasText: name });
+    await tab.click();
+    await expect(tab).toHaveClass(/is-current|is-parent/);
+    expect(await positions()).toEqual(initial);
+    expect(await tab.getAttribute('href')).toMatch(/^\/app\/(?:links|banners|changelogs|clip(?:\/projects\/[^/]+\/issues)?)\?/);
   }
 
   await page.goto(`/app/circles/${account.circleId}`, { waitUntil: 'domcontentloaded' });
-  const subNav = page.locator('.wtabs__sub');
+  const subNav = page.locator('.sidebar .nav');
+  await expect(page.locator('.sidebar').getByRole('link', { name: 'サークルホーム', exact: true })).toHaveCount(1);
+  expect(await positions()).toEqual(initial);
   await expect(subNav).toBeVisible();
-  for (const name of ['サークルホーム', '作品一覧', 'メンバー', '権限', 'サークル設定']) {
+  for (const name of ['作品一覧', 'メンバー', '権限', 'サークル設定']) {
     await expect(subNav.getByRole('link', { name, exact: true })).toBeVisible();
   }
   await expect(subNav.getByRole('link', { name: 'API 連携', exact: true })).toHaveCount(0);
@@ -264,7 +271,7 @@ test('375px: 長い作品名は折り返して横スクロールしない', asyn
   expect(normalTitleLines).toBe(1);
 
   const longTitle = 'PR298-Long-Notification-Width-Regression-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('button', { name: '作品を編集', exact: true }).click();
   const editor = page.getByRole('dialog', { name: '作品を編集', exact: true });
   await editor.getByLabel('作品名').fill(longTitle);
   const saved = page.waitForResponse(response => response.request().method() === 'PUT'
@@ -300,7 +307,7 @@ test('375px: 長い作品名は折り返して横スクロールしない', asyn
   await info.attach('long-work-title-375', { path: screenshot, contentType: 'image/png' });
 });
 
-test('390px: 概要とサークル概要のビジュアルタイルと作品グリッドが横スクロールなしで読める', async ({ page, account }) => {
+test('390px: 概要とサークルホームのツール状態と作品グリッドが横スクロールなしで読める', async ({ page, account }) => {
   await page.setViewportSize({ width: 390, height: 780 });
   const screens = [
     ['/app', '概要'],
@@ -311,7 +318,7 @@ test('390px: 概要とサークル概要のビジュアルタイルと作品グ�
     await page.goto(route, { waitUntil: 'domcontentloaded' });
     await expect(page.getByRole('heading', { name: heading, exact: true }).first()).toBeVisible();
 
-    await expect(page.locator('.overview-tools .overview-tool')).toHaveCount(4);
+    await expect(page.locator('.home-stack')).toBeVisible();
     const workTiles = page.locator('.work-tiles .work-tile');
     await expect(workTiles.first()).toBeVisible();
     await expect(workTiles.first().locator('.work-tile__dot .vdot')).toHaveCount(4);
@@ -368,7 +375,8 @@ test('3スコープ統合ナビ: スイッチャーに言語ラベルを出さ�
 
   const mgmtGroup = page.locator('.sidebar .side-mgmt-group');
   await expect(mgmtGroup).toBeVisible();
-  for (const name of ['作品ホーム', 'サークルホーム', '作品一覧', 'メンバー', '権限', 'サークル設定']) {
+  await expect(page.locator('.wtabs--sidebar').getByText('作品ホーム')).toBeVisible();
+  for (const name of ['サークルホーム', '作品一覧', 'メンバー', '権限', 'サークル設定']) {
     await expect(mgmtGroup.getByRole('link', { name, exact: true })).toBeVisible();
   }
 

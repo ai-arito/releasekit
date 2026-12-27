@@ -37,10 +37,11 @@ export function AccountPalette({ open, onClose, context }: { open: boolean; onCl
       signal.throwIfAborted();
       return { services: response.services, hasMore: response.hasMore, items: response.results.map((result): PaletteItem => ({ ...result, icon: <ServiceGlyph icon={getService(result.service).icon} size={20} />, onSelect: () => {
         const url = new URL(result.href);
-        if (result.service === "account") navigate(url.pathname + url.search, result.id === "account:action:invite" ? { state: { invite: true } } : undefined);
-        else if (result.service === "li1") navigate(`/app/links${url.search}`);
-        else if (result.service === "banner") navigate(`/app/banners${url.search}`);
-        else if (result.service === "logset") navigate(`/app/changelogs${url.search}`);
+        const options = result.id.startsWith(`${result.service}:action:create-`) ? { state: { create: true } } : undefined;
+        if (result.service === "account") navigate(url.pathname + url.search, result.id === "account:action:invite" ? { state: { invite: true } } : options);
+        else if (result.service === "li1") navigate(`/app/links${url.search}`, options);
+        else if (result.service === "banner") navigate(`/app/banners${url.search}`, options);
+        else if (result.service === "logset") navigate(`/app/changelogs${url.search}`, options);
         else if (result.service === "clip") {
           const clipPath = url.pathname.startsWith("/app/projects/")
             ? `/app/clip${url.pathname.slice("/app".length)}`

@@ -69,7 +69,7 @@ test('統合サイドバー・上部バー・モバイル下部バー: 1440/958/
     expect(metrics.topbar?.height).toBe(48);
     expect(Math.round(metrics.sidebar?.width ?? 0)).toBe(244);
     expect(metrics.items).toHaveLength(5);
-    expect(metrics.items.map(item => item.text)).toEqual(['概要', 'リンク', 'バナー', '更新履歴', 'エラー監視']);
+    expect(metrics.items.map(item => item.text)).toEqual(['作品ホーム', 'リンク', 'バナー', '更新履歴', 'エラー監視']);
     for (const item of metrics.items) {
       expect(item.height).toBeGreaterThanOrEqual(36);
     }
@@ -121,7 +121,7 @@ test('統合サイドバー・上部バー・モバイル下部バー: 1440/958/
   const drawer = page.locator('.sidebar');
   await expect(drawer).toBeVisible();
   await expect(drawer.locator('.wtabs--sidebar')).toHaveCount(0);
-  await expect(drawer.getByRole('link', { name: '作品ホーム', exact: true })).toBeVisible();
+  await expect(drawer.getByRole('link', { name: '作品一覧', exact: true })).toBeVisible();
   await expect(drawer.locator('.sidefoot button[aria-label="アカウントメニュー"]')).toBeVisible();
   await expect(drawer.locator('.sidefoot a:visible')).toHaveCount(0);
   const drawerFile = info.outputPath('drawer-375.png');

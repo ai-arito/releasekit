@@ -1,8 +1,9 @@
 import type { LandingService } from "./landing-routes";
 import { useEffect } from "react";
-import { GA_MEASUREMENT_ID, redactSensitivePath, redactSensitiveUrl } from "../../shared/tracking";
+import { GA_MEASUREMENT_ID, isSensitiveAuthPath, redactSensitivePath, redactSensitiveUrl } from "../../shared/tracking";
 
 const ENABLED = false;
+const REGISTRATION_COMPLETE = "releasekit.registrationComplete";
 
 declare global {
   interface Window {
@@ -17,7 +18,18 @@ type FunnelEvent =
   | ["link_created", { is_first: boolean }];
 
 export function trackFunnelEvent(...[name, params]: FunnelEvent): void {
-  if (!ENABLED || typeof window.gtag !== "function") return;
+  if (!ENABLED) return;
+  if (isSensitiveAuthPath(location.pathname)) {
+    if (name === "registration_complete") {
+      try {
+        sessionStorage.setItem(REGISTRATION_COMPLETE, "1");
+      } catch {
+        // Storage restrictions must not interrupt registration.
+      }
+    }
+    return;
+  }
+  if (typeof window.gtag !== "function") return;
   window.gtag("event", name, params);
 }
 
@@ -33,6 +45,7 @@ function analyticsPageReferrer(referrer = document.referrer): string | undefined
 }
 
 function refreshAnalyticsPageLocation(): void {
+  if (isSensitiveAuthPath(location.pathname) || typeof window.gtag !== "function") return;
   window.gtag("set", { page_location: analyticsPageLocation() });
 }
 
@@ -41,17 +54,7 @@ export function startTracking(): void {
   window.addEventListener("error", onError);
   window.addEventListener("unhandledrejection", onRejection);
   window.dataLayer = [];
-  // gtag.js は arguments オブジェクトのまま dataLayer に積まれることを前提にしている。
-  window.gtag = function gtag() {
-    // eslint-disable-next-line prefer-rest-params
-    window.dataLayer.push(arguments);
-  };
-  window.gtag("js", new Date());
-  const pageReferrer = analyticsPageReferrer();
-  window.gtag("config", GA_MEASUREMENT_ID, {
-    page_location: analyticsPageLocation(),
-    ...(pageReferrer ? { page_referrer: pageReferrer } : {}),
-  });
+  if (!isSensitiveAuthPath(location.pathname)) startAnalytics();
   for (const method of ["pushState", "replaceState"] as const) {
     const original = history[method].bind(history);
     history[method] = (...args: Parameters<History["pushState"]>) => {
@@ -66,8 +69,32 @@ export function startTracking(): void {
   });
 }
 
+function startAnalytics() {
+  // gtag.js は arguments オブジェクトのまま dataLayer に積まれることを前提にしている。
+  window.gtag = function gtag() {
+    if (isSensitiveAuthPath(location.pathname)) return;
+    // eslint-disable-next-line prefer-rest-params
+    window.dataLayer.push(arguments);
+  };
+  window.gtag("js", new Date());
+  const pageReferrer = analyticsPageReferrer();
+  window.gtag("config", GA_MEASUREMENT_ID, {
+    page_location: analyticsPageLocation(),
+    ...(pageReferrer ? { page_referrer: pageReferrer } : {}),
+  });
+  try {
+    if (sessionStorage.getItem(REGISTRATION_COMPLETE) === "1") {
+      sessionStorage.removeItem(REGISTRATION_COMPLETE);
+      trackFunnelEvent("registration_complete", { method: "passkey" });
+    }
+  } catch {
+    // Storage may be disabled.
+  }
+}
+
 function startClients() {
   void loadSentry().catch(() => {});
+  if (isSensitiveAuthPath(location.pathname) || typeof window.gtag !== "function") return;
   const script = document.createElement("script");
   script.async = true;
   script.src = `https://www.googletagmanager.com/gtag/js?id=${GA_MEASUREMENT_ID}`;

@@ -21,7 +21,6 @@ import { sanitizeSentryBreadcrumb, sanitizeSentryEvent, CLIP_TELEMETRY } from ".
 import type { AppEnv, Bindings } from "./types";
 
 const app = new Hono<AppEnv>();
-const PUBLIC_MEDIA_PATH_PREFIX = "/public/v2/media/";
 
 app.use("*", async (c, next) => {
   const requestId = c.req.header("CF-Ray") ?? crypto.randomUUID();
@@ -34,7 +33,7 @@ app.use("*", async (c, next) => {
   await next();
   c.header(
     "Cross-Origin-Resource-Policy",
-    c.req.path.startsWith(PUBLIC_MEDIA_PATH_PREFIX) ? "cross-origin" : "same-origin",
+    c.req.path.startsWith("/public/") ? "cross-origin" : "same-origin",
   );
 });
 

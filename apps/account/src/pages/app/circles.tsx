@@ -1,3 +1,4 @@
+import { useQuickCreate } from "../../lib/use-quick-create";
 import { Text } from '@astryxdesign/core/Text';
 import { Surface } from '@service-arito/ui';
 import { ArrowCounterClockwise, Plus, Trash, UsersThree } from "@phosphor-icons/react";
@@ -18,6 +19,7 @@ export function CirclesPage() {
   const { href, context } = useAccountNavigation();
   const { snapshot, refresh } = useAccount();
   const [open, setOpen] = useState(false);
+  useQuickCreate(true, () => setOpen(true));
   const [restoreTarget, setRestoreTarget] = useState<DeletionRequestedCircle | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);

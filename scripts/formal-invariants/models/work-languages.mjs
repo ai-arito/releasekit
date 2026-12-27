@@ -1,8 +1,8 @@
-// Synced at 60e9f7c5. A prepared Banner write and an Account edit use separate databases.
+// A prepared Banner write and an Account edit use separate databases.
 const actions = [
-  { name: "validate", label: "Banner 利用言語を照会", enabled: s => s.checked === null,
-    step: s => ({ ...s, checked: !s.english }) },
-  { name: "publish", label: "準備済みの英語版を保存", enabled: s => !s.english && !s.committed,
+  { name: "validate", label: "使用言語を確認し英語の保存を停止", enabled: s => s.checked === null,
+    step: s => ({ ...s, checked: !s.english, fenced: !s.english }) },
+  { name: "publish", label: "準備済みの英語版を保存", enabled: s => !s.english && !s.fenced,
     step: s => ({ ...s, english: true }) },
   { name: "commit", label: "Account で日本語のみに変更", enabled: s => s.checked === true && !s.committed,
     step: s => ({ ...s, committed: true, syncEnglish: false }) },
@@ -10,13 +10,13 @@ const actions = [
 export const model = {
   id: "I2-work-languages", domain: "account", title: "作品言語とバナーの整合性",
   codeRefs: ["apps/account/worker/core/work-language-sync.ts:126-163",
-    "apps/account/worker/core/work-language-sync.ts:261-310", "apps/account/worker/core/work-language-sync.ts:396-410",
-    "packages/banner-core/src/work-languages.ts:45-75", "packages/banner-core/src/banners.ts:1051-1094",
-    "packages/banner-core/src/banners.ts:1150-1161", "packages/logset-core/src/changelogs.ts:679-688"],
+    "apps/account/worker/core/work-language-sync.ts:261-310", "apps/account/worker/core/work-language-sync.ts:396-428",
+    "packages/banner-core/src/work-languages.ts:184-254", "packages/banner-core/src/banner-mutations.ts:272-319",
+    "packages/banner-core/src/banner-mutations.ts:357-368", "packages/logset-core/src/changelogs.ts:679-688"],
   assumptions: ["主言語ja、追加言語en。作品1件、変更1件、準備済みバナー1件。Logset出力なし。",
-    "Bannerの照会後の同期判定を照会結果として記録。認可・時限確認は成功。Accountコミット直後まで。"],
+    "検証と絞り込みは同一バッチ。認可・時限確認は成功。Accountコミット後の保存も対象。"],
   bounds: { maxStates: 32 },
-  initialStates: () => [{ checked: null, english: false, committed: false, syncEnglish: true }],
+  initialStates: () => [{ fenced: false, checked: null, english: false, committed: false, syncEnglish: true }],
   actions,
   invariants: [
     { id: "I2.locale", name: "使用中の言語を除外しない", harm: "保存済みの英語バナーと作品の言語が一致しなくなる。",
@@ -27,6 +27,10 @@ export const model = {
       check: s => s.syncEnglish === !s.committed },
   ],
   mutants: [
+    { name: "保存時の言語制限を欠落", targetInvariantId: "I2.locale",
+      actions: actions.map(a => a.name === "publish" ? { ...a, enabled: s => !s.english } : a) },
+    { name: "検証時の絞り込みを欠落", targetInvariantId: "I2.locale",
+      actions: actions.map(a => a.name === "validate" ? { ...a, step: s => ({ ...s, checked: !s.english }) } : a) },
     { name: "検証結果を無視", targetInvariantId: "I2.validation",
       actions: actions.map(a => a.name === "commit" ? { ...a, enabled: s => s.checked !== null && !s.committed } : a) },
     { name: "同期行の変更を欠落", targetInvariantId: "I2.head",

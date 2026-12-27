@@ -1,3 +1,4 @@
+import { transientD1Response } from "@service-arito/brand";
 import { isPublicUninstrumentedRequest } from "./request-telemetry";
 import * as Sentry from "@sentry/cloudflare";
 import type { Context, MiddlewareHandler } from "hono";
@@ -52,6 +53,8 @@ export function jsonData<T>(c: Context<AppEnv>, data: T, status: 200 | 201 | 202
   return c.json({ data }, status);
 }
 
+export { isTransientD1Error } from "@service-arito/brand";
+
 export async function errorResponse(c: Context<AppEnv>, error: unknown): Promise<Response> {
   c.header("Cache-Control", "private, no-store");
   c.header("Cloudflare-CDN-Cache-Control", "no-store");
@@ -61,6 +64,8 @@ export async function errorResponse(c: Context<AppEnv>, error: unknown): Promise
     return c.newResponse(response.body, response);
   }
 
+  const overloaded = transientD1Response(error, c.req.path, { requestId: c.get("requestId") });
+  if (overloaded) return c.newResponse(overloaded.body, overloaded);
   if (!isPublicUninstrumentedRequest(c.req.raw)) Sentry.captureException(error);
   const message = error instanceof Error ? error.message : String(error);
   console.error(JSON.stringify({

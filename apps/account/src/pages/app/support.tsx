@@ -4,14 +4,13 @@ import { ActionLink } from '../../components/ui';
 import { Surface } from '@service-arito/ui';
 import { ChatCircleText, EnvelopeSimple, ArrowSquareOut } from "@phosphor-icons/react";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { Outlet, useLocation, useSearchParams } from "react-router-dom";
 import { getService } from "@service-arito/brand";
 import { SUPPORT_EMAIL, type UnifiedServiceId } from "@service-arito/brand/contracts";
-import { Button, LoadErrorScreen, OutsideLayout, PageHeading, ServiceGlyph } from "@service-arito/ui";
+import { Button, OutsideLayout, PageHeading, ServiceGlyph } from "@service-arito/ui";
 import { AccountProvider } from "../../context/account-context";
 import { AppShell } from "../../layouts/app-shell";
-import { api, ApiClientError } from "../../lib/api";
 import { useFeedback } from "../../components/feedback-button";
 import { Field, LoadingScreen, Notice, Select } from "../../components/ui";
 
@@ -100,16 +99,15 @@ export function SupportPage() {
   </>;
 }
 export function SupportEntry() {
-  const [state, setState] = useState<"loading" | "signed-in" | "public" | "failed">("loading");
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    const abort = new AbortController(); setState("loading");
-    void api("/account/me", { signal: abort.signal }).then(() => setState("signed-in")).catch(error => {
-      if (!abort.signal.aborted) setState(error instanceof ApiClientError && error.status === 401 ? "public" : "failed");
-    });
-    return () => abort.abort();
-  }, [attempt]);
-  if (state === "loading") return <LoadingScreen label="サポートを読み込んでいます" />;
-  if (state === "failed") return <LoadErrorScreen service="account" termsHref="/terms" privacyHref="/privacy" supportHref={`mailto:${SUPPORT_EMAIL}`} onPrimary={() => setAttempt(n => n + 1)} />;
-  return state === "signed-in" ? <AccountProvider><AppShell /></AccountProvider> : <OutsideLayout service="account" termsHref="/terms" privacyHref="/privacy"><div className="public-support"><Outlet /></div></OutsideLayout>;
+  return <AccountProvider
+    unauthenticatedFallback={
+      <OutsideLayout service="account" termsHref="/terms" privacyHref="/privacy">
+        <div className="public-support"><Outlet /></div>
+      </OutsideLayout>
+    }
+    loadingScreen={<LoadingScreen label="サポートを読み込んでいます" />}
+    loadErrorSupportHref={`mailto:${SUPPORT_EMAIL}`}
+  >
+    <AppShell />
+  </AccountProvider>;
 }

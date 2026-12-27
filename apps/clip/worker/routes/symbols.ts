@@ -599,6 +599,7 @@ async function handleChunkUpload(
       projectId: scopeOwnerId,
       incomingBytes,
       existingSize: usage.existing_bytes,
+      globalReserveBytes: Math.max(0, deltaBytes),
       extraProjectBytes: usage.chunk_bytes,
       incomingRelease: "",
       projectMaxBytes,

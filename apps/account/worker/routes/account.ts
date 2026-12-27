@@ -26,10 +26,6 @@ import {
 import { accountDeletionBlockers, revokeUserGrants, revokeAllUserAccess } from "../core/deletion";
 import { deletesAt, restorableCirclesStatement, type RestorableCircleRow } from "../core/restoration";
 import {
-  deliverServiceDeletionNotifications,
-  memberCircleDeletionNotificationStatements,
-} from "../core/service-deletion-notifications";
-import {
   ApiError,
   CHALLENGE_COOKIE,
   REAUTHENTICATION_COOKIE,
@@ -928,7 +924,6 @@ account.delete("/me", async (c) => {
              )
          )`,
       ).bind(current, current, user.id, user.id),
-      ...memberCircleDeletionNotificationStatements(c.env.DB, { userId: user.id, occurredAt: current }),
       c.env.DB.prepare(
         "UPDATE users SET status = 'deletion_requested', deletion_requested_at = ?, updated_at = ? WHERE id = ?",
       ).bind(current, current, user.id),
@@ -944,7 +939,6 @@ account.delete("/me", async (c) => {
   clearSessionCookie(c);
   await revokeUserGrants(c.env, user.id);
   const scheduledDeletionAt = deletesAt(current);
-  c.executionCtx.waitUntil(deliverServiceDeletionNotifications(c.env));
   c.executionCtx.waitUntil(
     sendAccountDeletionRequestedEmail(c.env, {
       email: user.email,

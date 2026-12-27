@@ -30,7 +30,7 @@ OAuth はクライアントが自動で見つけます。ReleaseKit にログイ
 
 ## ツール
 
-- `logset_list_changelog_outputs`: 出力の一覧。公開JSONの `jsonUrl` と、発行済みなら `li1Url` を返します。
+- `logset_list_changelog_outputs`: 出力の一覧。公開JSONの `jsonUrl` と、発行済みなら `li1Url` を返します。更新日時の新しい順に最大100件を返します。続きは `offset`（0、100、200…）で取得できます。`workId` を指定すると、その作品の出力だけを取得できます。
 - `logset_configure_changelog_output`: 更新種別と任意項目（タイトル・対象プラットフォーム・リリースチャンネル）を設定します。出力がなければ作成します。
 - `logset_delete_changelog_output`: 出力と、その更新履歴をすべて削除します。
 - `logset_list_changelog_entries`: 更新履歴を公開日時の新しい順に100件ずつ返します。`hasMore` が `true` なら `offset` を100増やして次を取得します。

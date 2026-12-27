@@ -294,9 +294,6 @@
     .chip-input input { font-size: 16px; }
     .toggle-chip, .removable-chip, .chip-input, .suggestion-chip, .type-filter-chip { min-height: var(--hit); }
     .removable-chip .icon-btn, .chip-input .icon-btn { width: var(--hit); height: var(--hit); }
-    .modal__foot { flex-wrap: nowrap; }
-    .modal__foot > div { display: flex; flex-wrap: nowrap; align-items: center; justify-content: flex-end !important; gap: var(--space-2); width: 100%; }
-    .modal__foot .btn { flex: 0 1 auto; min-width: 0; white-space: normal; }
     .guide-topbar { padding: 0 var(--space-4); }
     .guide-docs-layout { padding: var(--space-5) var(--space-4) var(--space-12); }
     .guide-article__header h1 { font-size: var(--text-2xl); }

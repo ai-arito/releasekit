@@ -61,6 +61,12 @@ test('account integrated /app/banners supports SPA navigation, banner create wit
   // Banner appears in grid and preview image loads from /api/v1/banner/banners/:id/media/ja
   const card = page.locator('.banner-card').filter({ hasText: 'E2E 統合バナー' });
   await expect(card).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const add = page.locator('.page-head__actions .btn--primary');
+  await expect(add).toBeVisible();
+  expect(await add.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.setViewportSize({ width: 1440, height: 900 });
   const previewImg = card.locator('img').first();
   await expect(previewImg).toHaveAttribute('src', /\/api\/v1\/banner\/banners\/.+\/media\/ja\?v=/);
   const previewSrc = await previewImg.getAttribute('src');
@@ -177,6 +183,8 @@ test('account integrated /app/banners supports SPA navigation, banner create wit
   const search = dialog.locator('#banner-search');
   await expect(search).toHaveValue('E');
   await dialog.locator('#banner-state-filter').selectOption('active');
+  await expect(page).toHaveURL(url => url.searchParams.get('state') === 'active');
+  await search.click();
   await search.press('End');
   await search.pressSequentially('2E');
   await expect(search).toBeFocused();
@@ -213,6 +221,33 @@ test('account integrated /app/banners supports SPA navigation, banner create wit
   await deleteDialog.getByRole('button', { name: '削除', exact: true }).click();
   expect((await deleteRes).status()).toBe(200);
   await expect(card).toHaveCount(0);
+});
+
+test('work language fence restores Banner after Account rollback and narrows on retry', async ({ page, account }) => {
+  const { circleId, workId } = account;
+  const update = (locales: string[]) => page.request.put(`/api/v1/circles/${circleId}/works/${workId}/languages`, {
+    headers: { Origin: new URL(page.url()).origin },
+    data: { primaryLocale: 'ja', locales },
+  });
+  expect((await update(['ja', 'en'])).ok()).toBeTruthy();
+  const source = openTestDatabase('users');
+  const banner = openTestDatabase('banners');
+  const settings = () => banner.prepare('SELECT locales_json FROM work_language_settings WHERE work_id=?').get(workId);
+  try {
+    source.exec(`CREATE TRIGGER fail_language_commit BEFORE UPDATE OF enabled_locales_json ON works
+      WHEN OLD.id = '${workId}' BEGIN SELECT RAISE(ABORT, 'rollback'); END`);
+    const failed = await update(['ja']);
+    expect(failed.status()).toBe(503);
+    expect((await failed.json()).error.code).toBe('WORK_LANGUAGE_STORAGE_UNAVAILABLE');
+    expect(settings()).toEqual({ locales_json: '["ja","en"]' });
+    source.exec('DROP TRIGGER fail_language_commit');
+    expect((await update(['ja'])).ok()).toBeTruthy();
+    expect(settings()).toEqual({ locales_json: '["ja"]' });
+  } finally {
+    source.exec('DROP TRIGGER IF EXISTS fail_language_commit');
+    source.close();
+    banner.close();
+  }
 });
 
 test('banner pages keep translations and reset work search and page when switching circles', async ({ page, account }) => {

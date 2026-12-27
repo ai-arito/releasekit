@@ -1,4 +1,4 @@
-// Snapshot at 60e9f7c5. R2 object versions have distinct UUID keys.
+// R2 object versions have distinct UUID keys.
 function transitions(fault) {
   const actions = [];
   function add(name, label, enabled, step) {
@@ -19,10 +19,13 @@ function transitions(fault) {
   add('purge', 'R2.delete retired key', s => s.write === 'marked', s => ({ ...s, write: 'gone' }));
   add('get', 'R2.get using snapshot key', s => s.read === 'allowed',
     s => ({ ...s, read: s.snapshot === 'old' && s.write === 'gone' ? 'missing' : 'found' }));
-  add('respond', 'Map missing object to 404', s => ['missing', 'found'].includes(s.read),
+  add('refresh', 'Recheck the joined row once after a missing object', s => s.read === 'missing' && fault !== 'stale',
+    s => ({ ...s, snapshot: s.row, read: s.row === 'new' && s.row !== s.snapshot ? 'retry' : '404' }));
+  add('retry', 'R2.get replacement key', s => s.read === 'retry', s => ({ ...s, read: 'found' }));
+  add('respond', 'Return the media or fail without a retry', s => s.read === 'found' || (fault === 'stale' && s.read === 'missing'),
     s => ({ ...s, read: s.read === 'found' ? '200' : '404' }));
   add('headers', 'Set max-age from secondsUntil', s => s.remaining != null && s.ttl == null,
-    s => ({ ...s, ttl: Math.min(604800, Math.max(1, Math.ceil(s.remaining / 1000))) }));
+    s => ({ ...s, ttl: Math.min(604800, Math.max(0, (fault === 'roundUp' ? Math.ceil : Math.floor)(s.remaining / 1000))) }));
   add('validate', 'Validate linked variants against the primary locale', s => !!s.primary && s.accepted == null,
     s => ({ ...s, accepted: s.primary === 'explicit' || (fault === 'self' && s.primary === 'linked') }));
   return actions;
@@ -31,12 +34,12 @@ function transitions(fault) {
 const model = {
   id: 'I9-banner-media', domain: 'banner', title: 'Media origin, expiry and locale links',
   codeRefs: [
-    'packages/banner-core/src/banners.ts:784-814', 'packages/banner-core/src/banners.ts:998-1024',
-    'packages/banner-core/src/banners.ts:1069-1094', 'packages/banner-core/src/banners.ts:1270-1279',
-    'packages/banner-core/src/banners.ts:1331-1343', 'packages/banner-core/src/banners.ts:1490-1513',
-    'packages/banner-core/src/banners.ts:1551-1566', 'packages/banner-core/src/banners.ts:1646-1659',
+    'packages/banner-core/src/banner-shared.ts:492-522', 'packages/banner-core/src/banner-mutations.ts:205-231',
+    'packages/banner-core/src/banner-mutations.ts:276-301', 'packages/banner-core/src/banner-mutations.ts:469-478',
+    'packages/banner-core/src/banner-mutations.ts:530-542', 'packages/banner-core/src/banner-delivery.ts:150-207',
+    'packages/banner-core/src/banner-mutations.ts:578-597', 'packages/banner-core/src/banner-delivery.ts:285-330',
     'packages/banner-core/src/banner-cache.ts:8', 'packages/banner-core/src/banner-cache.ts:101-104',
-    'apps/banner/worker/routes/public.ts:127-131',
+    'apps/banner/worker/routes/public.ts:131-135',
   ],
   assumptions: [
     'One work variant, fixed eligible owner, no range request. Pause and window evaluated at origin snapshot. No CDN hits.',
@@ -48,7 +51,7 @@ const model = {
   initialStates: () => [
     ...['replace', 'delete'].map(write => ({ row: 'old', read: 'idle', write, continuous: write === 'replace' })),
     ...['paused', 'future', 'expired', 'deleted'].map(row => ({ row, read: 'idle' })),
-    ...[1, 1000, 604801000].map(remaining => ({ remaining })),
+    ...[1, 999, 1000, 604801000].map(remaining => ({ remaining })),
     ...['explicit', 'linked', 'missing'].map(primary => ({ primary })),
   ],
   actions: transitions(),
@@ -63,6 +66,8 @@ const model = {
       harm: 'Cached media can outlast the deadline.', check: s => s.ttl == null || s.ttl * 1000 <= s.remaining },
   ],
   mutants: [
+    { name: 'skip refresh', targetInvariantId: 'I9-available', actions: transitions('stale') },
+    { name: 'round freshness up', targetInvariantId: 'I9-expiry', actions: transitions('roundUp') },
     { name: 'skip pause', targetInvariantId: 'I9-active', actions: transitions('pause') },
     { name: 'allow self reference', targetInvariantId: 'I9-default', actions: transitions('self') },
   ],

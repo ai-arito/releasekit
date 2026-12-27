@@ -13,7 +13,7 @@ test("link destinations reject local hosts and allow public addresses", () => {
 
 test("redirects honor schedule boundaries without cron and preserve manual edits", async (t) => {
   const root = resolve(import.meta.dirname, "..");
-  const modulesRoot = resolve(root, "dist/li1_arito");
+  const modulesRoot = resolve(root, "dist/releasekit_li1");
   const mf = new Miniflare(convertV4MiniflareOptions({
     workers: [{
       name: "releasekit-li1",
@@ -59,27 +59,47 @@ test("redirects honor schedule boundaries without cron and preserve manual edits
       assert.match(res.headers.get("Cache-Control"), new RegExp("max-age=" + Math.min(60, ttl) + ","));
       assert.ok(res.headers.get("Cache-Tag").includes("li1-link-"));
     };
+    const { updateLink } = loadCore("packages/li1-core/src/links.ts");
+    const runtime = { db, ...origins, limitOperation() {}, flushPublicCachePurges() {} };
+    const auth = { account: { id: "user" }, circles: [{ id: "11111111-1111-4111-8111-111111111111", permissions: ["link.update"], works: [] }] };
+    const edit = patch => updateLink(runtime, auth, { linkId: "1", ...patch });
     await check("base", 300);
     const now = Date.now();
     await db.prepare("INSERT INTO link_schedules SELECT 's',id,circle_id,'https://example.com/sale',?,?,NULL,NULL,'user',1 FROM links").bind(now + 30000, now + 50000).run();
-    await check("base", 30);
+    await edit({ destinationUrl: "https://example.com/early" });
+    await check("early", 30);
     await db.prepare("UPDATE link_schedules SET switch_at = 1, revert_at = ?").bind(Date.now() + 50000).run();
+    await edit({ memo: "Keep this schedule" });
     await check("sale", 50);
     await db.prepare("UPDATE link_schedules SET revert_at = 2").run();
-    await check("base", 300);
+    await check("early", 300);
     await db.prepare("UPDATE link_schedules SET switched_at = 1, revert_url = 'https://example.com/base'").run();
     await db.prepare("UPDATE links SET destination_url = 'https://example.com/sale'").run();
     await check("base", 300);
-    await db.prepare("UPDATE links SET destination_url = 'https://example.com/manual'").run();
+    await edit({ destinationUrl: "https://example.com/manual" });
+    assert.equal(await db.prepare("SELECT switched_at FROM link_schedules").first("switched_at"), 1);
     await check("manual", 300);
 
-    await db.prepare("UPDATE link_schedules SET switched_at = NULL, revert_url = NULL, revert_at = NULL").run();
     await db.prepare("UPDATE cache_purge_slot SET attempted_at = ?").bind(Date.now()).run();
     const worker = await mf.getWorker();
-    const result = await worker.scheduled({ cron: "*/30 * * * *", scheduledTime: Date.now() });
-    assert.equal(result.outcome, "ok");
+    const cron = async () => {
+      const result = await worker.scheduled({ cron: "*/30 * * * *", scheduledTime: Date.now() });
+      assert.equal(result.outcome, "ok");
+      assert.equal(await db.prepare("SELECT * FROM link_schedules").first(), null);
+    };
+    await cron();
+    await check("manual", 300);
+
+    const schedule = () => db.prepare("INSERT INTO link_schedules SELECT 's',id,circle_id,'https://example.com/sale',1,NULL,NULL,NULL,'user',1 FROM links").run();
+    await schedule();
+    await edit({ destinationUrl: "https://example.com/late" });
+    await check("late", 300);
+    await cron();
+    await check("late", 300);
+
+    await schedule();
+    await cron();
     assert.equal(await db.prepare("SELECT destination_url FROM links").first("destination_url"), "https://example.com/sale");
-    assert.equal(await db.prepare("SELECT * FROM link_schedules").first(), null);
     assert.match(await db.prepare("SELECT tag FROM cache_purges").first("tag"), /^li1-link-/);
     await check("sale", 300);
   } finally {

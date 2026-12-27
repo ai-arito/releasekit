@@ -181,6 +181,88 @@ function revisionConflict() {
   return new BannerApiError(409, "WORK_LANGUAGE_REVISION_CONFLICT", "最新の言語設定を確認できませんでした。");
 }
 
+function languageCheck(db: D1Database, input: SettingsFrame, receiptKey?: (string | number)[]) {
+  return db.prepare(`INSERT INTO banner_mutation_checks (valid)
+     SELECT CASE WHEN
+       NOT EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND circle_id <> ?)
+       AND NOT EXISTS (SELECT 1 FROM banners WHERE scope = 'work' AND work_id = ? AND circle_id <> ?)
+       AND NOT EXISTS (
+         SELECT 1 FROM banner_variants variant JOIN banners banner ON banner.id = variant.banner_id
+         WHERE banner.scope = 'work' AND banner.work_id = ?
+           AND variant.locale NOT IN (SELECT value FROM json_each(?))
+       )
+       AND (NOT EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND primary_locale <> ?)
+         OR (NOT EXISTS (
+           SELECT 1 FROM banners banner JOIN banner_variants variant ON variant.banner_id = banner.id
+           WHERE banner.scope = 'circle' AND banner.circle_id = ? AND variant.use_default_content = 1
+         ) AND NOT EXISTS (
+           SELECT 1 FROM banners banner JOIN banner_variants linked ON linked.banner_id = banner.id
+           WHERE banner.scope = 'work' AND banner.work_id = ? AND linked.use_default_content = 1
+             AND NOT EXISTS (
+               SELECT 1 FROM banner_variants source WHERE source.banner_id = banner.id
+                 AND source.locale = ? AND source.use_default_content = 0
+             )
+         ))) THEN 1 ELSE 0 END ${receiptKey ? `WHERE ${MARKER}` : ""}`).bind(input.workId, input.circleId, input.workId, input.circleId, input.workId, JSON.stringify(input.locales), input.workId, input.primaryLocale, input.circleId, input.workId, input.primaryLocale, ...(receiptKey ?? []));
+}
+
+// Migration 0015 requires a matching active receipt. Keep the delivered revision
+// and its cache state intact while the batch installs a provisional locale set.
+function provisionalSettings(db: D1Database, input: SettingsFrame, primary: string, locales: string, stamp: number) {
+  const parked = crypto.randomUUID();
+  return [
+    db.prepare("UPDATE work_language_receipts SET work_id = ? WHERE work_id = ? AND circle_id = ?")
+      .bind(parked, input.workId, input.circleId),
+    db.prepare(`INSERT INTO work_language_receipts
+      (work_id,circle_id,revision,operation_id,primary_locale,locales_json,payload_hash,write_active,applied_at)
+      VALUES (?,?,0,NULL,?,?,?,1,?)`).bind(input.workId, input.circleId, primary, locales, input.payloadHash, stamp),
+    db.prepare(`INSERT INTO work_language_settings (work_id,circle_id,primary_locale,locales_json,updated_at)
+      VALUES (?,?,?,?,?) ON CONFLICT(work_id) DO UPDATE SET
+      primary_locale=excluded.primary_locale, locales_json=excluded.locales_json, updated_at=excluded.updated_at`)
+      .bind(input.workId, input.circleId, primary, locales, stamp),
+    db.prepare("DELETE FROM work_language_receipts WHERE work_id = ? AND write_active = 1").bind(input.workId),
+    db.prepare("UPDATE work_language_receipts SET work_id = ? WHERE work_id = ?").bind(input.workId, parked),
+  ];
+}
+
+export async function fenceWorkLanguages(runtime: BannerRuntime, input: SettingsFrame,
+  before: Pick<SettingsFrame, "primaryLocale" | "locales"> | null) {
+  const db = runtime.db;
+  const current = await currentSettings(db, input.workId);
+  const allowed = new Set<string>(input.locales);
+  const locales: string[] = current ? JSON.parse(current.locales_json) : input.locales;
+  const narrowed = JSON.stringify(locales.filter(locale => allowed.has(locale)));
+  const stamp = Math.max(now(), (current?.updated_at ?? 0) + 1);
+  const unchanged = (expected: number | null) => db.prepare(`INSERT INTO banner_mutation_checks (valid)
+    SELECT (SELECT updated_at FROM work_language_settings WHERE work_id = ?) IS ?`).bind(input.workId, expected);
+  const clear = db.prepare("DELETE FROM banner_mutation_checks");
+  try {
+    if (current && narrowed === current.locales_json) {
+      await db.batch([unchanged(current.updated_at), languageCheck(db, input), clear]);
+      return async () => {};
+    }
+    await db.batch([
+      unchanged(current?.updated_at ?? null),
+      languageCheck(db, input),
+      ...provisionalSettings(db, input, current?.primary_locale ?? input.primaryLocale, narrowed, stamp),
+      clear,
+    ]);
+  } catch (error) {
+    if (String(error).includes("BANNER_CONFLICT")) throw new BannerApiError(409, "BANNER_CONFLICT", "別の操作で更新されています。最新の内容を読み込んでください。");
+    throw error;
+  }
+  return async () => {
+    const previous = before
+      ? { primary_locale: before.primaryLocale, locales_json: JSON.stringify(before.locales) }
+      : current;
+    const restore = previous ? provisionalSettings(db, input, previous.primary_locale, previous.locales_json, stamp + 1)
+      : [db.prepare("DELETE FROM work_language_settings WHERE work_id = ? AND circle_id = ?").bind(input.workId, input.circleId)];
+    await db.batch([unchanged(stamp), ...restore, clear]);
+  };
+}
+
+// Outlast Account's 10 s operation deadline before reopening fenced locales.
+const FENCE_REPAIR_MIN_AGE_MS = 15_000;
+
 export async function applyWorkLanguageChange(
   runtime: BannerRuntime,
   input: ApplyFrame,
@@ -213,29 +295,22 @@ export async function applyWorkLanguageChange(
     ON CONFLICT(work_id) DO UPDATE SET revision=excluded.revision,operation_id=excluded.operation_id,
       primary_locale=excluded.primary_locale,locales_json=excluded.locales_json,payload_hash=excluded.payload_hash,
       write_active=1,applied_at=excluded.applied_at,cache_pending=1,cache_last_attempt_at=excluded.cache_last_attempt_at
-    WHERE excluded.revision > work_language_receipts.revision AND excluded.circle_id = work_language_receipts.circle_id`)
-    .bind(input.workId,input.circleId,input.revision,input.operationId,input.primaryLocale,JSON.stringify(input.locales),input.payloadHash,timestamp,timestamp),
-    runtime.db.prepare(`INSERT INTO banner_mutation_checks (valid)
-     SELECT CASE WHEN
-       NOT EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND circle_id <> ?)
-       AND NOT EXISTS (SELECT 1 FROM banners WHERE scope = 'work' AND work_id = ? AND circle_id <> ?)
-       AND NOT EXISTS (
-         SELECT 1 FROM banner_variants variant JOIN banners banner ON banner.id = variant.banner_id
-         WHERE banner.scope = 'work' AND banner.work_id = ?
-           AND variant.locale NOT IN (SELECT value FROM json_each(?))
-       )
-       AND (NOT EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = ? AND primary_locale <> ?)
-         OR (NOT EXISTS (
-           SELECT 1 FROM banners banner JOIN banner_variants variant ON variant.banner_id = banner.id
-           WHERE banner.scope = 'circle' AND banner.circle_id = ? AND variant.use_default_content = 1
-         ) AND NOT EXISTS (
-           SELECT 1 FROM banners banner JOIN banner_variants linked ON linked.banner_id = banner.id
-           WHERE banner.scope = 'work' AND banner.work_id = ? AND linked.use_default_content = 1
-             AND NOT EXISTS (
-               SELECT 1 FROM banner_variants source WHERE source.banner_id = banner.id
-                 AND source.locale = ? AND source.use_default_content = 0
-             )
-         ))) THEN 1 ELSE 0 END WHERE ${MARKER}`).bind(input.workId, input.circleId, input.workId, input.circleId, input.workId, JSON.stringify(input.locales), input.workId, input.primaryLocale, input.circleId, input.workId, input.primaryLocale, ...receiptKey),
+    WHERE excluded.circle_id = work_language_receipts.circle_id AND (
+      excluded.revision > work_language_receipts.revision OR (
+        excluded.revision = work_language_receipts.revision
+        AND excluded.operation_id = work_language_receipts.operation_id
+        AND excluded.payload_hash = work_language_receipts.payload_hash
+        AND (
+          NOT EXISTS (SELECT 1 FROM work_language_settings WHERE work_id = excluded.work_id)
+          OR EXISTS (SELECT 1 FROM work_language_settings
+            WHERE work_id = excluded.work_id AND updated_at <= ?
+              AND (locales_json <> excluded.locales_json OR primary_locale <> excluded.primary_locale))
+        )
+      )
+    )`)
+    .bind(input.workId, input.circleId, input.revision, input.operationId, input.primaryLocale,
+      JSON.stringify(input.locales), input.payloadHash, timestamp, timestamp, timestamp - FENCE_REPAIR_MIN_AGE_MS),
+    languageCheck(runtime.db, input, receiptKey),
     runtime.db.prepare(`UPDATE banner_variants AS linked
      SET (destination_url, media_key, media_type, content_type, file_name, byte_size) = (
        SELECT source.destination_url, source.media_key, source.media_type, source.content_type,

@@ -38,18 +38,24 @@
     "deploy:check:all": "npm run deploy:check:account && npm run deploy:check:li1 && npm run deploy:check:banner && npm run deploy:check:clip",
     "verify:invariants": "node scripts/formal-invariants/run.mjs",
     "verify:invariants:repro": "npm run build:shared && node --test scripts/formal-invariants/repro/track-a.test.mjs scripts/formal-invariants/repro/track-b.test.mjs",
-    "test:pbt": "npm run build:shared && node --test scripts/property-tests/suites/account-auth-nav.test.mjs scripts/property-tests/suites/clip-parsers.test.mjs scripts/property-tests/suites/li1-banner-logset.test.mjs",
+    "test:pbt": "npm run build:shared && node --test scripts/property-tests/suites/account-auth-nav.test.mjs scripts/property-tests/suites/clip-parsers.test.mjs scripts/property-tests/suites/li1-banner-logset.test.mjs scripts/property-tests/suites/edge-d1.test.mjs",
+    "lint:guards": "node scripts/check-repo-guards.mjs",
+    "test:guards": "node --test scripts/check-repo-guards.test.mjs",
+    "test:workers": "npm run build:shared && node --test --test-concurrency=2 apps/banner/tests/logset-edge.test.mjs apps/clip/tests/clip-hub-catalog.test.mjs apps/clip/tests/clip-raw-scope.test.mjs apps/clip/tests/clip-symbol-races.test.mjs apps/clip/tests/clip-v3-phase1.test.mjs apps/clip/tests/clip-v3-phase2.test.mjs apps/clip/tests/clip-v3-phase3.test.mjs apps/clip/tests/clip-v3-wave1.test.mjs apps/clip/tests/clip-v3-wave2.test.mjs apps/clip/tests/clip-v3-wave3.test.mjs apps/clip/tests/e2e/error-plugins/collector.test.mjs apps/clip/tests/plugin-builder.test.mjs apps/clip/tests/sentry-store-units.test.mjs apps/li1/tests/destination.test.mjs apps/li1/tests/public-redirect.test.mjs",
     "preshared:check": "npm run build:shared"
   },
   "overrides": {
-    "sharp": "0.35.5",
+    "sharp": "0.35.6",
     "@cloudflare/vitest-pool-workers": {
-      "miniflare": "5.20261201.0-beta",
-      "wrangler": "^4.171.0",
+      "miniflare": "5.20261217.1",
+      "wrangler": "^4.177.0",
       "zod": "^4.6.7"
     }
   },
   "engines": {
     "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "oxc-parser": "0.152.0"
   }
 }

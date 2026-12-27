@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "name": "@service-arito/brand",
-  "version": "5.3.1",
-  "sourceIntegrity": "6a5f73dc6fbd7a86081d3f57f16518a6960c298f7a7209c5254891ec9e5bc2ae",
+  "version": "5.3.6",
+  "sourceIntegrity": "db961f7b46b70b684709dd2add569e0fa9c1fc1d3423bcb1b4aa3518ad35e370",
   "files": {
     "assets/account.svg": "273f967ff0ebc0a34ab8ad33e525d084753d33d96b7e6413db4131ad4e216dba",
     "assets/banner.svg": "24494817efb747c62895146c8371b107ac9510e3bb2778d43f5c8ead95953bcb",
@@ -11,10 +11,11 @@
     "assets/li1.svg": "85eb9d96ec7507fc3fc27e6dc9d4b884b928d15b53f20deff995c6fb0ff6a894",
     "assets/logset.svg": "a0d02a7856a8b2a583da29d598adc7d6471076ef8c335c01da5984751f5304f7",
     "icon-outlines.json": "7e4be95c4e9eca2684708353e41ed15f0c3c3328a801deb65026730b37d48633",
-    "package.json": "1fb526b7f424e945a0a4b488b709a9c35a969693ad41e0d626f37d7ef3162b9f",
+    "package.json": "514641c13e4f37082c7b6e91374ad1315edada59f21c9964a74c396bf153ad46",
     "src/context.ts": "067735a6b0a3f0ffac85b6e52e217bad30e3122e91504d28bf1023d7f90b68b5",
-    "src/contracts.ts": "ca62608f7dfac7d98ca34c26914abb08c2c078174418259eb55f6c297bb4e370",
-    "src/index.ts": "736676104d0c42741baa52fa33f953dd4d2b5b98d6c8af3af0a685614fcf5e9b",
+    "src/contracts.ts": "4ef0e63d0723ac0d3671e2a66542be63d557604c265820418cfa2985f33353b8",
+    "src/d1.ts": "cfde2e8a93a034b4e5d752daa397a22fa4785c0822f249e4cb1ff41e640bd305",
+    "src/index.ts": "79829b56189dee4e616e7649c9471071c55a83695d1b70495efdbe8089e8c1c4",
     "src/layout.ts": "928553d41bbf1832e5e457a4855498fdf58cd32eae526ce57428720b5a038cf8",
     "tokens.css": "b23a42589e590e08841ee857ba2a453cc08edf4684faf31cb7d07f49c421f2a9",
     "tsconfig.json": "f0b8ff044f2c1a4cd97d91a0e292232725a30996d04e837e480a46d9aad1c7cb"

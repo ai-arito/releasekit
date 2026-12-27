@@ -1,6 +1,7 @@
 import { getService, pageTitle } from "@service-arito/brand";
 import { LegalPage } from "./pages/public/legal";
-import { Suspense } from "react";
+import { Suspense, useLayoutEffect } from "react";
+import { allowsWasmOnPath } from "../shared/tracking";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { LoadingScreen } from "./components/route-screens";
 import { lazyPage, preloadRoute } from "./lib/routes";
@@ -48,11 +49,18 @@ const LinksPage = lazyPage("/app/links", () => import("./features/links/links-pa
 const LinksEmbedGuidePage = lazyPage("/docs/links/embed-guide", () => import("./features/links/embed-guide-page"));
 
 const initialPath = window.location.pathname;
+const initialAllowsWasm = allowsWasmOnPath(initialPath);
 const service = (["li1", "banner", "logset", "clip"] as const).find(id => initialPath === "/" + id);
 if (service) document.title = pageTitle("account", getService(service).name);
 preloadRoute(initialPath);
 
 export function App() {
+  const location = useLocation();
+  const reload = !initialAllowsWasm && allowsWasmOnPath(location.pathname);
+  useLayoutEffect(() => {
+    if (reload) window.location.replace(location.pathname + location.search + location.hash);
+  }, [reload, location]);
+  if (reload) return <LoadingScreen label="読み込んでいます" />;
   return <Suspense fallback={<LoadingScreen label="読み込んでいます" />}><Routes>
     <Route path="/" element={<LandingPage />} />
     <Route path="/li1" element={<ServiceLandingPage service="li1" />} />

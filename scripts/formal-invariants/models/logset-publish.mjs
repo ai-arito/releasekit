@@ -1,14 +1,22 @@
 const src = "packages/logset-core/src/";
 const migrations = "apps/logset/migrations/";
+function readEntries(s, hidden, fault) {
+  const eligible = s.status === "published" && s.due;
+  const included = s.status !== "deleted" && (eligible || fault === "status") && !hidden;
+  return { ...s, phase: "response", eligible, included, visible: included };
+}
+
 const actions = (fault = "") => [
   {
-    name: "readOutput", label: "SELECT output by public_id and snapshot hidden types",
+    name: fault === "split" ? "readOutput" : "readSnapshot",
+    label: fault === "split" ? "Read output settings alone" : "D1 batch reads output, filtered entries and next publication",
     enabled: s => s.phase === "start",
     step: s => {
       const lookup = s.exists && s.matches;
-      return { ...s, phase: lookup || fault === "lookup" ? "output" : "missing",
+      const output = { ...s, phase: lookup || fault === "lookup" ? "output" : "missing",
         validLookup: lookup, hiddenAtLookup: s.hidden,
         everPublic: lookup && s.status === "published" && s.due && !s.hidden };
+      return output.phase === "missing" || fault === "split" ? output : readEntries(output, s.hidden, fault);
     },
   },
   {
@@ -32,20 +40,11 @@ const actions = (fault = "") => [
     enabled: s => s.exists,
     step: s => ({ ...s, exists: false, status: "deleted" }),
   },
-  {
-    name: "readEntries", label: "Batch reads localized entries and next publish time for the selected output",
+  ...(fault === "split" ? [{
+    name: "readEntries", label: "Separate entry query uses stale output settings",
     enabled: s => s.phase === "output",
-    step: s => {
-      const eligible = s.status === "published" && s.due;
-      const included = s.status !== "deleted" && (eligible || fault === "status");
-      return { ...s, phase: "rows", eligible, included, hiddenAtRead: s.hidden };
-    },
-  },
-  {
-    name: "project", label: "Filter entries using hidden types from the first SELECT",
-    enabled: s => s.phase === "rows",
-    step: s => ({ ...s, phase: "response", visible: s.included && !s.hiddenAtLookup }),
-  },
+    step: s => readEntries(s, s.hiddenAtLookup, fault),
+  }] : []),
   {
     name: "localize", label: "HTML selects requested English or primary Japanese",
     enabled: s => s.phase === "response" && s.visible,
@@ -56,19 +55,19 @@ const actions = (fault = "") => [
 const model = {
   id: "I10-logset-publish", domain: "logset", title: "Public changelog under overlapping publication and type hiding",
   codeRefs: [
-    src + "changelog-read.ts:194-213", src + "changelog-read.ts:241-263",
+    src + "changelog-read.ts:195-218", src + "changelog-read.ts:241-263",
     src + "changelogs.ts:301-307", src + "changelogs.ts:640-664",
     src + "changelogs.ts:880-895", src + "changelogs.ts:945-978", src + "changelogs.ts:982-997",
     src + "public-changelog.ts:192-223", src + "public-html.ts:54-65", src + "public-html.ts:189",
     migrations + "0001_initial.sql:3-6", migrations + "0004_custom_languages_and_types.sql:12-15",
     migrations + "0006_remove_circle_work_slugs.sql:1-2", migrations + "0009_output_publication_revision.sql:11-22",
-    "apps/banner/worker/edge-logset.ts:148-191",
+    "apps/banner/worker/edge-logset.ts:206-258",
   ],
   assumptions: [
     "One output, one type, one entry. Slugs were removed. The unique public_id is the route key. No enabled bit: unavailable means absent or unmatched.",
     "One authorized hide and one draft publication may already have read the original output. Model successful batches only, no retries or re-creation. An entry change invalidates the pending hide revision.",
     "Fixed cutoff and publication timestamp. Primary ja is present, requested en may be missing. Unfiltered origin reads, no CDN, pagination, or account lifecycle.",
-    "Validity is checked at output lookup and row visibility at the entry batch. No claim of revocation after a read. Hidden-type consistency requires a visible entry to match some committed state of this read.",
+    "A single batch resolves public_id and excludes hidden types from entries and upcoming releases. No claim of revocation after a read. Hidden-type consistency requires a visible entry to match some committed state of this read.",
   ],
   bounds: { maxDepth: 10, maxStates: 10000 },
   initialStates() {
@@ -96,6 +95,7 @@ const model = {
       check: s => !s.visible || s.everPublic },
   ],
   mutants: [
+    { name: "split output and entry reads", targetInvariantId: "I10-snapshot", actions: actions("split") },
     { name: "ignore public_id match", targetInvariantId: "I10-route", actions: actions("lookup") },
     { name: "omit status and date predicate", targetInvariantId: "I10-status", actions: actions("status") },
     { name: "omit primary fallback", targetInvariantId: "I10-locale", actions: actions("fallback") },

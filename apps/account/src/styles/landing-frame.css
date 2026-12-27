@@ -1,12 +1,16 @@
 @layer reset, astryx-base, astryx-theme, tokens, base, components, pages, responsive;
 
 @layer pages {
-  html:has(.lp-header) { scroll-padding-top: calc(var(--bar-h) + var(--space-4)); }
+  html:has(.lp-header) { scroll-padding-top: calc(var(--bar-h) + env(safe-area-inset-top) + var(--space-4)); }
   .lp { --hit: 44px; min-height: 100dvh; display: flex; flex-direction: column; color: var(--ink); background: var(--bg); font-variant-numeric: tabular-nums; }
   .lp .skip-link, .lp-main a.link, .lp .btn { display: inline-flex; align-items: center; min-height: var(--hit); }
   .lp .more-link { display: inline-flex; align-items: center; gap: var(--space-1); min-height: var(--hit); white-space: normal; }
 
-  .lp-header { position: sticky; top: 0; z-index: var(--layer-header); display: flex; align-items: center; gap: var(--space-6); min-height: var(--bar-h); padding: 0 var(--space-8); background: var(--bg); box-shadow: inset 0 -1px 0 var(--rule); }
+  .lp-header { position: sticky; top: 0; z-index: var(--layer-header); display: flex; align-items: center; gap: var(--space-6); min-height: calc(var(--bar-h) + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top); background: var(--bg); box-shadow: inset 0 -1px 0 var(--rule); }
+  .lp-header, .lp-main, .lp-footer {
+    --lp-gutter: var(--space-8);
+    padding-inline: max(var(--lp-gutter), env(safe-area-inset-left)) max(var(--lp-gutter), env(safe-area-inset-right));
+  }
   .lp-header > a { display: inline-flex; align-items: center; min-height: var(--hit); text-decoration: none; }
   .lp-header__services { display: flex; align-items: center; gap: var(--space-1); margin-right: auto; }
   .lp-header__services a { display: flex; align-items: center; gap: var(--space-2); min-height: var(--hit); padding: 0 var(--space-3); color: var(--ink-2); border-radius: var(--radius-md); font-size: var(--text-md); font-weight: var(--fw-medium); text-decoration: none; }
@@ -16,10 +20,10 @@
 
   .lp-service-strip { display: none; }
 
-  .lp-main { width: 100%; max-width: var(--content-max); display: flex; flex-direction: column; gap: var(--space-16); margin: 0 auto; padding: var(--space-12) var(--space-8) var(--space-16); }
+  .lp-main { width: 100%; max-width: var(--content-max); display: flex; flex-direction: column; gap: var(--space-16); margin: 0 auto; padding-block: var(--space-12) var(--space-16); }
   .lp-main:focus { outline: none; }
 
-  .lp-footer { width: 100%; max-width: var(--content-max); margin: 0 auto; display: flex; justify-content: flex-start; flex-wrap: wrap; gap: 0 var(--space-5); padding: 0 var(--space-8) var(--space-8); color: var(--ink-2); font-size: var(--text-xs); }
+  .lp-footer { width: 100%; max-width: var(--content-max); margin: 0 auto; display: flex; justify-content: flex-start; flex-wrap: wrap; gap: 0 var(--space-5); padding-bottom: max(var(--space-8), env(safe-area-inset-bottom)); color: var(--ink-2); font-size: var(--text-xs); }
   .lp-footer > span { display: inline-flex; align-items: center; min-height: 28px; }
   .lp-footer a, .lp-footer .feedback-link { display: inline-flex; align-items: center; min-height: var(--hit); padding: 0; color: inherit; background: none; border: 0; font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
   .lp-footer a:hover, .lp-footer .feedback-link:hover { color: var(--ink); }
@@ -40,16 +44,16 @@
     .lp-service-strip a svg { display: none; }
   }
   @media (max-width: 650px) {
-    .lp-header { gap: var(--space-2); padding: 0 var(--space-4); }
+    .lp-header, .lp-main, .lp-footer { --lp-gutter: var(--space-4); }
+    .lp-header { gap: var(--space-2); }
     .lp-header__action { gap: var(--space-1); min-width: 0; }
     .lp-header__action .btn { height: var(--ctl-h-sm); padding: 0 var(--space-3); font-size: var(--text-sm); }
     .lp-header .brand { padding: 0; }
-    .lp-main { gap: var(--space-10); padding: var(--space-6) var(--space-4) var(--space-12); }
+    .lp-main { gap: var(--space-10); padding-block: var(--space-6) var(--space-12); }
     .lp-service-strip { margin-bottom: calc(var(--space-4) * -1); }
-    .lp-footer { padding: 0 var(--space-4) var(--space-8); }
   }
   @media (max-width: 390px) {
-    .lp-header { gap: var(--space-1); padding: 0 var(--space-3); }
+    .lp-header { gap: var(--space-1); --lp-gutter: var(--space-3); }
     .lp-header .brand { gap: var(--space-1); font-size: var(--text-sm); }
     .lp-header__action .btn { padding: 0 var(--space-2); font-size: var(--text-xs); }
     .lp-service-strip { gap: var(--space-1); }

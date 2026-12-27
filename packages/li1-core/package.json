@@ -9,7 +9,7 @@
     "./worker": "./src/worker.ts"
   },
   "dependencies": {
-    "@service-arito/brand": "5.3.1",
+    "@service-arito/brand": "5.3.6",
     "zod": "^4.6.7"
   }
 }

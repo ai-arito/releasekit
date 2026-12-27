@@ -150,6 +150,8 @@ export async function serveMediaObject(
   if (!object) throw new ApiError(404, options.missingCode, options.missingMessage);
   const headers = new Headers();
   object.writeHttpMetadata(headers);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Content-Security-Policy", "default-src 'none'; sandbox");
   headers.append("Vary", c.req.path.startsWith("/integration/") ? "Authorization" : "Cookie");
   const versioned = /^\d{1,16}$/u.test(c.req.query("v") ?? "");
   headers.set("Cache-Control", versioned ? "private, max-age=3600" : options.cacheControl);

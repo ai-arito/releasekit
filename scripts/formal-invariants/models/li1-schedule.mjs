@@ -1,10 +1,9 @@
-// Synced at 60e9f7c5. A single due, not yet switched schedule, without a revert.
-function transitions(ignoreBlock = false, ignoreSnapshot = false) {
+function transitions({ ignoreBlock, ignoreClaim, keepDue, strictCutoff } = {}) {
   return [
     {
-      name: 'edit', label: 'updateLink commits the manual destination, audit and purge batch',
+      name: 'edit', label: 'updateLink sets the manual destination and removes the due schedule atomically',
       enabled: s => !s.edited && s.status === 'active',
-      step: s => ({ ...s, edited: true, url: 'manual' }),
+      step: s => ({ ...s, edited: true, url: 'manual', due: s.due && !!(keepDue || (strictCutoff && s.atDeadline)) }),
     },
     {
       name: 'read', label: 'publicRedirect SELECT snapshots link and schedule',
@@ -27,7 +26,7 @@ function transitions(ignoreBlock = false, ignoreSnapshot = false) {
     {
       name: 'claim', label: 'Cron conditionally claims, redirects and retires the schedule in one batch',
       enabled: s => !!s.scan && s.outcome === null,
-      step: s => s.scan === s.url || ignoreSnapshot
+      step: s => (s.due && s.scan === s.url) || ignoreClaim
         ? { ...s, url: 'scheduled', due: false, outcome: 'switched' }
         : { ...s, outcome: 'retry' },
     },
@@ -37,20 +36,19 @@ function transitions(ignoreBlock = false, ignoreSnapshot = false) {
 export const models = [{
   id: 'I8-li1-schedule', domain: 'li1', title: 'Manual destination after switch_at',
   codeRefs: [
-    'packages/li1-core/src/links.ts:367-438',
+    'packages/li1-core/src/links.ts:374-450',
     'apps/li1/worker/public-redirect.ts:159-209',
     'packages/li1-core/src/link-controls.ts:122-187',
   ],
   assumptions: [
-    'Start after switch_at with manual edit already authorized. Distinct URLs imply distinct snapshots.',
+    'Start at or after switch_at with one unswitched schedule without revert. Distinct URLs imply distinct snapshots.',
     'One origin request, one due Cron attempt, no CDN hits. Inactive fixtures are fixed for the request, without Cron or manual edits.',
-    'Manual intent taking precedence after the deadline is the property under test, not a code guarantee.',
   ],
   bounds: { maxStates: 500, maxDepth: 8 },
-  initialStates: () => ['active', 'paused', 'stopped', 'circleSuspended', 'deleted'].map(status => ({
-    status, due: status !== 'deleted', url: status === 'deleted' ? null : 'original',
+  initialStates: () => ['active', 'paused', 'stopped', 'circleSuspended', 'deleted'].flatMap(status => [true, false].map(atDeadline => ({
+    status, atDeadline, due: status !== 'deleted', url: status === 'deleted' ? null : 'original',
     edited: false, read: null, response: null, scan: null, outcome: null,
-  })),
+  }))),
   actions: transitions(),
   invariants: [
     { id: 'I8-origin', name: 'A later origin read honors the manual edit',
@@ -63,8 +61,10 @@ export const models = [{
       harm: 'An unavailable link sends visitors onward.', check: s => s.status === 'active' || !s.response || s.response === 'unavailable' },
   ],
   mutants: [
-    { name: 'omit unavailable checks', targetInvariantId: 'I8-block', actions: transitions(true) },
-    { name: 'omit linkAsRead', targetInvariantId: 'I8-snapshot', actions: transitions(false, true) },
+    { name: 'omit unavailable checks', targetInvariantId: 'I8-block', actions: transitions({ ignoreBlock: true }) },
+    { name: 'write without a successful claim', targetInvariantId: 'I8-snapshot', actions: transitions({ ignoreClaim: true }) },
+    { name: 'omit schedule deletion on edit', targetInvariantId: 'I8-origin', actions: transitions({ keepDue: true }) },
+    { name: 'delete only when switch_at < updated_at', targetInvariantId: 'I8-write', actions: transitions({ strictCutoff: true }) },
   ],
 }];
 export default models[0];

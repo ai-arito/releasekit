@@ -1,3 +1,4 @@
+import { useQuickCreate } from "../../lib/use-quick-create";
 import { copyText } from "../shared/clipboard";
 import { InfoModal, InlineSelect, PageFetchError, missingActionSummary } from "../shared/ui";
 import { useDisclosure } from "../shared/hooks";
@@ -58,6 +59,7 @@ import { cachedData, loadCached } from "../../lib/api-cache";
 import { saveWorkContext } from "../shared/api";
 import { roleLabel } from "../../lib/format";
 import { BannerCard } from "./components/banner-card";
+import { useInspectorPreference } from "../shared/inspector";
 import { BannerInspector } from "./components/banner-inspector";
 import type { BannerDialogTarget } from "./components/banner-dialog";
 import { useOperationScope } from "./components/banner-operations";
@@ -327,7 +329,13 @@ export default function BannersPage() {
   const [pauseError, setPauseError] = useState<string | null>(null);
   const now = useStateClock(data?.banners ?? NO_BANNERS);
 
-  const [publicLocale, setPublicLocale] = useState("ja");
+  const [preferredLocale, setPublicLocale] = useInspectorPreference(`banner:inspector-locale:${userId}`);
+  const urls = selectedTarget?.publicUrls;
+  const publicLocale = urls?.find(item => item.locale === preferredLocale)?.locale
+    ?? urls?.find(item => item.isDefault)?.locale
+    ?? urls?.find(item => item.locale === "ja")?.locale
+    ?? urls?.[0]?.locale
+    ?? "ja";
   const [issuedPublicLinks, setIssuedPublicLinks] = useState<Record<string, IssuedLi1Link>>({});
   const [issuingPublicUrl, setIssuingPublicUrl] = useState<string | null>(null);
   const publicBusy = useRef(false);
@@ -354,7 +362,6 @@ export default function BannersPage() {
   const copyScope = useOperationScope(`${contextKey}:${publicLocale}`);
   const lastWorkByCircle = useMemo(() => new Map<string, string>(), [userId]);
 
-  const localesKey = selectedTarget?.publicUrls.map((item) => `${item.locale}:${item.isDefault}`).join(",") ?? "";
 
   useLayoutEffect(() => {
     updateEditing(null);
@@ -370,17 +377,6 @@ export default function BannersPage() {
     setIssuingPublicUrl(null);
     publicBusy.current = false;
   }, [contextKey]);
-
-  useEffect(() => {
-    setPublicLocale((current) =>
-      selectedTarget?.publicUrls.some((item) => item.locale === current)
-        ? current
-        : (selectedTarget?.publicUrls.find((item) => item.isDefault)?.locale
-          ?? selectedTarget?.publicUrls.find((item) => item.locale === "ja")?.locale
-          ?? selectedTarget?.publicUrls[0]?.locale
-          ?? "ja"),
-    );
-  }, [contextKey, localesKey]);
 
   useLayoutEffect(() => {
     publicBusy.current = false;
@@ -486,6 +482,7 @@ export default function BannersPage() {
 
   const canCreate = canMutate && (selectedTarget?.permissions.includes("banner.create") ?? false);
   const hasLanguages = (selectedTarget?.languages.length ?? 0) > 0;
+  useQuickCreate(canCreate && hasLanguages, () => setEditing("new"));
   const [searchRequested, setSearchRequested] = useState(false);
   const shortcuts = useListKeyboardShortcuts({
     items: pageBanners,

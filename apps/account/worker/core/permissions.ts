@@ -109,18 +109,26 @@ export async function permissionsForUser(
 export async function permissionBatch(
   db: D1Database, userId: string, circleId: string, reads: D1PreparedStatement[], permission?: Permission,
 ) {
+  const { authorization, results } = await optionalMembershipBatch(db, userId, circleId, reads);
+  if (!authorization) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
+  if (permission && !authorization.permissions.has(permission)) {
+    throw new ApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。", { permission });
+  }
+  return { authorization, results };
+}
+
+export async function optionalMembershipBatch(
+  db: D1Database, userId: string, circleId: string, reads: D1PreparedStatement[],
+) {
   const [memberships, groups, ...results] = await db.batch([
     membershipStatement(db, userId, circleId),
     db.prepare(memberGroupPermissionsSql).bind(circleId, userId),
     ...reads,
   ]);
   const membership = (memberships!.results as CircleMembershipRow[])[0];
-  if (!membership) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
+  if (!membership) return { authorization: null, results };
   const groupPermissions = (groups!.results as { permission: Permission }[]).map(row => row.permission);
   const permissions = permissionsForRole(membership.role, groupPermissions);
-  if (permission && !permissions.has(permission)) {
-    throw new ApiError(403, "PERMISSION_DENIED", "この操作を行う権限がありません。", { permission });
-  }
   return { authorization: { role: membership.role, permissions }, results };
 }
 

@@ -13,7 +13,7 @@ const account = resolve(import.meta.dirname, "../../account");
 
 export function clipRuntime(options) {
   const clip = options.workers[0];
-  const root = resolve(account, "dist/account_arito");
+  const root = resolve(account, "dist/releasekit_account");
   const accountWorker = {
     name: "releasekit-account",
     modulesRoot: root,

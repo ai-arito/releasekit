@@ -80,7 +80,7 @@ OAuth のクライアント登録は、Client ID Metadata Documents と RFC 7591
 
 たとえば `set_work_languages`、`li1_update_link_memo`、`logset_configure_changelog_output`、`clip_create_api_connector` のように使います。`tools/list` の応答に、すべてのツールの最新の入力スキーマと必要な権限が入っています。`li1_*`・`banner_*`・`logset_*`・`clip_*` の呼び出しでは、操作を1つのサークルに限るために `circleId` が必須です。
 
-`logset_list_changelog_outputs` は公開JSONのURLと、発行済みの `li1Url` を返します。出力の固定リンクを作るときは、その出力の `jsonUrl` とサークルを指定して `li1_create_link` を呼び出します。
+`logset_list_changelog_outputs` は公開JSONのURLと、発行済みの `li1Url` を返します。`workId` を指定すると、その作品の出力だけを取得できます。出力の固定リンクを作るときは、その出力の `jsonUrl` とサークルを指定して `li1_create_link` を呼び出します。
 
 リンクのツールは `li1_list_links`、`li1_create_link`、`li1_update_link`、`li1_update_link_memo`、`li1_update_link_work`、`li1_delete_link` の6つです。クエリの引き継ぎ（`forwardQuery`）と作品の紐付けを含む使い方は [リンクの埋め込みと MCP](./li1-mcp.md) にあります。
 
@@ -287,7 +287,7 @@ Remote MCP は、リクエストのたびにアカウントの状態を確かめ
 
 書き込みやセキュリティの scope を許可するときは、パスキーでの本人確認が必要です。`revoke_all_access`（本人が許可した Remote MCP のみ、`security.write`）は、ブラウザのログイン、本人が許可した Remote MCP、ユーザー許可型の外部連携の許可をすべて取り消します。サーバー間連携は止まりません。`revoke_all_sessions` はブラウザのログインだけを終了します。
 
-`li1_list_links` と `logset_list_changelog_entries` は、1回に最大100件を返します。続きは `offset`（0、100、200…）を指定して読みます。どのページでも scope とサークル・作品の権限を確かめます。
+`li1_list_links`、`logset_list_changelog_outputs`、`logset_list_changelog_entries` は、1回に最大100件を返します。続きは `offset`（0、100、200…）を指定して読みます。どのページでも scope とサークル・作品の権限を確かめます。
 
 リンクはサークルごとに最大10,000件のリンクを持てます。更新履歴は出力ごとに最大1,000件、本文とタイトルの合計で10 MiB までです。書き込みの上限を超えると、途中まで書き込むことはせずに競合のエラーを返します。不正なページ指定は拒否します。
 

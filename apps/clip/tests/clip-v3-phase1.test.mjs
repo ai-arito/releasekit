@@ -272,7 +272,7 @@ test("Unit: Security audit hardening (plugin version, session aggregate clamp, w
   assert.equal(aggResult.crashedDelta, 0);
   assert.equal(aggResult.erroredDelta, 0);
 
-  const rawWrangler = await readFile(resolve(repo, "wrangler.jsonc"), "utf8");
+  const rawWrangler = await readFile(resolve(repo, "wrangler.example.jsonc"), "utf8");
   const wranglerConfig = JSON.parse(rawWrangler.replace(/^\s*\/\/.*$/gmu, ""));
   assert.equal(wranglerConfig.workers_dev, false);
   assert.equal(wranglerConfig.preview_urls, false);

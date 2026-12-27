@@ -3,7 +3,9 @@ import { createOAuthAuthorization } from '../../worker/core/oauth';
 import { expect, test } from '@playwright/test';
 import { CompactSign, exportJWK, generateKeyPair } from 'jose';
 import { managedIntegrationSchema } from '../../worker/core/circle-integrations';
-import { parseIssuerKeys, verifyCompactSignature } from '../../worker/core/email-verification';
+import { openTestDatabase } from './support/fixtures';
+import { sha256Base64Url } from './support/account-worker';
+import { EmailVerificationError, parseIssuerKeys, resolveIssuerJwksUrl, verifyCompactSignature } from '../../worker/core/email-verification';
 import { isAllowedOAuthRedirectUri, isAllowedWebOAuthRedirectUri } from '../../worker/core/oauth-redirect';
 
 test('OAuth redirect parsing rejects controls, fragments, credentials and unsafe schemes', () => {
@@ -101,4 +103,57 @@ test('registration explains permitted redirect schemes', async ({ request }) => 
     error: 'invalid_client_metadata',
     error_description: 'redirect_uri must be an HTTPS URL, a loopback HTTP URL (localhost, 127.0.0.1, [::1]), or an allowed native app custom scheme without userinfo or fragments.',
   });
+});
+
+test('EVP binds JWKS to the delegated issuer or its subdomains', () => {
+  expect(resolveIssuerJwksUrl('https://EXAMPLE.com./keys', 'example.com').href).toBe('https://example.com/keys');
+  expect(resolveIssuerJwksUrl('https://keys.example.com/jwks', 'Example.COM.').hostname).toBe('keys.example.com');
+  for (const uri of [
+    'https://other.example/keys', 'https://evil-example.com/keys', 'https://example.com.other.example/keys',
+    'http://example.com/keys', 'https://example.com:8443/keys', 'https://example.com:443/keys',
+    'https://user:pass@example.com/keys', 'https://example.com../keys', 'https://keys..example.com/keys',
+  ]) {
+    expect(() => resolveIssuerJwksUrl(uri, 'example.com'), uri).toThrow(
+      expect.objectContaining({ name: EmailVerificationError.name, code: 'METADATA_INVALID' }),
+    );
+  }
+});
+
+test('EVP rejects IPs, localhost and empty labels even when the issuer matches', () => {
+  for (const host of ['127.0.0.1', 'localhost', 'keys.localhost', 'example.com..']) {
+    expect(() => resolveIssuerJwksUrl('https://' + host + '/keys', host), host).toThrow(EmailVerificationError);
+  }
+});
+
+test('Discord callback consumes the saved flow only for matching state', async ({ request }) => {
+  const state = crypto.randomUUID();
+  const db = openTestDatabase('users');
+  try {
+    db.prepare(`INSERT INTO oauth_flows
+      (state_hash, provider, code_verifier, mode, created_at, expires_at, return_to)
+      VALUES (?, 'discord', 'verifier', 'login', ?, ?, '/app')`)
+      .run(sha256Base64Url(state), Date.now(), Date.now() + 60_000);
+  } finally {
+    db.close();
+  }
+
+  const callback = '/api/v1/auth/oauth/discord/callback?error=access_denied';
+  for (const [cookie, query, expected] of [
+    ['x' + state.slice(1), state, 'cancelled'],
+    [state + 'x', state, 'cancelled'],
+    ['', state, 'cancelled'],
+    [state, '', 'cancelled'],
+    [state, state, 'cancelled&next=%2Fapp'],
+    [state, state, 'OAUTH_FLOW_EXPIRED'],
+  ]) {
+    const response = await request.get(callback + (query ? '&state=' + query : ''), {
+      headers: cookie ? { Cookie: '__Host-account_oauth=' + cookie } : {},
+      maxRedirects: 0,
+    });
+    expect(response.status()).toBe(303);
+    const redirect = response.headers().location;
+    if (!redirect) throw new Error('Missing OAuth redirect');
+    const location = new URL(redirect);
+    expect(location.pathname + location.search).toBe('/login?error=' + expected);
+  }
 });

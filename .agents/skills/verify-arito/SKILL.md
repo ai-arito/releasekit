@@ -90,6 +90,8 @@ drive.log の `Doctor OK` を確認する。ログイン後の認証確認は [A
 
 ## Drive
 
+ローカル検証ビルドは `src/lib/analytics.ts` の `ENABLED = false` で計測を無効にする。`window.dataLayer` を検証する landing-stories.spec.ts の GA4 テストと account-hardening.spec.ts は `$filter` に含めない。
+
 1 worker、再試行なし。ログインが必要な spec は support/fixtures.ts で使い捨ての owner、サークル、作品、鍵を用意する。support/passkey.ts の仮想認証器で実際のログイン画面を通す。localhost を IP に置き換えない。
 
 - [Account](features/account.md) の作品作成・権限・メールと [li1](features/li1.md) の 403/404 を既定で実行する。[Banner](features/banner.md)、[Logset](features/logset.md)、[Clip](features/clip.md) は表のフィルターを使う。

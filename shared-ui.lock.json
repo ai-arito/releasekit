@@ -2,12 +2,12 @@
   "schemaVersion": 1,
   "packages": {
     "@service-arito/brand": {
-      "version": "5.3.1",
-      "sourceIntegrity": "6a5f73dc6fbd7a86081d3f57f16518a6960c298f7a7209c5254891ec9e5bc2ae"
+      "version": "5.3.6",
+      "sourceIntegrity": "db961f7b46b70b684709dd2add569e0fa9c1fc1d3423bcb1b4aa3518ad35e370"
     },
     "@service-arito/ui": {
-      "version": "7.9.5",
-      "sourceIntegrity": "1b8796765fadf474c4ac784d842fa1c079de663269966c4b170c0b12ee274a72"
+      "version": "7.9.11",
+      "sourceIntegrity": "cb98ad07d12178b703d2d3d3d1de3619e75666c7fa39b925f31b9691719d96aa"
     }
   }
 }

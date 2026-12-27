@@ -6,7 +6,6 @@ import { audit, auditStatements } from "./db";
 import { ApiError } from "./http";
 import { ACCOUNT_DELETION_RETENTION_DAYS } from "./deletion";
 import { replaceMediaObject, type DeferOperation, type MediaUpload } from "./media";
-import { circleDeletionNotificationStatements, deliverServiceDeletionNotifications } from "./service-deletion-notifications";
 
 export async function updateCircle(env: Bindings, { circleId, actor }: CircleOperationContext, input: { name?: string; allowedEmailDomains?: readonly string[] }) {
   const statements: D1PreparedStatement[] = [env.DB.prepare(
@@ -35,22 +34,16 @@ export async function setCircleIcon(env: Bindings, { circleId }: CircleOperation
   return { iconUrl: versionedMediaUrl(`/api/v1/circles/${circleId}/icon`, updatedAt) };
 }
 
-export async function requestCircleDeletion(env: Bindings, { circleId, actor }: CircleOperationContext, defer?: DeferOperation) {
+export async function requestCircleDeletion(env: Bindings, { circleId, actor }: CircleOperationContext) {
   const circle = await env.DB.prepare("SELECT name FROM circles WHERE id = ? AND status = 'active'")
     .bind(circleId).first<{ name: string }>();
   if (!circle) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
   const current = now();
-  const [deletion] = await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE circles SET status = 'deletion_requested', deletion_requested_at = ?, updated_at = ?
-       WHERE id = ? AND status = 'active'`,
-    ).bind(current, current, circleId),
-    ...circleDeletionNotificationStatements(env.DB, { circleId, occurredAt: current }),
-  ]);
-  if (deletion?.meta.changes !== 1) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
-  const delivery = deliverServiceDeletionNotifications(env, { subjectIds: [circleId] });
-  if (defer) defer(delivery);
-  else await delivery;
+  const deletion = await env.DB.prepare(
+    `UPDATE circles SET status = 'deletion_requested', deletion_requested_at = ?, updated_at = ?
+     WHERE id = ? AND status = 'active'`,
+  ).bind(current, current, circleId).run();
+  if (deletion.meta.changes !== 1) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
   await audit(env.DB, { actorUserId: actor.userId, circleId, action: "circle.deletion_requested", targetType: "circle", targetId: circleId, metadata: actor.auditMetadata });
   return { deletionRequested: true, deletesAt: current + ACCOUNT_DELETION_RETENTION_DAYS * 24 * 60 * 60_000 };
 }

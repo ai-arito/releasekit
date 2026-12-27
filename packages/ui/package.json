@@ -1,5 +1,5 @@
 {
-  "version": "7.9.5",
+  "version": "7.9.11",
   "sideEffects": ["*.css"],
   "type": "module",
   "license": "MIT",
@@ -27,9 +27,9 @@
   },
   "dependencies": {
     "@phosphor-icons/react": "2.1.10",
-    "@service-arito/brand": "5.3.1",
-    "@astryxdesign/core": "0.7.27",
-    "@astryxdesign/theme-neutral": "0.7.27",
+    "@service-arito/brand": "5.3.6",
+    "@astryxdesign/core": "0.7.33",
+    "@astryxdesign/theme-neutral": "0.7.33",
     "@stylexjs/stylex": "0.19.2",
     "@fontsource/figtree": "5.3.1"
   },

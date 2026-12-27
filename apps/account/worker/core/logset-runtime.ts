@@ -1,3 +1,4 @@
+import { requirePermissionForUser } from "./permissions";
 import { schedulePurge } from "./public-cache";
 import {
   flushCachePurgesWithPurger,
@@ -69,6 +70,7 @@ async function issueLogsetLi1Link(env: Bindings, input: Parameters<LogsetRuntime
     throw new ApiError(403, "PERMISSION_DENIED", "この更新履歴のリンクを発行する権限がありません。");
   }
   if (!circle.works.some(work => work.id === input.workId)) throw new ApiError(404, "NOT_FOUND", "作品が見つかりません。");
+  await requirePermissionForUser(env.DB, input.userId, input.circleId, "link.create");
   const destination = new URL(input.destinationUrl);
   const allowedPathnames = new Set([
     `/p/${input.publicOutputId}`,

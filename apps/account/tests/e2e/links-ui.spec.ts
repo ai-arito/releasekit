@@ -54,7 +54,7 @@ test('account integrated /app/links supports SPA navigation, link CRUD, CSV expo
 
   // Switch inspector to inline Edit tab and update destination URL without a modal
   await inspector.getByRole('radio', { name: '編集', exact: true }).click();
-  await inspector.getByLabel('リンク先 URL').fill('https://example.com/e2e-li1-updated');
+  await inspector.getByLabel('リンク先 URL', { exact: true }).fill('https://example.com/e2e-li1-updated');
   const patchRes = page.waitForResponse(
     (response) => response.url().includes('/api/v1/li1/links/') && response.request().method() === 'PATCH',
   );

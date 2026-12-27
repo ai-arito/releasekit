@@ -15,7 +15,7 @@ import { useToast } from "../../context/toast-context";
 import type { CircleOutletContext } from "../../layouts/circle-layout";
 import { useDialogAction } from "./use-dialog-action";
 import { api, ApiClientError, errorMessage, jsonBody } from "../../lib/api";
-import { roleLabel } from "../../lib/format";
+import { formatDate, relativeTime, roleLabel } from "../../lib/format";
 import { integrationDocsSection } from "../../lib/codex-mcp";
 import { expandPermissionSelection, integrationPermissionSections, integrationPermissionLabel } from "../../lib/permissions";
 import type {
@@ -178,6 +178,19 @@ function LimitedWorkNames({ circleId, ids }: { circleId: string; ids: string[] }
   }, [circleId, ids, revision, snapshot.circles]);
   if (error) return <LoadErrorNotice message={error} onRetry={() => setRevision(n => n + 1)} />;
   return names ? ids.map(id => names.get(id) ?? id).join("、") : <SkeletonCards />;
+}
+
+function Creator({ creator }: { creator: CircleIntegration["createdBy"] }) {
+  if (!creator) return "不明";
+  return <><span style={{ overflowWrap: "anywhere" }}>{creator.displayName}</span>{creator.isFormerMember && <> <Tag tone="outline">元メンバー</Tag></>}</>;
+}
+
+function LastUsed({ value }: { value: number | null }) {
+  if (value === null) return "未使用";
+  const now = Date.now();
+  return <time dateTime={new Date(value).toISOString()} title={formatDate(value)}>
+    {now - value < 60_000 ? "たった今" : relativeTime(value, now)}
+  </time>;
 }
 
 export function CircleIntegrationsPage() {
@@ -500,7 +513,14 @@ function ManagedIntegrations({ circle }: Pick<CircleOutletContext, "circle">) {
           ? <EmptyState icon={<PlugsConnected size={24} />} label="API 連携はありません" action={createButton} />
           : <Surface padding={0} className="panel panel--clip">{integrations.map((integration) => <button type="button" className="row row--button" key={integration.id} onClick={() => { setCardError(null); setDetailId(integration.id); }}>
             <Avatar name={integration.name} size="md" square />
-            <span className="row__main"><Text as="span" type="body"><span className="row__title">{integration.name}</span></Text><Text as="span" type="supporting"><span className="row__sub">{modeTag(integration.mode)}{statusTag(integration)}</span></Text></span>
+            <span className="row__main">
+              <Text as="span" type="body"><span className="row__title">{integration.name}</span></Text>
+              <Text as="span" type="supporting"><span className="row__sub">
+                {modeTag(integration.mode)}{statusTag(integration)}
+                <span>作成者: <Creator creator={integration.createdBy} /></span>
+                <span>最終利用: <LastUsed value={integration.lastUsedAt} /></span>
+              </span></Text>
+            </span>
             <CaretRight className="row__caret" size={16} aria-hidden="true" />
           </button>)}</Surface>}
       </section>
@@ -524,6 +544,8 @@ function ManagedIntegrations({ circle }: Pick<CircleOutletContext, "circle">) {
         {detail && <>
           <span className="tags">{modeTag(detail.mode)}{statusTag(detail)}</span>
           <dl className="terms">
+            <dt>作成者</dt><dd><Creator creator={detail.createdBy} /></dd>
+            <dt>最終利用</dt><dd><LastUsed value={detail.lastUsedAt} /></dd>
             <dt>許可</dt><dd><span className="tags">{detail.permissions.map((permission) => <Tag tone="neutral" key={permission}>{integrationPermissionLabel(permission)}</Tag>)}</span></dd>
             <dt>作品</dt><dd>{detail.workIds.length === 0 ? "すべて" : <LimitedWorkNames circleId={circle.id} ids={detail.workIds} />}</dd>
             <dt>シークレットキー</dt><dd><code>•••• {detail.credentialHint}</code></dd>

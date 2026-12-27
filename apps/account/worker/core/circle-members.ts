@@ -5,7 +5,7 @@ import type { AuthorizedCircleOperationContext, CircleOperationContext } from ".
 import { now } from "./crypto";
 import { audit, auditStatements } from "./db";
 import { ApiError } from "./http";
-import { assertAssignablePermissions, assertAssignableRole, assertManageableRole, permissionGroupPermissions } from "./permissions";
+import { assertAssignablePermissions, assertAssignableRole, assertManageableRole, memberGroupPermissionsSql, permissionGroupPermissions, permissionsForRole, type Permission } from "./permissions";
 
 export type MemberUpdateInput = { userId: string; role?: CircleRole; permissionGroupIds?: readonly string[] };
 type UserCircleOperationContext = CircleOperationContext & { actor: CircleOperationContext["actor"] & { userId: string } };
@@ -197,10 +197,15 @@ export async function revokeCircleInvitation(env: Bindings, context: CircleOpera
 }
 
 async function manageableMember(db: D1Database, context: AuthorizedCircleOperationContext, userId: string) {
-  const target = await db.prepare("SELECT role FROM circle_members WHERE circle_id = ? AND user_id = ?")
-    .bind(context.circleId, userId).first<{ role: CircleRole }>();
+  const [members, groups] = await db.batch([
+    db.prepare("SELECT role FROM circle_members WHERE circle_id = ? AND user_id = ?").bind(context.circleId, userId),
+    db.prepare(memberGroupPermissionsSql).bind(context.circleId, userId),
+  ]);
+  const target = (members!.results as { role: CircleRole }[])[0];
   if (!target) throw new ApiError(404, "MEMBER_NOT_FOUND", "メンバーが見つかりません。");
   assertManageableRole(context.authorization, target.role);
+  const targetGroupPermissions = (groups!.results as { permission: Permission }[]).map(row => row.permission);
+  assertAssignablePermissions(context.authorization, permissionsForRole(target.role, targetGroupPermissions));
   return target;
 }
 

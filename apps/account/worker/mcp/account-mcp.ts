@@ -18,8 +18,9 @@ import { findHubTool } from "../core/hub-tools";
 import { externalToolCatalog } from "../core/external-tool-catalog";
 import { executeExternalAccountTool, executeExternalHubTool } from "../core/external-tool-execution";
 import { ApiError } from "../core/http";
+import { toolError } from "./errors";
 import { readBoundedJson } from "../core/bounded-json";
-import { recordIntegrationClientUse } from "../core/oauth-grants";
+import { scheduleMcpUsage } from "./usage";
 import type { Bindings } from "../types";
 import { d1LegacyMcpHandler } from "./account-mcp-d1";
 
@@ -69,23 +70,6 @@ const confirmationSchema = z.object({ confirm: z.literal(true) }).strict();
 function toolResult(value: unknown): CallToolResult {
   return {
     content: [{ type: "text", text: JSON.stringify(value) }],
-  };
-}
-
-function toolError(error: unknown): CallToolResult {
-  if (error instanceof ApiError) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: JSON.stringify({ code: error.code, message: error.message, details: error.details }) }],
-    };
-  }
-  console.error(JSON.stringify({
-    message: "mcp tool execution failed",
-    error: error instanceof Error ? error.message : String(error),
-  }));
-  return {
-    isError: true,
-    content: [{ type: "text", text: JSON.stringify({ code: "INTERNAL_ERROR", message: "処理中に問題が発生しました。" }) }],
   };
 }
 
@@ -175,7 +159,7 @@ function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, ctx:
         const confirmation = confirmationResult(descriptor.title, context, Boolean(descriptor.destructive));
         if (confirmation) return confirmation;
         const response = (legacyProjectionServer ?? server).projectCallToolResult(toolResult(await executeExternalAccountTool(actor, "remote_mcp", accountName, parsed.data)), undefined);
-        if (!response.isError) ctx.waitUntil(recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId));
+        if (!response.isError) scheduleMcpUsage(ctx, env.DB, props);
         return response;
       }
       const descriptor = await findHubTool(env, name);
@@ -191,7 +175,7 @@ function createAccountMcpServer(env: Bindings, props: AccountMcpGrantProps, ctx:
         response.structuredContent = result as Record<string, unknown>;
       }
       const projected = (legacyProjectionServer ?? server).projectCallToolResult(response, descriptor.outputSchema);
-      if (!projected.isError) ctx.waitUntil(recordIntegrationClientUse(env.DB, props.userId, "remote_mcp", props.clientId));
+      if (!projected.isError) scheduleMcpUsage(ctx, env.DB, props);
       return projected;
     } catch (error) {
       return toolError(error);

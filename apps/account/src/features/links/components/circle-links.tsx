@@ -1,3 +1,4 @@
+import { useQuickCreate } from "../../../lib/use-quick-create";
 import { useMediaQuery } from "../../shared/hooks";
 import { DetailRow } from "../../shared/controls";
 import { useRowSelection } from "../../shared/selection";
@@ -19,6 +20,8 @@ import { absoluteTime, relativeTime } from "../lib/time";
 import { fromTokyoInput, toTokyoInput, tokyoDateTime } from "../lib/tokyo-time";
 import type { CirclePage, LinkHistory, LinkHistoryEntry, LinkSchedule, ManagedLink, Session, UpdatedLink } from "../lib/types";
 import { LinkAssist } from "./link-assist";
+import { useAccount } from "../../../context/account-context";
+import { useInspectorPreference } from "../../shared/inspector";
 import { LinkInspector, type LinkInspectorTab } from "./link-inspector";
 import { ManualCopy, useCopy } from "./manual-copy";
 import { Notice } from "./notice";
@@ -101,7 +104,9 @@ export function CircleLinks({
   const [scheduling, setScheduling] = useState<ManagedLink | null>(null);
   const [pausing, setPausing] = useState<ManagedLink | null>(null);
   const [inspectedId, setInspectedId] = useState<string | null>(null);
-  const [inspectorTab, setInspectorTab] = useState<LinkInspectorTab>("edit");
+  const { snapshot } = useAccount();
+  const [savedTab, setInspectorTab] = useInspectorPreference(`li1:inspector-tab:${snapshot.user.id}`);
+  const inspectorTab = savedTab === "qr" || savedTab === "history" ? savedTab : "edit";
   const isMobile = useMediaQuery(MOBILE_SHELL_QUERY, false);
   const can = (permission: string) => circle.permissions.some(value => value === permission);
   const viewable = can("link.view");
@@ -111,6 +116,7 @@ export function CircleLinks({
   const [bulkWork, setBulkWork] = useState("");
   const [pending, setPending] = useState<Map<string, ManagedLink | null> | null>(null);
   const ready = pageReady && !pending;
+  useQuickCreate(ready && can("link.create"), () => setCreating(true));
   const currentLinks = (links ?? []).filter(link => link.circle.id === circle.id);
   const visibleLinks = currentLinks.flatMap(link => pending?.has(link.id) ? pending.get(link.id) ?? [] : link);
   const { checked, clear, allCheckbox, toggle } = useRowSelection(visibleLinks);

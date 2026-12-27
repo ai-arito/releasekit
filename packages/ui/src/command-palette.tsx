@@ -1,6 +1,6 @@
 import { hasOpenDialog, isEditableEventTarget } from "./keyboard-shortcuts.js";
 import { Input } from './forms.js';
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from "react";
 import { MagnifyingGlass, Sparkle, X } from "@phosphor-icons/react";
 import { AI_NAVIGATION_NOTICE, CROSS_SERVICE_LIMITS, type HubServiceId } from "@service-arito/brand/contracts";
 import { getService } from "@service-arito/brand";
@@ -105,7 +105,17 @@ export function CommandPalette({
     setAiResults(null);
     setIndex(0);
     setError(null);
-    input.current?.focus();
+  }, [open]);
+  useLayoutEffect(() => {
+    if (!open) return;
+    input.current?.focus({ preventScroll: true });
+    const frame = requestAnimationFrame(() => {
+      const field = input.current;
+      if (field && !field.closest(".palette")?.contains(document.activeElement)) {
+        field.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
   }, [open]);
   useEffect(() => {
     if (!open) return;
@@ -223,6 +233,7 @@ export function CommandPalette({
       <div className="palette__input">
         <span className="input-icon"><MagnifyingGlass size={20} aria-hidden="true" /><Input
           ref={input}
+          autoFocus
           aria-label="画面・操作・作業対象を検索"
           role="combobox"
           aria-autocomplete="list"

@@ -16,7 +16,7 @@ import { z } from "zod";
 import type { AccountToolName, ToolUsageScope } from "../../shared/account-tools";
 import type { AccountMcpScope } from "../../shared/mcp-scopes";
 import { versionedMediaUrl } from "../../shared/media";
-import type { Bindings, CircleRole } from "../types";
+import type { Bindings } from "../types";
 import { audit } from "./db";
 import { now } from "./crypto";
 import { ApiError } from "./http";
@@ -28,7 +28,8 @@ import {
   assertAssignablePermissions,
   assertAssignableRole,
   invitationPermissionGroupPermissions,
-  permissionsForUser,
+  optionalMembershipBatch,
+  permissionBatch,
   requirePermissionForUser,
   type Permission,
 } from "./permissions";
@@ -56,6 +57,8 @@ export type AccountToolActor = AccountToolActorBase & ({
   grantClientId: string | null;
   allowedPermissions: ReadonlySet<Permission>;
   requireUserPermissions: boolean;
+  verifiedActiveUser?: boolean;
+  verifiedExternalEntitlementCircleId?: string;
 });
 
 const noInput = z.strictObject({});
@@ -232,6 +235,7 @@ function requireCircleWideScope(actor: AccountToolActor): void {
 
 async function requireExternalIntegrationEntitlement(actor: AccountToolActor, circleId: string): Promise<void> {
   if (actor.kind !== "integration" && !actor.requireExternalIntegrationsEnabled) return;
+  if (actor.kind === "integration" && actor.verifiedExternalEntitlementCircleId === circleId) return;
   const row = await actor.env.DB.prepare(
     "SELECT external_integrations_enabled FROM circle_entitlements WHERE circle_id = ?",
   ).bind(circleId).first<{ external_integrations_enabled: number }>();
@@ -241,26 +245,34 @@ async function requireExternalIntegrationEntitlement(actor: AccountToolActor, ci
   }
 }
 
-export async function authorizeCircle(actor: AccountToolActor, circleId: string, permission: Permission) {
+function requireCircleAccess(actor: AccountToolActor, circleId: string, permission: Permission) {
   requireAllowedCircle(actor, circleId);
-  if (actor.kind === "integration") {
-    if (!actor.allowedPermissions.has(permission)) {
-      throw new ApiError(403, "INTEGRATION_PERMISSION_REQUIRED", "この連携には必要な操作が許可されていません。", {
-        permission,
-      });
-    }
-    if (actor.requireUserPermissions && actor.userId) {
-      const userAuthorization = await requirePermissionForUser(actor.env.DB, actor.userId, circleId, permission);
-      return {
-        role: null,
-        permissions: new Set(
-          [...actor.allowedPermissions].filter((allowed) => userAuthorization.permissions.has(allowed)),
-        ),
-      };
-    }
-    return { role: null, permissions: new Set(actor.allowedPermissions) };
+  if (actor.kind === "integration" && !actor.allowedPermissions.has(permission)) {
+    throw new ApiError(403, "INTEGRATION_PERMISSION_REQUIRED", "この連携には必要な操作が許可されていません。", {
+      permission,
+    });
   }
-  return requirePermissionForUser(actor.env.DB, actor.userId, circleId, permission);
+}
+
+function integrationAuthorization(
+  actor: Extract<AccountToolActor, { kind: "integration" }>,
+  permissions?: ReadonlySet<Permission>,
+) {
+  return {
+    role: null,
+    permissions: new Set(permissions
+      ? [...actor.allowedPermissions].filter(allowed => permissions.has(allowed))
+      : actor.allowedPermissions),
+  };
+}
+
+export async function authorizeCircle(actor: AccountToolActor, circleId: string, permission: Permission) {
+  requireCircleAccess(actor, circleId, permission);
+  if (actor.kind === "user") return requirePermissionForUser(actor.env.DB, actor.userId, circleId, permission);
+  const own = actor.requireUserPermissions && actor.userId
+    ? await requirePermissionForUser(actor.env.DB, actor.userId, circleId, permission)
+    : null;
+  return integrationAuthorization(actor, own?.permissions);
 }
 
 function circleOperationContext(actor: AccountToolActor, circleId: string, userId = actor.userId): CircleOperationContext {
@@ -319,7 +331,9 @@ export async function executeAccountTool(
   name: AccountToolName,
   rawInput: unknown,
 ): Promise<unknown> {
-  if (actor.userId !== null) await requireActiveUser(actor.env.DB, actor.userId);
+  if (actor.userId !== null && !(actor.kind === "integration" && actor.verifiedActiveUser === true)) {
+    await requireActiveUser(actor.env.DB, actor.userId);
+  }
   if (name === "get_account" && actor.kind === "integration") {
     const id = await authorizedIntegrationUserId(actor);
     parseToolInput(name, rawInput);
@@ -494,7 +508,7 @@ export async function executeAccountTool(
       ? " JOIN circle_entitlements ce ON ce.circle_id = c.id AND ce.external_integrations_enabled = 1"
       : "";
     const allowedValues = allowed === null ? [] : [JSON.stringify(allowed)];
-    const user = actor.kind === "user";
+    const user = actor.kind === "user" || actor.userId !== null;
     const rows = await actor.env.DB.prepare(
       `SELECT c.id, c.name, ${user ? "m.role, m.joined_at AS joinedAt" : "NULL AS role, NULL AS joinedAt"},
               c.created_at AS createdAt
@@ -514,41 +528,36 @@ export async function executeAccountTool(
   }
 
   if (name === "get_circle") {
-    requireAllowedCircle(actor, circleId);
-    const authorization = actor.kind === "integration"
-      ? await authorizeCircle(actor, circleId, "circle.view")
-      : await permissionsForUser(actor.env.DB, actor.userId, circleId);
-    const [circle, domains] = await Promise.all([
-      actor.env.DB.prepare(
+    requireCircleAccess(actor, circleId, "circle.view");
+    const db = actor.env.DB;
+    const reads = [
+      db.prepare(
         `SELECT id, name, icon_key, created_at, updated_at
          FROM circles WHERE id = ? AND status = 'active'`,
-      ).bind(circleId).first<{
-        id: string; name: string; icon_key: string | null; created_at: number; updated_at: number;
-      }>(),
-      actor.env.DB.prepare("SELECT domain FROM circle_email_domains WHERE circle_id = ? ORDER BY domain")
-        .bind(circleId).all<{ domain: string }>(),
-    ]);
-    if (!circle) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
-    let currentMembership: {
-      userId: string; role: CircleRole; permissions: Permission[]; permissionGroupIds: string[];
-    } | null = null;
+      ).bind(circleId),
+      db.prepare("SELECT domain FROM circle_email_domains WHERE circle_id = ? ORDER BY domain").bind(circleId),
+    ];
     if (actor.userId !== null) {
-      const membership = await actor.env.DB.prepare(
-        "SELECT 1 AS present FROM circle_members WHERE circle_id = ? AND user_id = ?",
-      ).bind(circleId, actor.userId).first<{ present: number }>();
-      if (membership) {
-        const [ownAuthorization, groups] = await Promise.all([
-          permissionsForUser(actor.env.DB, actor.userId, circleId),
-          actor.env.DB.prepare(
-            "SELECT group_id FROM member_permission_groups WHERE circle_id = ? AND user_id = ? ORDER BY group_id",
-          ).bind(circleId, actor.userId).all<{ group_id: string }>(),
-        ]);
-        currentMembership = {
-          userId: actor.userId, role: ownAuthorization.role, permissions: [...ownAuthorization.permissions],
-          permissionGroupIds: groups.results.map((group) => group.group_id),
-        };
-      }
+      reads.push(db.prepare(
+        "SELECT group_id FROM member_permission_groups WHERE circle_id = ? AND user_id = ? ORDER BY group_id",
+      ).bind(circleId, actor.userId));
     }
+    const { authorization: own, results } = actor.userId === null
+      ? { authorization: null, results: await db.batch(reads) }
+      : actor.kind === "integration" && !actor.requireUserPermissions
+        ? await optionalMembershipBatch(db, actor.userId, circleId, reads)
+        : await permissionBatch(db, actor.userId, circleId, reads, actor.kind === "integration" ? "circle.view" : undefined);
+    const circle = results[0]!.results[0] as {
+      id: string; name: string; icon_key: string | null; created_at: number; updated_at: number;
+    } | undefined;
+    if (!circle) throw new ApiError(404, "CIRCLE_NOT_FOUND", "サークルが見つかりません。");
+    const authorization = actor.kind === "integration"
+      ? integrationAuthorization(actor, actor.requireUserPermissions ? own?.permissions : undefined)
+      : own!;
+    const currentMembership = own ? {
+      userId: actor.userId, role: own.role, permissions: [...own.permissions],
+      permissionGroupIds: (results[2]!.results as { group_id: string }[]).map(group => group.group_id),
+    } : null;
     return {
       id: circle.id,
       name: circle.name,
@@ -558,7 +567,7 @@ export async function executeAccountTool(
       role: authorization.role,
       permissions: [...authorization.permissions],
       currentMembership,
-      allowedEmailDomains: domains.results.map((row) => row.domain),
+      allowedEmailDomains: (results[1]!.results as { domain: string }[]).map(row => row.domain),
       createdAt: circle.created_at,
       updatedAt: circle.updated_at,
     };
@@ -683,8 +692,8 @@ export async function executeAccountTool(
   }
 
   if (name === "delete_circle_permission_group") {
-    await authorizeCircleWide("permission.manage");
-    return deletePermissionGroup(actor.env, circleOperationContext(actor, circleId), input as { groupId: string });
+    const authorization = await authorizeCircleWide("permission.manage");
+    return deletePermissionGroup(actor.env, { ...circleOperationContext(actor, circleId), authorization }, input as { groupId: string });
   }
 
   if (name === "create_circle_invitation" || name === "create_circle_invitations") {

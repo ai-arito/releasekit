@@ -274,7 +274,7 @@ test("Wave 3 Unit: 200 MiB config, Breakpad INFO CODE_ID, 16 KiB streaming gunzi
   assert.equal(budget.DEFAULT_DAILY_CONTAINER_GIB_S_LIMIT, 1_080);
   assert.equal(budget.DEFAULT_MONTHLY_CONTAINER_GIB_S_LIMIT, 32_400);
 
-  const wranglerText = await readFile(resolve(repo, "wrangler.jsonc"), "utf8");
+  const wranglerText = await readFile(resolve(repo, "wrangler.example.jsonc"), "utf8");
   assert.match(wranglerText, /"CLIP_PROJECT_SYMBOLS_MAX_BYTES":\s*"209715200"/u);
   assert.match(wranglerText, /"CLIP_MAX_SYMBOLS_BYTES":\s*"1288490188"/u);
   assert.match(wranglerText, /"CLIP_MAX_EVENTS_BYTES":\s*"643825664"/u);
@@ -490,13 +490,6 @@ test("Wave 3 Unit: 200 MiB config, Breakpad INFO CODE_ID, 16 KiB streaming gunzi
   const corruptTailSym = new Uint8Array(validLargeSym.subarray(0, validLargeSym.byteLength - 8));
   await assert.rejects(
     () => symbolsMod.streamGunzipHead(corruptTailSym),
-    (err) => err?.status === 400 && err?.code === "INVALID_GZIP",
-  );
-
-  // Concatenated multi-member gzip must reject cleanly with 400 INVALID_GZIP
-  const concatGz = new Uint8Array(Buffer.concat([gzipSync(symHeaderPrefix), gzipSync(Buffer.from("FUNC 20 10 0 g\n", "utf8"))]));
-  await assert.rejects(
-    () => symbolsMod.streamGunzipHead(concatGz),
     (err) => err?.status === 400 && err?.code === "INVALID_GZIP",
   );
 
@@ -868,6 +861,17 @@ test("Wave 3 Integration (Miniflare): Bug A, Bug B, facets, search, deletions, 1
       body: badGzForm,
     });
     assert.equal(badGzRes.status, 400);
+
+    // Node 22 accepts concatenated gzip members. Check the deployed runtime's rejection in workerd.
+    const concatForm = new FormData();
+    concatForm.append("file", new Blob([kotoneSymGz, gzipSync("FUNC 20 10 0 g\n")], { type: "application/gzip" }), "concat.sym.gz");
+    const concatRes = await fetch(`${clipOrigin}/api/v1/projects/${PROJECT_ID}/symbols/dif`, {
+      method: "POST",
+      headers: symHeaders,
+      body: concatForm,
+    });
+    assert.equal(concatRes.status, 400);
+    assert.equal((await concatRes.json()).error.code, "INVALID_GZIP");
 
     // Upload valid .sym.gz (>100 KiB uncompressed)
     const gzForm = new FormData();
@@ -1329,12 +1333,14 @@ test("Wave 3 Rotation & Idempotency (Miniflare): old releases evicted before rel
     assert.equal(rel2Rows.cnt, 1);
 
     // 3. Upload v2.0.0 -> must evict old versioned release 1.0.0 (rel1), while KEEPING release='' (libsentry) even though libsentry is older!
+    const oldest = await db.prepare("SELECT r2_key FROM debug_files WHERE project_id = ? AND object_name = 'rel1.pdb'").bind(PROJECT_ID).first();
+    assert.ok(await r2Symbols.head(oldest.r2_key));
     assert.equal((await uploadDif(rel3Gz, "rel3.sym.gz", "2.0.0")).status, 201);
     const remainingReleases = (await db.prepare("SELECT object_name, release FROM debug_files WHERE project_id = ?").bind(PROJECT_ID).all()).results;
     assert.equal(remainingReleases.some((r) => r.object_name === "rel1.pdb"), false, "Oldest versioned release 1.0.0 must be evicted");
     assert.equal(remainingReleases.some((r) => r.object_name === "libsentry.pdb"), true, "release='' shared SDK symbol must be protected");
     assert.equal(remainingReleases.some((r) => r.object_name === "rel3.pdb"), true);
-    assert.equal(await r2Symbols.get(`symbols/${PROJECT_ID}/difs/b22222222222222222222222222222220/breakpad`), null);
+    assert.equal(await r2Symbols.get(oldest.r2_key), null);
 
     // 4. Upload bigRel4 (release='3.0.0') needing ALL old releases evicted AND finally falling back to evict libsentry (release='')
     assert.equal((await uploadDif(bigRel4Gz, "rel4big.sym.gz", "3.0.0")).status, 201);
@@ -1557,7 +1563,7 @@ test("Weekly Security Integration (Miniflare): workScoped, store/bomb limits, pr
     assert.equal(bombUpload.status, 413);
     assert.equal((await bombUpload.json()).error.code, "DEBUG_FILE_TOO_LARGE");
     assert.equal((await db.prepare("SELECT COUNT(*) AS cnt FROM debug_files WHERE project_id = ?").bind(PROJECT_ID).first()).cnt, 0);
-    assert.equal(await r2Symbols.get(`symbols/${PROJECT_ID}/difs/bbbb11112222333344445555666677770/breakpad`), null);
+    assert.equal((await r2Symbols.list({ prefix: `symbols/${PROJECT_ID}/difs/bbbb11112222333344445555666677770/breakpad` })).objects.length, 0);
 
     // 4. Fix #3: clip_sym_ token valid initially, revoked by rotate, disabled project, and deletion
     const validSymGz = gzipSync(Buffer.from(

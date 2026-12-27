@@ -2,7 +2,8 @@ import { servicePath, type LandingService } from "../lib/landing-routes";
 import type { ComponentProps } from 'react';
 import { Link } from 'react-router-dom';
 import { WorkTabs as SharedWorkTabs } from '@service-arito/ui';
-import { contextSearch, serviceHref } from '@service-arito/brand';
+import { contextSearch } from '@service-arito/brand';
+import { EXPLICIT_OVERVIEW_PATH } from '../../shared/account-types';
 
 type SharedProps = ComponentProps<typeof SharedWorkTabs>;
 type Props = Omit<SharedProps, 'source' | 'renderLink' | 'current' | 'context' | 'onPrefetch'>
@@ -10,10 +11,12 @@ type Props = Omit<SharedProps, 'source' | 'renderLink' | 'current' | 'context' |
   & Partial<Pick<SharedProps, 'current' | 'context'>>;
 
 export function WorkTabs({ current = 'account', context = {}, onPrefetch, ...props }: Props) {
-  const overview = new URL(serviceHref('account', context, 'account'));
+  const overview = context.circleId
+    ? `/app/circles/${context.circleId}${context.workId ? `/works/${context.workId}` : ''}`
+    : EXPLICIT_OVERVIEW_PATH;
   const search = contextSearch(context, 'account');
   const route = (id: 'overview' | LandingService) => id === 'overview'
-    ? overview.pathname + overview.search
+    ? overview
     : servicePath(id, context.workId || undefined) + search;
   return (
     <SharedWorkTabs

@@ -20,10 +20,12 @@ test('work summaries preserve target order, circle scope, duplicates and time bo
       CREATE TABLE error_issues(project_id TEXT, circle_id TEXT, status TEXT);
       INSERT INTO project_settings VALUES ('y','a');
       INSERT INTO error_issues VALUES ('x','a','open'),('x','a','open'),('x','a','resolved');
-      CREATE TABLE changelog_outputs(id TEXT PRIMARY KEY, circle_id TEXT, work_id TEXT);
-      CREATE TABLE changelog_entries(id TEXT, output_id TEXT, version TEXT, status TEXT, published_at INTEGER, created_at INTEGER);
-      INSERT INTO changelog_outputs VALUES ('out','a','x');
-      INSERT INTO changelog_entries VALUES ('1','out','v1','published',10,1),('2','out','v2','published',11,2);
+      CREATE TABLE changelog_outputs(id TEXT PRIMARY KEY, circle_id TEXT, work_id TEXT, primary_locale TEXT);
+      CREATE TABLE changelog_entries(id TEXT, output_id TEXT, version TEXT, status TEXT, published_at INTEGER, created_at INTEGER, update_type TEXT, release_channel TEXT);
+      INSERT INTO changelog_outputs VALUES ('out','a','x','ja-JP');
+      CREATE TABLE changelog_entry_localizations(entry_id TEXT, locale TEXT, title TEXT);
+      INSERT INTO changelog_entry_localizations VALUES ('1','ja-JP','体験版'),('2','en','Full'),('2','ja-JP','製品版');
+      INSERT INTO changelog_entries VALUES ('1','out','v1','published',10,1,'fix','beta'),('2','out','v2','published',11,2,'feature','stable'),('3','out','v3','published',12,3,NULL,NULL),('4','out','v4','published',13,4,NULL,NULL),('5','out','v5','draft',14,5,NULL,NULL);
     `.trim());
     const x = { circleId: 'a', workId: 'x' };
     const other = { circleId: 'b', workId: 'x' };
@@ -38,7 +40,12 @@ test('work summaries preserve target order, circle scope, duplicates and time bo
     const exact = (value: number) => ({ value, precision: 'exact' });
     const banner = (n: number) => ({ status: 'ready', value: { live: exact(n), scheduled: exact(n) } });
     const clip = (n: number) => ({ status: 'ready', value: { attention: exact(n), unresolved: exact(n) } });
-    const release = { status: 'ready', value: { latest: { version: 'v1', publishedAt: 10 }, next: { version: 'v2', publishedAt: 11 } } };
+    const latest = { version: 'v1', publishedAt: 10, title: '体験版', updateType: 'fix', channel: 'beta' };
+    const next = { version: 'v2', publishedAt: 11, title: '製品版', updateType: 'feature', channel: 'stable' };
+    const release = { status: 'ready', value: { latest, next, publishedCount: exact(1), scheduledCount: exact(3),
+      recent: [{ ...next, state: 'scheduled' },
+        { version: 'v3', publishedAt: 12, title: null, updateType: null, channel: null, state: 'scheduled' },
+        { ...latest, state: 'published' }] } };
     const unused = { status: 'not-used' };
     const expected = (...states: unknown[]) => targets.map((target, i) => ({ ...target, summary: states[i] }));
     const auth = request('clip.view').authorization;

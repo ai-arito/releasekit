@@ -50,3 +50,4 @@ export const THEMES = ["light", "dark", "system"] as const;
 export type Theme = (typeof THEMES)[number];
 export { LAYOUT, MOBILE_SHELL_QUERY, THEME_COLORS } from './layout.js';
 export { readWorkContext, contextSearch, serviceHref, safeReturnUrl, settingsHref, resolveContextWork, type WorkContext } from './context.js';
+export { isTransientD1Error, retryTransientD1Read, transientD1Response, type RetryTransientD1Options } from "./d1.js";

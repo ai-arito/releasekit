@@ -1,3 +1,4 @@
+import { transientD1Response } from "@service-arito/brand";
 import * as Sentry from "@sentry/cloudflare";
 import type { Context } from "hono";
 import { BannerApiError } from "@service-arito/banner-core/worker";
@@ -40,6 +41,8 @@ export function errorResponse(c: Context<AppEnv>, error: unknown): Response {
       },
     }, error.status);
   }
+  const overloaded = transientD1Response(error, c.req.path, { requestId: c.get("requestId") });
+  if (overloaded) return overloaded;
   // 想定外のエラーは応答を返してしまうと Sentry が拾えないため、ここで送る。
   Sentry.captureException(error);
   console.error(JSON.stringify({

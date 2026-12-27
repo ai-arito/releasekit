@@ -36,31 +36,22 @@ type NotificationRow = {
   attempts: number;
 };
 
-export function circleDeletionNotificationStatements(
+export function circlePurgeNotificationStatements(
   db: D1Database,
-  input: { circleId: string; occurredAt: number },
+  condition: string,
+  bindings: (string | number)[],
+  occurredAt: number,
 ): D1PreparedStatement[] {
   return TARGETS["circle.deleted"].map((service) => db.prepare(
-    `INSERT OR IGNORE INTO service_deletion_notifications
+    `INSERT INTO service_deletion_notifications
       (service, type, subject_id, circle_id, work_id, occurred_at, next_attempt_at)
-     SELECT '${service}', 'circle.deleted', circle.id, circle.id, NULL, circle.deletion_requested_at, circle.deletion_requested_at
-     FROM circles circle
-     WHERE circle.id = ? AND circle.status = 'deletion_requested' AND circle.deletion_requested_at = ?`,
-  ).bind(input.circleId, input.occurredAt));
-}
-
-export function memberCircleDeletionNotificationStatements(
-  db: D1Database,
-  input: { userId: string; occurredAt: number },
-): D1PreparedStatement[] {
-  return TARGETS["circle.deleted"].map((service) => db.prepare(
-    `INSERT OR IGNORE INTO service_deletion_notifications
-      (service, type, subject_id, circle_id, work_id, occurred_at, next_attempt_at)
-     SELECT '${service}', 'circle.deleted', circle.id, circle.id, NULL, circle.deletion_requested_at, circle.deletion_requested_at
-     FROM circles circle
-     JOIN circle_members membership ON membership.circle_id = circle.id AND membership.user_id = ?
-     WHERE circle.status = 'deletion_requested' AND circle.deletion_requested_at = ?`,
-  ).bind(input.userId, input.occurredAt));
+     SELECT '${service}', 'circle.deleted', circles.id, circles.id, NULL, ?, ?
+     FROM circles WHERE ${condition}
+     ON CONFLICT (service, type, subject_id) DO UPDATE SET
+       circle_id = excluded.circle_id, work_id = NULL, occurred_at = excluded.occurred_at,
+       attempts = 0, next_attempt_at = excluded.next_attempt_at,
+       last_attempt_at = NULL, last_error = NULL, delivered_at = NULL`,
+  ).bind(occurredAt, occurredAt, ...bindings));
 }
 
 export function workDeletionNotificationStatements(
@@ -150,6 +141,7 @@ export async function deliverServiceDeletionNotifications(
      WHERE rowid IN (
        SELECT rowid FROM service_deletion_notifications
        WHERE delivered_at IS NULL AND next_attempt_at <= ?${subjectFilter}
+       AND (type <> 'circle.deleted' OR NOT EXISTS (SELECT 1 FROM circles WHERE id = service_deletion_notifications.circle_id))
        ORDER BY next_attempt_at
        LIMIT ${DELIVERY_BATCH_SIZE}
      )

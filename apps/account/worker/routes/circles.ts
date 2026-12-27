@@ -6,7 +6,7 @@ import { createWork, deleteWork, setWorkIcon, updateWork } from "../core/works";
 import type { Context } from "hono";
 import type { CircleOperationContext } from "../core/circle-operations";
 import { leaveCircle, readCircleMembers, removeCircleMember, revokeCircleInvitation, updateCircleMember } from "../core/circle-members";
-import { assertPermissionGroupAssignable, createPermissionGroup, deletePermissionGroup, permissionGroupFieldsSchema, updatePermissionGroup } from "../core/permission-groups";
+import { createPermissionGroup, deletePermissionGroup, permissionGroupFieldsSchema, updatePermissionGroup } from "../core/permission-groups";
 import { Hono } from "hono";
 import { z } from "zod";
 import { versionedMediaUrl } from "../../shared/media";
@@ -126,9 +126,7 @@ circles.delete("/:circleId", async (c) => {
   if (input.confirmName !== circle.name) {
     throw new ApiError(422, "DELETE_CONFIRMATION_MISMATCH", "確認用のサークル名が一致しません。");
   }
-  const result = await requestCircleDeletion(c.env, circleOperationContext(c, circleId), operation =>
-    c.executionCtx.waitUntil(operation),
-  );
+  const result = await requestCircleDeletion(c.env, circleOperationContext(c, circleId));
   return jsonData(c, result);
 });
 
@@ -258,14 +256,13 @@ circles.put("/:circleId/permission-groups/:groupId", async (c) => {
   const circleId = c.req.param("circleId");
   const authorization = await requirePermission(c, circleId, "permission.manage");
   const input = await parseJson(c, permissionGroupFieldsSchema);
-  assertPermissionGroupAssignable(authorization, input);
   return jsonData(c, await updatePermissionGroup(c.env, { ...circleOperationContext(c, circleId), authorization }, { groupId: c.req.param("groupId"), ...input }));
 });
 
 circles.delete("/:circleId/permission-groups/:groupId", async (c) => {
   const circleId = c.req.param("circleId");
-  await requirePermission(c, circleId, "permission.manage");
-  return jsonData(c, await deletePermissionGroup(c.env, circleOperationContext(c, circleId), { groupId: c.req.param("groupId") }));
+  const authorization = await requirePermission(c, circleId, "permission.manage");
+  return jsonData(c, await deletePermissionGroup(c.env, { ...circleOperationContext(c, circleId), authorization }, { groupId: c.req.param("groupId") }));
 });
 
 const invitationOptionsSchema = z.object({

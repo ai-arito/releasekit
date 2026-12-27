@@ -20,15 +20,15 @@ This repo uses a zero-dependency Node.js 24 explicit-state BFS model checker (`s
 
 | Model ID | Domain | Covered Files | Current Verdict (`60e9f7c5`) |
 |---|---|---|---|
-| `I1-circle-deletion-grace` | `account` | `apps/account/worker/core/circle-management.ts`, `service-deletion-notifications.ts`, `deletion.ts`, `routes/circles.ts`, `migrations/0071_service_deletion_notifications_clip.sql`, `packages/banner-core/src/account-deletions.ts`, `banners.ts` | 1 PROVED (`I1.retention`), 3 COUNTEREXAMPLE (`I1.grace`, `I1.generation`, `I1.orphan`) |
-| `I2-work-languages` | `account` | `apps/account/worker/core/work-language-sync.ts`, `packages/banner-core/src/work-languages.ts`, `banners.ts`, `packages/logset-core/src/changelogs.ts` | 2 PROVED (`I2.validation`, `I2.head`), 1 COUNTEREXAMPLE (`I2.locale`) |
+| `I1-circle-deletion-grace` | `account` | `apps/account/worker/core/circle-management.ts`, `service-deletion-notifications.ts`, `deletion.ts`, `routes/circles.ts`, `migrations/0071_service_deletion_notifications_clip.sql`, `packages/banner-core/src/account-deletions.ts`, `banner-mutations.ts` | 1 PROVED (`I1.retention`), 3 COUNTEREXAMPLE (`I1.grace`, `I1.generation`, `I1.orphan`) |
+| `I2-work-languages` | `account` | `apps/account/worker/core/work-language-sync.ts`, `packages/banner-core/src/work-languages.ts`, `banner-mutations.ts`, `packages/logset-core/src/changelogs.ts` | 2 PROVED (`I2.validation`, `I2.head`), 1 COUNTEREXAMPLE (`I2.locale`) |
 | `I3-auth-and-rbac` | `account` | `apps/account/worker/core/deletion.ts`, `auth.ts`, `intent-navigation.ts`, `shared/settings-navigation.ts`, `migrations/0018_remove_circle_work_slugs.sql` | 4 PROVED (`I3.session`, `I3.grant`, `I3.admin`, `I3.screen`) |
 | `I4-auth-tokens` | `account` | `apps/account/worker/core/challenges.ts`, `routes/auth.ts`, `routes/invitations.ts`, `migrations/0018_remove_circle_work_slugs.sql` | 4 PROVED (`I4.passkey`, `I4.email`, `I4.invitation`, `I4.domain`) |
 | `I5-oauth-integrations` | `account` | `apps/account/worker/routes/integration-access.ts`, `core/integration-refresh.ts`, `core/circle-integrations.ts` | 3 PROVED (`I5.code`, `I5.pkce`, `I5.rotation`) |
-| `I6-clip-r2-purge` | `clip` | `packages/clip-core/src/symbol-rotation.ts`, `budget-governor.ts`, `sentry-store.ts`, `apps/clip/worker/core/scheduled-cleanup.ts` | 2 COUNTEREXAMPLE (`I6-queued`, `I6-live`) |
-| `I7-clip-ingest` | `clip` | `packages/clip-core/src/budget-governor.ts`, `sentry-store.ts` | 3 PROVED (`I7-inline`, `I7-raw`, `I7-regression`), 2 COUNTEREXAMPLE (`I7-ignore`, `I7-stored`) |
+| `I6-clip-r2-purge` | `clip` | `packages/clip-core/src/symbol-rotation.ts`, `budget-governor.ts`, `sentry-project-store.ts`, `apps/clip/worker/core/scheduled-cleanup.ts` | 2 COUNTEREXAMPLE (`I6-queued`, `I6-live`) |
+| `I7-clip-ingest` | `clip` | `packages/clip-core/src/budget-governor.ts`, `sentry-ingest-store.ts`, `sentry-issues-store.ts` | 3 PROVED (`I7-inline`, `I7-raw`, `I7-regression`), 2 COUNTEREXAMPLE (`I7-ignore`, `I7-stored`) |
 | `I8-li1-schedule` | `li1` | `packages/li1-core/src/links.ts`, `link-controls.ts`, `apps/li1/worker/public-redirect.ts` | 2 PROVED (`I8-snapshot`, `I8-block`), 2 COUNTEREXAMPLE (`I8-origin`, `I8-write`) |
-| `I9-banner-media` | `banner` | `packages/banner-core/src/banners.ts`, `banner-cache.ts`, `apps/banner/worker/routes/public.ts` | 2 PROVED (`I9-active`, `I9-default`), 2 COUNTEREXAMPLE (`I9-available`, `I9-expiry`) |
+| `I9-banner-media` | `banner` | `packages/banner-core/src/banner-shared.ts`, `banner-mutations.ts`, `banner-delivery.ts`, `banner-cache.ts`, `apps/banner/worker/routes/public.ts` | 2 PROVED (`I9-active`, `I9-default`), 2 COUNTEREXAMPLE (`I9-available`, `I9-expiry`) |
 | `I10-logset-publish` | `logset` | `packages/logset-core/src/changelog-read.ts`, `changelogs.ts`, `public-changelog.ts`, `public-html.ts`, `apps/logset/migrations/0001..0009`, `apps/banner/worker/edge-logset.ts` | 3 PROVED (`I10-route`, `I10-status`, `I10-locale`), 1 COUNTEREXAMPLE (`I10-snapshot`) |
 
 ## When to run this check

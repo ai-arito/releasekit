@@ -1,3 +1,4 @@
+import { transientD1Response } from "@service-arito/brand";
 import {
   CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY, SERVER_INFO_META_KEY, LOG_LEVEL_META_KEY,
   Server, createMcpHandler, ProtocolError, isInitializeRequest, isJSONRPCRequest, isJSONRPCResponse,
@@ -469,7 +470,7 @@ export function d1LegacyMcpHandler(env: Bindings, props: AccountMcpGrantProps, f
     } catch (error) {
       if (error instanceof ApiError) return failure(error.code, error.status);
       if (error instanceof Error && error.message.includes("MCP_RETAINED_STORAGE_FULL")) return failure("MCP_RETAINED_STORAGE_FULL", 503);
-      return failure("MCP_SESSION_UNAVAILABLE", 503);
+      return transientD1Response(error, "/mcp", { mcp: true }) ?? failure("MCP_SESSION_UNAVAILABLE", 503);
     }
   };
 }

@@ -1,3 +1,4 @@
+import { useQuickCreate } from "../../lib/use-quick-create";
 import { Text } from '@astryxdesign/core/Text';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Avatar, Button, EmptyState, LoadErrorNotice, LoadingScreen, Notice } from '../../components/ui';
@@ -6,11 +7,11 @@ import { ArrowRight, Cube, Plus } from "@phosphor-icons/react";
 import { useListPage } from "../../components/list-page";
 import { useAccount } from "../../context/account-context";
 import { useAccountNavigation } from "../../context/navigation-context";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useLocation, useOutletContext } from "react-router-dom";
 import { UpcomingSchedulesSection, WorkTileGrid, useOverview } from "../../components/work-summaries";
 import { CreateWorkDialog } from "../../components/create-work-dialog";
-import { OverviewHero, OverviewToolCards } from "./dashboard";
+import { OverviewHero, OverviewStatus } from "./dashboard";
 import type { CircleOutletContext } from "../../layouts/circle-layout";
 import type { Member } from "../../lib/types";
 import { roleLabel, roleTagTone } from "../../lib/format";
@@ -21,11 +22,23 @@ export function CircleOverviewPage() {
   const { snapshot } = useAccount();
   const counts = snapshot.circles.find(item => item.id === circle.id);
   const location = useLocation();
-  const joined = (location.state as { joinedCircle?: unknown } | null)?.joinedCircle === true;
+  const [joinedEntry, setJoinedEntry] = useState<string | null>(null);
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem("releasekit.joinedCircle") === circle.id) {
+        sessionStorage.removeItem("releasekit.joinedCircle");
+        setJoinedEntry(location.key);
+      }
+    } catch {
+      // Router state remains available for same-document navigation.
+    }
+  }, [circle.id, location.key]);
+  const joined = joinedEntry === location.key || (location.state as { joinedCircle?: unknown } | null)?.joinedCircle === true;
   const [createOpen, setCreateOpen] = useState(false);
   const canViewMembers = circle.permissions.includes("member.view");
   const canViewWorks = circle.permissions.includes("work.view");
   const canCreateWork = circle.permissions.includes("work.create");
+  useQuickCreate(canCreateWork, () => setCreateOpen(true));
 
   const memberPage = useListPage<Member>(canViewMembers ? `/circles/${circle.id}/members` : null);
   const members = memberPage.items;
@@ -61,7 +74,7 @@ export function CircleOverviewPage() {
         {!canViewWorks && workSummaries.error && (
           <LoadErrorNotice message={workSummaries.error} onRetry={workSummaries.retry} />
         )}
-        <OverviewToolCards circle={circle} work={null} totals={overview.totals} summaries={workSummaries.works} error={overview.error ?? workSummaries.error} />
+        <OverviewStatus circle={circle} work={null} totals={overview.totals} summaries={workSummaries.works} error={overview.error ?? workSummaries.error} />
       </section>
 
       {overview.error && <LoadErrorNotice message={overview.error} onRetry={overview.retry} />}

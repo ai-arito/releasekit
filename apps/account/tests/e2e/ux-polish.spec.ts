@@ -50,9 +50,8 @@ test('v2.1 UX 改修 11 項目を一括検証（公開画面・認証・オン�
   await expect(page.locator('.overview-hero .stat-chip')).toHaveCount(2);
   await expect(page.locator('.overview-hero .stat-chip[aria-label]')).toHaveCount(0);
   await expect(page.locator('.overview-hero .stat-chip .vh')).toHaveCount(2);
-  await expect(page.locator('.overview-tools .overview-tool')).toHaveCount(4);
-  await expect(page.locator('.overview-tools .mini-ui[aria-hidden="true"]')).toHaveCount(4);
-  await expect(page.locator('.overview-tools .overview-tool__badge .vdot')).toHaveCount(4);
+  await expect(page.locator('.home-stack')).toBeVisible();
+  await expect(page.locator('.home-summary a, .home-start .home-row')).toHaveCount(4);
   await expect(page.locator('ul.work-tiles .work-tile')).toHaveCount(1);
   await expect(page.locator('ul.work-tiles .work-tile__dot .vdot')).toHaveCount(4);
   await expect(page.getByRole('heading', { name: 'はじめにやること' })).toHaveCount(0);
@@ -70,8 +69,8 @@ test('v2.1 UX 改修 11 項目を一括検証（公開画面・認証・オン�
 
   await page.goto(`/app/circles/${account.circleId}/works/${account.workId}`, { waitUntil: 'domcontentloaded' });
   await expect(page.getByRole('heading', { name: 'UI 検証作品', exact: true })).toBeVisible();
-  await expect(page.locator('#languages .row__title').first()).toContainText('日本語');
-  await expect(page.locator('#languages .row__title').first()).toContainText('基準');
+  await expect(page.locator('.home-languages')).toContainText('日本語');
+  await expect(page.locator('.home-languages')).toContainText('基準');
 
   const logoNavStart = Date.now();
   await page.locator('.navpanel__top a.brand').click();

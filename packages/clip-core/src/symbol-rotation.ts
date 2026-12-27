@@ -13,6 +13,7 @@ export type PlanAndRotateInput = {
   incomingRelease: string;
   projectMaxBytes: number;
   globalMaxBytes: number;
+  globalReserveBytes: number;
   preserveR2Key?: string | null;
   nowMs?: number;
 };
@@ -84,12 +85,11 @@ export async function planAndRotateProjectSymbols(
 
   if (freedBytes < bytesToFree) throw quotaError();
 
-  const deltaBytes = Math.max(0, input.incomingBytes - input.existingSize);
   const globalRow = await env.DB.prepare(
     "SELECT COALESCE(total_bytes, 0) AS total_bytes FROM r2_storage_usage WHERE bucket = 'symbols'",
   ).first<{ total_bytes: number }>();
   const currentGlobalBytes = Number(globalRow?.total_bytes ?? 0);
-  if (currentGlobalBytes - freedBytes + deltaBytes > input.globalMaxBytes) {
+  if (currentGlobalBytes - freedBytes + input.globalReserveBytes > input.globalMaxBytes) {
     throw new ApiError(413, "SYMBOL_STORAGE_FULL", "デバッグシンボルストレージの全体容量上限に達しています。");
   }
 

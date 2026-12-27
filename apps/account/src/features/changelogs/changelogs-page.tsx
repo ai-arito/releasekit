@@ -1,3 +1,4 @@
+import { useQuickCreate } from "../../lib/use-quick-create";
 import { copyText } from "../shared/clipboard";
 import { toTokyoInput as datetimeInput } from "../shared/format";
 import { InfoModal, InlineSelect, missingActionSummary } from "../shared/ui";
@@ -309,6 +310,7 @@ function WorkDashboard() {
       : { primaryLocale: DEFAULT_LANGUAGE_SETTINGS.primaryLocale, locales: [...DEFAULT_LANGUAGE_SETTINGS.locales] };
   const selectedOutput = outputs.find((output) => output.work.id === selectedWork?.id) ?? null;
   const canCreate = selectedWork?.permissions.includes("logset.create") ?? false;
+  useQuickCreate(canCreate, () => openEntry());
   const canUpdate = selectedWork?.permissions.includes("logset.update") ?? false;
   const canDelete = selectedWork?.permissions.includes("logset.delete") ?? false;
   const canConfigure = selectedOutput ? canUpdate : canCreate;

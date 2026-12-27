@@ -1,3 +1,4 @@
+import { transientD1Response } from "@service-arito/brand";
 import * as Sentry from "@sentry/cloudflare";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { Hono } from "hono";
@@ -78,6 +79,8 @@ app.notFound(async (c) => {
 app.onError((error, c) => {
   c.header("Cache-Control", "private, no-store");
   c.header("Cloudflare-CDN-Cache-Control", "no-store");
+  const overloaded = transientD1Response(error, c.req.path, { requestId: c.get("requestId") });
+  if (overloaded) return overloaded;
   Sentry.captureException(error);
   console.error(JSON.stringify({
     message: "unhandled request error",

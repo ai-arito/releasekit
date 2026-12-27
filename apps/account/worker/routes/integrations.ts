@@ -23,7 +23,7 @@ import { executeAccountTool } from "../core/account-tools";
 import { requireAuth } from "../core/auth";
 import { apiMcpUsagePeriod, circleApiMcpUsage, previousApiMcpUsagePeriod } from "../core/api-mcp-usage";
 import { now, randomToken, sha256 } from "../core/crypto";
-import { audit } from "../core/db";
+import { audit, enforceBindingRateLimit, requestNetworkKey } from "../core/db";
 import { ApiError, jsonData, parseJson } from "../core/http";
 import { cleanupRemoteMcpGrants, listIntegrationGrants, revokeIntegrationGrant } from "../core/oauth-grants";
 import {
@@ -125,12 +125,12 @@ async function parseAuthorizationRequest(c: import("hono").Context<AppEnv>, quer
     throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "連携リクエストを確認できませんでした。");
   }
   const request = authorizationRequest(c, unfoldedAuthorizationQuery(query, new URL("/mcp", c.env.APP_ORIGIN).href));
+  const redirectUri = new URL(request.url).searchParams.get("redirect_uri");
+  if (redirectUri && !isAllowedOAuthRedirectUri(redirectUri)) {
+    throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "このリダイレクト先URLは使用できません。");
+  }
   try {
-    const authRequest = await c.env.OAUTH_PROVIDER.parseAuthRequest(request);
-    if (!isAllowedOAuthRedirectUri(authRequest.redirectUri)) {
-      throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "このリダイレクト先URLは使用できません。");
-    }
-    return authRequest;
+    return await c.env.OAUTH_PROVIDER.parseAuthRequest(request);
   } catch (error) {
     if (error instanceof AuthorizationError) {
       throw new ApiError(422, "INVALID_AUTHORIZATION_REQUEST", "連携リクエストを確認できませんでした。");
@@ -185,7 +185,15 @@ function redirectDestination(redirectUri: string): { uri: string; host: string; 
   };
 }
 
+async function limitAuthorizationRequest(c: Context<AppEnv>) {
+  await Promise.all([
+    enforceBindingRateLimit(c.env.AUTH_IP_LIMITER, `oauth-authorize-request:user:${c.get("user").id}`),
+    enforceBindingRateLimit(c.env.AUTH_IP_LIMITER, `oauth-authorize-request:ip:${requestNetworkKey(c.req.raw)}`),
+  ]);
+}
+
 integrations.get("/authorization-request", async (c) => {
+  await limitAuthorizationRequest(c);
   const query = new URL(c.req.url).search;
   const request = await parseAuthorizationRequest(c, query);
   const scopes = supportedScopes(request);
@@ -217,6 +225,7 @@ const authorizeSchema = z.object({
 }).strict();
 
 integrations.post("/authorization-request", async (c) => {
+  await limitAuthorizationRequest(c);
   const input = await parseJson(c, authorizeSchema);
   const request = await parseAuthorizationRequest(c, input.authorizationQuery);
   const client = await c.env.OAUTH_PROVIDER.lookupClient(request.clientId);

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { checkModel } from "./engine.mjs";
 
@@ -29,23 +30,7 @@ export const ALL_MODELS = [
   logsetPublish,
 ];
 
-// Findings confirmed against real code at SYNC_COMMIT (Findings stay findings).
-// Any COUNTEREXAMPLE outside this set is treated as a regression and fails the run.
-export const KNOWN_COUNTEREXAMPLES = new Set([
-  "I1.grace",
-  "I1.generation",
-  "I1.orphan",
-  "I2.locale",
-  "I6-queued",
-  "I6-live",
-  "I7-stored",
-  "I7-ignore",
-  "I8-origin",
-  "I8-write",
-  "I9-available",
-  "I9-expiry",
-  "I10-snapshot",
-]);
+export const KNOWN_COUNTEREXAMPLES = new Set([]);
 
 function parseArgs(argv) {
   const opts = { json: false, strict: false, filter: null, mermaidDir: null, showMermaid: false };
@@ -215,4 +200,4 @@ function run() {
   process.exit(failed ? 1 : 0);
 }
 
-run();
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) run();

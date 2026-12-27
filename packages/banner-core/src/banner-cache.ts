@@ -99,7 +99,7 @@ export function bannerCacheTags(banner: { id: string; circleId: string; workId: 
 
 export function secondsUntil(timestamp: number | null, current: number, max: number): number {
   if (timestamp === null) return max;
-  return Math.min(max, Math.max(1, Math.ceil((timestamp - current) / 1_000)));
+  return Math.min(max, Math.max(0, Math.floor((timestamp - current) / 1_000)));
 }
 
 export function queuePurge(db: D1Database, tags: string[], requestedAt = now()): D1PreparedStatement {

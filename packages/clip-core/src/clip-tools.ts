@@ -9,29 +9,27 @@ import {
 import { ApiError } from "./http";
 import { buildPluginBundleForMcp } from "./plugin-builder";
 import {
-  deleteIssue,
   ensureProjectSettings,
-  exportIssuesForAi,
-  getCrashForensics,
-  getEventDetail,
-  getFeedbackDetail,
-  getIssueDetail,
   getProjectDsnSetup,
   getProjectPluginConfig,
   getProjectSetup,
-  linkReleaseChangelog,
-  listFeedbackReports,
+  listProjectStats,
+  rotateIngestToken,
+  updateProjectSettings,
+} from "./sentry-project-store";
+import { linkReleaseChangelog, listReleaseHealth, readProjectHourlyTrend } from "./sentry-release-store";
+import { sendTestError } from "./sentry-ingest-store";
+import {
+  deleteIssue,
+  exportIssuesForAi,
+  getCrashForensics,
+  getEventDetail,
+  getIssueDetail,
   listIssueEvents,
   listIssues,
-  listProjectStats,
-  listReleaseHealth,
-  readProjectHourlyTrend,
-  rotateIngestToken,
-  sendTestError,
-  updateFeedbackReport,
   updateIssue,
-  updateProjectSettings,
-} from "./sentry-store";
+} from "./sentry-issues-store";
+import { getFeedbackDetail, listFeedbackReports, updateFeedbackReport } from "./sentry-feedback-store";
 import { SYMBOL_UPLOAD_TOKEN_TTL_SEC, issueSymbolUploadToken } from "./symbol-proxy";
 import { checkMissingSymbols, listDebugFiles, resymbolicateIssue } from "./symbolicator";
 import type { AuthorizedCircle, AuthorizedWork, ClipEnv, HubCallerAuthorization } from "./types";
@@ -147,7 +145,7 @@ export async function executeClipTool(
       const { input, work } = project(CLIP_TOOL_INPUT_SCHEMAS.get_release_health, "clip.view");
       const [releases, hourlyTrend] = await Promise.all([
         listReleaseHealth(env.DB, input, input),
-        readProjectHourlyTrend(env.DB, input.projectId, 24),
+        readProjectHourlyTrend(env.DB, input.projectId, 24, input.environment),
       ]);
       return {
         projectId: input.projectId,

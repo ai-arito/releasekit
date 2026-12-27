@@ -83,6 +83,8 @@ const searchUuidPattern = new RegExp(`^${searchUuid}$`, "i");
 function validateAccountSearchTarget(url: URL, target: SearchTarget): void {
   if (typeof target.id !== "string" || (target.circleId !== undefined && !searchUuidPattern.test(target.circleId)) ||
       (target.workId !== undefined && (!target.circleId || !searchUuidPattern.test(target.workId)))) throw new Error("検索先を確認してください。");
+  if (target.id === "account:action:create-circle" && !target.circleId && !target.workId && !url.search && url.pathname === "/app/circles") return;
+  if (target.id === "account:action:create-work" && target.circleId && !target.workId && !url.search && url.pathname === `/app/circles/${target.circleId}`) return;
   const screenPath = Object.entries(accountSearchScreens).find(([id]) => target.id === `account:screen:${id}`)?.[1];
   const circle = url.searchParams.get("circle") ?? undefined, work = url.searchParams.get("work") ?? undefined;
   if (screenPath || target.id === "account:action:invite") {
@@ -185,10 +187,22 @@ export type SummaryState<T> =
 export type SummaryCount = { value: number; precision: "exact" | "at-least" };
 export type LinkSummary = { links: SummaryCount };
 export type BannerSummary = { live: SummaryCount; scheduled: SummaryCount };
-export type LogsetRelease = { version: string; publishedAt: number };
+export type LogsetRelease = {
+  version: string;
+  publishedAt: number;
+  title?: string | null;
+  updateType?: string | null;
+  channel?: string | null;
+};
+export type LogsetRecentEntry = LogsetRelease & {
+  state: "published" | "scheduled";
+};
 export type LogsetSummary = {
   latest: LogsetRelease | null;
   next: LogsetRelease | null;
+  publishedCount?: SummaryCount;
+  scheduledCount?: SummaryCount;
+  recent?: readonly LogsetRecentEntry[];
 };
 export type ClipSummary = { attention: SummaryCount; unresolved: SummaryCount };
 export type SummaryValueMap = {

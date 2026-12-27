@@ -155,13 +155,8 @@ export async function acquireIsolateLease(
 
   const nowMs = options.nowMs ?? Date.now();
   const day = utcDayKey(nowMs);
-  const cacheKey = `${options.metric}:${limit}`;
-  let entry = isolateLeases.get(cacheKey);
-  if (entry && entry.day !== day) {
-    isolateLeases.delete(cacheKey);
-    entry = undefined;
-  }
-
+  const cacheKey = `${options.metric}:${limit}:${day}`;
+  const entry = isolateLeases.get(cacheKey);
   if (entry) {
     if (entry.remaining >= units) {
       entry.remaining -= units;
@@ -169,6 +164,11 @@ export async function acquireIsolateLease(
     }
     if (entry.exhaustedUntil > nowMs) {
       return false;
+    }
+  } else {
+    const yesterday = utcDayKey(nowMs - 24 * 60 * 60 * 1000);
+    for (const [key, lease] of isolateLeases) {
+      if (lease.day < yesterday) isolateLeases.delete(key);
     }
   }
 
@@ -180,10 +180,7 @@ export async function acquireIsolateLease(
     granted = units;
   }
 
-  let latest = isolateLeases.get(cacheKey);
-  if (latest && latest.day !== day) {
-    latest = undefined;
-  }
+  const latest = isolateLeases.get(cacheKey);
 
   if (granted >= units) {
     isolateLeases.set(cacheKey, {

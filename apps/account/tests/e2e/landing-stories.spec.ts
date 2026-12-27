@@ -457,7 +457,10 @@ test('仮想パスキーと登録APIの成功応答で登録完了を記録す�
   await page.getByPlaceholder('山田 花子').fill('テスト');
   expect(await events(page, 'registration_complete')).toEqual([]);
   await page.getByRole('button', { name: 'この端末で作成' }).click();
+  await page.waitForURL('/');
   await expect.poll(() => events(page, 'registration_complete')).toEqual([{ method: 'passkey' }]);
+  await page.reload();
+  expect(await events(page, 'registration_complete')).toEqual([]);
 });
 
 test('初回リンクの作成成功をURLなしで記録する', async ({ page, account }) => {

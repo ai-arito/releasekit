@@ -15,7 +15,36 @@ export * from "./ai-explain";
 export * from "./plugin-builder";
 export * from "./sentry-envelope";
 export * from "./symbolicator";
-export * from "./sentry-store";
+export { SOURCEMAP_MAX_BYTES, collectEventR2DeletionEntries, type ProjectScope } from "./sentry-store-shared";
+export {
+  authenticateSentryKey,
+  dsnHintFor,
+  dsnUrlFor,
+  ensureDefaultProjectKey,
+  ensureProjectSettings,
+  envelopeEndpointFor,
+  getProjectDsnSetup,
+  getProjectPluginConfig,
+  getProjectSetup,
+  ingestEndpointFor,
+  listProjectStats,
+  mcpEndpointFor,
+  rotateIngestToken,
+  rotateProjectDsnKey,
+  storeEndpointFor,
+  updateProjectSettings,
+  uploadSourceMap,
+} from "./sentry-project-store";
+export {
+  linkReleaseChangelog,
+  listReleaseHealth,
+  readProjectHourlyTrend,
+  recordReleaseSessionDelta,
+  validateLogsetUrl,
+} from "./sentry-release-store";
+export * from "./sentry-ingest-store";
+export * from "./sentry-issues-store";
+export * from "./sentry-feedback-store";
 export * from "./symbol-upload";
 export * from "./clip-tools";
 export * from "./unified-read";

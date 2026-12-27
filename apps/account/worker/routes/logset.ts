@@ -41,7 +41,14 @@ logset.get("/bootstrap", c => respond(c, (runtime, access) => {
     url.searchParams.get("scope") === "selected" ? { saved } : undefined);
 }));
 
-logset.get("/outputs", c => respond(c, listOutputs));
+logset.get("/outputs", c => respond(c, (runtime, access) => {
+  const raw = c.req.query("offset") ?? "0";
+  return listOutputs(runtime, access, {
+    offset: /^\d+$/.test(raw) ? Number(raw) : -1,
+    circleId: c.req.query("circleId"),
+    workId: c.req.query("workId"),
+  });
+}));
 
 logset.get("/outputs/:outputId", c => respond(c, (runtime, access) =>
   getOutput(runtime, access, c.req.param("outputId"), Number(c.req.query("offset") ?? "0"))));

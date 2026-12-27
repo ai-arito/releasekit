@@ -431,6 +431,11 @@ export async function updateLink(
     runtime.db.prepare(`UPDATE links SET ${assignments.join(", ")} WHERE id = ? AND circle_id = ?`)
       .bind(...values, existing.id, existing.circle_id),
   ];
+  if (destinationUrl !== undefined) {
+    statements.push(runtime.db.prepare(
+      "DELETE FROM link_schedules WHERE link_id = ? AND switched_at IS NULL AND switch_at <= ?",
+    ).bind(existing.id, updatedAt));
+  }
   if (touchesRedirect) {
     statements.push(runtime.db.prepare(
       enqueuePurgeSql(`SELECT ?1, ?2 FROM links WHERE id = ?3 AND circle_id = ?4`),

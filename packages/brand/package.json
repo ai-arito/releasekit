@@ -1,5 +1,5 @@
 {
-  "version": "5.3.1",
+  "version": "5.3.6",
   "type": "module",
   "license": "MIT",
   "files": [
@@ -31,8 +31,8 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@astryxdesign/core": "0.7.27",
-    "@astryxdesign/theme-neutral": "0.7.27",
+    "@astryxdesign/core": "0.7.33",
+    "@astryxdesign/theme-neutral": "0.7.33",
     "@stylexjs/stylex": "0.19.2"
   }
 }

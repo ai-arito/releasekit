@@ -37,7 +37,7 @@ export type WorkTabLinkRenderer = (
 ) => ReactNode;
 
 const TABS: readonly { id: WorkTabId; label: string; shortLabel?: string }[] = [
-  { id: "overview", label: "概要" },
+  { id: "overview", label: "概要", shortLabel: "ホーム" },
   { id: "li1", label: getService("li1").name },
   { id: "banner", label: getService("banner").name },
   { id: "logset", label: getService("logset").name, shortLabel: "更新" },
@@ -86,7 +86,7 @@ export function WorkTabs({
   renderLink?: WorkTabLinkRenderer;
   /** Inline sub-navigation rendered directly under the active service in `sidebar`. */
   subNavigation?: ReactNode;
-  /** True when a child item in `subNavigation` is the current page; keeps the parent as text-only bold. */
+  /** True when a child item in the sidebar is the current page; keeps the parent as text-only bold. */
   hasActiveChild?: boolean;
 }) {
   const selectedId = current === "account" ? "overview" : current;
@@ -96,7 +96,10 @@ export function WorkTabs({
       className={`wtabs wtabs--${variant}`}
       aria-label="サービス"
     >
-      {TABS.map((tab) => {
+      {TABS.map((definition) => {
+        const tab = definition.id === "overview"
+          ? { ...definition, label: context.workId ? "作品ホーム" : context.circleId ? "サークルホーム" : definition.label }
+          : definition;
         const serviceId = serviceOf(tab.id);
         const selected = tab.id === selectedId;
         const reason = selected ? undefined : unavailable?.[serviceId];
@@ -124,7 +127,7 @@ export function WorkTabs({
               </button>
             </div>
           );
-        const isCurrentLeaf = selected && !(showSub && hasActiveChild);
+        const isCurrentLeaf = selected && !hasActiveChild;
         const stateClass = isCurrentLeaf ? " is-current" : selected ? " is-parent" : "";
         const props: AnchorHTMLAttributes<HTMLAnchorElement> = {
           className: `wtabs__item${stateClass}`,

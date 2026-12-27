@@ -1,3 +1,4 @@
+import { transientD1Response } from "@service-arito/brand";
 import {
   ENVELOPE_COMPRESSED_MAX_BYTES,
   ENVELOPE_DECOMPRESSED_MAX_BYTES,
@@ -473,6 +474,8 @@ domainBrowser.onError((error, c) => {
       error.status as 400,
     );
   }
+  const overloaded = transientD1Response(error, c.req.path);
+  if (overloaded) return overloaded;
   const diagnosticId = crypto.randomUUID();
   Sentry.captureException(error, { tags: { diagnosticId } });
   console.error(JSON.stringify({ event: "clip_browser_error", diagnosticId }));

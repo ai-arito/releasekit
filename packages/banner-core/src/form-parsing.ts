@@ -6,7 +6,7 @@ import {
   type BannerMediaInput,
   type BannerVariantInput,
   type BannerVariantUpdateInput,
-} from "./banners";
+} from "./banner-shared";
 import { BannerApiError } from "./http";
 
 export const bannerLi1LinksQuerySchema = z.object({

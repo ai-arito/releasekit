@@ -186,7 +186,7 @@ clip.get("/projects/:projectId/releases", projectRoute("clip.view", async (c, { 
   const releases = await listReleaseHealth(c.env.CLIP_DB, scope, {
     environment, limit: Number.isFinite(limitRaw) ? limitRaw : 20,
   });
-  const hourlyTrend = releases[0]?.hourlyTrend ?? await readProjectHourlyTrend(c.env.CLIP_DB, scope.projectId, 24);
+  const hourlyTrend = releases[0]?.hourlyTrend ?? await readProjectHourlyTrend(c.env.CLIP_DB, scope.projectId, 24, environment);
   return jsonData(c, { releases, hourlyTrend });
 }));
 

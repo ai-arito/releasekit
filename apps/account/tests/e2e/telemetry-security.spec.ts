@@ -138,7 +138,7 @@ test('Worker Sentry events strip HTTP request bodies, cookies, and SSO callback 
       {
         name: 'releasekit-li1',
         outboundService: 'sentry-sink',
-        ...workerModules('../li1/dist/li1_arito'),
+        ...workerModules('../li1/dist/releasekit_li1'),
         compatibilityDate: '2026-12-01',
         compatibilityFlags: ['nodejs_compat'],
         assets: {
@@ -328,7 +328,7 @@ test('li1 /index.html runs through Worker redirect and CSP, and Account Session 
     workers: [
       {
         name: 'releasekit-li1',
-        ...workerModules('../li1/dist/li1_arito'),
+        ...workerModules('../li1/dist/releasekit_li1'),
         compatibilityDate: '2026-12-01',
         compatibilityFlags: ['nodejs_compat'],
         assets: {

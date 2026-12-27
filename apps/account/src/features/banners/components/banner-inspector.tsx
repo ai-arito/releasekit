@@ -2,6 +2,7 @@ import { BannerDialog } from "./lazy-editor";
 import { Button, IconButton, Segments, Surface, Tag } from "@service-arito/ui";
 import { ArrowUpRight, CalendarBlank, PencilSimple, Translate, X } from "@phosphor-icons/react";
 import { displayUrl, formatPeriod, localeLabel } from "../lib/format";
+import { CopyDestination } from "../../shared/inspector";
 import { MediaPreview } from "./media-preview";
 import { BannerActions, type BannerView, stateLabels } from "./banner-actions";
 
@@ -103,6 +104,7 @@ export function BannerInspector(props: BannerView & {
               <span>{displayUrl(variant.destinationUrl)}</span>
               <ArrowUpRight size={14} aria-hidden="true" />
             </a>
+            <CopyDestination label="遷移先 URL" url={variant.destinationUrl} />
           </div>
         )}
 

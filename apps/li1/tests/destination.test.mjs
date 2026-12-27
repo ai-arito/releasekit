@@ -6,6 +6,8 @@ const { normalizeDestinationUrl } = loadCore("packages/li1-core/src/links.ts");
 
 test("rejects reserved IPv4, multicast, local translations and private IPv4 inside IPv6", () => {
   for (const host of [
+    "192.0.0.1", "198.18.0.1", "198.19.255.254", "[64:ff9b::93.184.216.34]",
+    "[::ffff:192.0.0.1]", "[::ffff:0:192.0.0.1]", "[2002:c000:0001::]",
     "224.0.0.1", "240.0.0.1", "255.255.255.255", "[ff02::1]",
     "[::127.0.0.1]", "[::169.254.169.254]", "[::10.0.0.1]", "[::1.1.1.1]",
     "[::ffff:224.0.0.1]", "[::ffff:0:127.0.0.1]", "[64:ff9b::127.0.0.1]",
@@ -22,7 +24,7 @@ test("allows public IPv4 and IPv6 including mapped, translated and 6to4 addresse
   for (const host of [
     "93.184.216.34", "1.1.1.1", "223.255.255.255", "[2606:4700:4700::1111]",
     "[2001:4860:4860::8888]", "[2606:2800:220:1:248:1893:25c8:1946]",
-    "[::ffff:1.1.1.1]", "[::ffff:0:1.1.1.1]", "[64:ff9b::1.1.1.1]", "[2002:101:101::]",
+    "[::ffff:1.1.1.1]", "[::ffff:0:1.1.1.1]", "192.0.1.1", "198.20.0.1", "[2002:101:101::]",
   ]) {
     const url = "https://" + host + "/path";
     assert.equal(normalizeDestinationUrl(url, origins), new URL(url).href);

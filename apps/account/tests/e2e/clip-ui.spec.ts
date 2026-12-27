@@ -6,6 +6,41 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { expect, openTestDatabase, test } from './support/fixtures';
 
+test('Clip keeps long work and circle names clear of the card arrow', async ({ page, account }) => {
+  const title = '長い作品タイトルのサンプルテスト Ver.2.5';
+  const circle = '長いサークル名のサンプルテスト 制作チーム';
+  const db = openTestDatabase('users');
+  try {
+    db.prepare('UPDATE works SET name=? WHERE id=?').run(title, account.workId);
+    db.prepare('UPDATE circles SET name=? WHERE id=?').run(circle, account.circleId);
+  } finally {
+    db.close();
+  }
+
+  await page.goto('/app/clip?view=all');
+  const card = page.locator('.clip-work-card').filter({ hasText: title });
+  await expect(card.locator('.clip-work-card__names small')).toHaveText(circle);
+  await expect(card.locator('.clip-work-card__header > svg')).toBeVisible();
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    await page.evaluate(() => document.fonts.ready);
+    const bounds = await card.evaluate(el => {
+      const arrow = el.querySelector('.clip-work-card__header > svg')!.getBoundingClientRect();
+      const names = el.querySelectorAll('.clip-work-card__names b, .clip-work-card__names small');
+      return {
+        card: el.getBoundingClientRect().right,
+        arrow: arrow.left,
+        names: Array.from(names, name => name.getBoundingClientRect().right),
+      };
+    });
+    expect(bounds.names).toHaveLength(2);
+    for (const right of bounds.names) {
+      expect(right).toBeLessThanOrEqual(bounds.arrow);
+      expect(right).toBeLessThanOrEqual(bounds.card);
+    }
+  }
+});
+
 test('account integrated /app/clip supports SPA navigation across issues, feedback, and setup', async ({ page, account }) => {
   expect(account.circleId).toBeTruthy();
   expect(account.workId).toBeTruthy();

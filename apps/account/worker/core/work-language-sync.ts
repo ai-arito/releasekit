@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   applyWorkLanguageChange as applyBannerWorkLanguages,
   BannerApiError,
+  fenceWorkLanguages,
   validateWorkLanguageChange as validateBannerWorkLanguages,
   WireError as BannerWireError,
 } from "@service-arito/banner-core/worker";
@@ -325,7 +326,7 @@ function pendingCode(error: unknown): PendingCode {
   return "UNAVAILABLE";
 }
 
-async function deliverSnapshot(env: Bindings, snapshot: SourceSnapshot, budget: Budget): Promise<void> {
+async function deliverSnapshot(env: Bindings, snapshot: SourceSnapshot, budget: Budget, mode: "pending" | "repairBanner" = "pending"): Promise<void> {
   budget.check();
   const frame = snapshot.frame;
   if (!frame) throw invalidState();
@@ -334,7 +335,8 @@ async function deliverSnapshot(env: Bindings, snapshot: SourceSnapshot, budget: 
   budget.check();
   if (attempt.meta.changes !== 1) return;
   await Promise.all(PROVIDERS.map(async (provider) => {
-    if ((provider === "banner" ? snapshot.row.banner_ack_revision : snapshot.row.logset_ack_revision) === frame.revision) return;
+    if (provider === "logset" && snapshot.row.logset_ack_revision === frame.revision) return;
+    if (provider === "banner" && mode === "pending" && snapshot.row.banner_ack_revision === frame.revision) return;
     let code: PendingCode | null;
     try {
       if (provider === "logset") {
@@ -398,15 +400,32 @@ export async function setWorkLanguageSettings(env: Bindings, input: { circleId: 
   return withWorkLanguageDeadline(async (budget) => {
     const scope = scopeSchema.parse({ protocol: 2, circleId: input.circleId, workId: input.workId });
     const settings = workLanguageSettingsSchema.parse({ primaryLocale: input.primaryLocale, locales: input.locales });
-    await readSource(env, scope, budget);
+    const before = await readSource(env, scope, budget);
     const frame = { ...scope, ...settings, payloadHash: await workLanguageHash({ ...scope, ...settings }) };
     budget.check();
     await validateProviders(env, frame, budget);
     budget.check();
     await context.authorize();
     budget.check();
-    const frozen = await commitSettings(env, frame, context, budget);
-    await deliverSnapshot(env, frozen, budget);
+    const restore = await fenceWorkLanguages(createAccountBannerRuntime(env), frame, before.languageSettings)
+      .catch(error => {
+        if (error instanceof BannerApiError) throw new ApiError(error.status, error.code, error.message, error.details);
+        throw new ApiError(503, "WORK_LANGUAGE_SERVICE_UNAVAILABLE", "作品の言語設定をサービスで確認できませんでした。");
+      });
+    let frozen: SourceSnapshot;
+    try {
+      budget.check();
+      frozen = await commitSettings(env, frame, context, budget);
+    } catch (error) {
+      try {
+        const latest = await withWorkLanguageDeadline(active => readSource(env, scope, active));
+        if (latest.row.revision === before.row.revision && latest.row.operation_id === before.row.operation_id) await restore();
+      } catch {
+        console.error(JSON.stringify({ message: "work language fence restore failed", workId: scope.workId }));
+      }
+      throw error;
+    }
+    await deliverSnapshot(env, frozen, budget, "repairBanner");
     budget.check();
     return publicResult(await readSource(env, scope, budget));
   });

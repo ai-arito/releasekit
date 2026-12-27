@@ -98,6 +98,11 @@ type ManagedIntegrationRow = {
   terms_of_service_url: string | null;
   status: "active" | "disabled";
   secret_hint: string;
+  created_by: string | null;
+  creator_name: string | null;
+  creator_status: string | null;
+  creator_is_member: number;
+  last_used_at: number | null;
   created_at: number;
   updated_at: number;
   disabled_at: number | null;
@@ -131,19 +136,37 @@ function grantsByIntegration<Row extends { integration_id: string }, Value>(rows
   return grants;
 }
 
+function integrationCreator(row: ManagedIntegrationRow) {
+  if (row.created_by === null) return null;
+  const name = row.creator_name?.trim();
+  const deleted = !row.creator_status || row.creator_status === "deleted";
+  return {
+    id: row.created_by,
+    displayName: deleted ? "削除済みユーザー" : name && !name.includes("@") ? name : "ユーザー",
+    isFormerMember: !row.creator_is_member || row.creator_status !== "active",
+  };
+}
+
 export async function listManagedIntegrations(
   env: Bindings,
   context: Pick<CircleOperationContext, "circleId"> & Partial<Pick<AuthorizedCircleOperationContext, "actor" | "authorization">>,
 ) {
   const { circleId } = context;
+  const canViewMembers = (context.authorization?.permissions.has("member.view") ?? false)
+    && (context.actor?.allowedWorkIds ?? null) === null;
   const [rows, permissionRows, workRows] = await env.DB.batch([
     env.DB.prepare(
       `SELECT integration.id, integration.name, integration.description,
               integration.mode, integration.member_only, integration.client_id,
               integration.redirect_uris_json, integration.privacy_policy_url,
               integration.terms_of_service_url, integration.status, credential.secret_hint,
-              integration.created_at, integration.updated_at, integration.disabled_at
+              integration.created_at, integration.updated_at, integration.disabled_at,
+              integration.created_by, integration.last_used_at,
+              creator.display_name AS creator_name, creator.status AS creator_status,
+              EXISTS (SELECT 1 FROM circle_members cm WHERE cm.circle_id = integration.circle_id
+                      AND cm.user_id = integration.created_by) AS creator_is_member
        FROM circle_integrations integration
+       LEFT JOIN users creator ON creator.id = integration.created_by
        JOIN circle_integration_credentials credential ON credential.integration_id = integration.id
        WHERE integration.circle_id = ?
        ORDER BY integration.created_at DESC`,
@@ -177,6 +200,8 @@ export async function listManagedIntegrations(
     status: row.status,
     permissions: permissions.get(row.id) ?? [],
     workIds: workIds.get(row.id) ?? [],
+    createdBy: canViewMembers ? integrationCreator(row) : null,
+    lastUsedAt: row.last_used_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     disabledAt: row.disabled_at,

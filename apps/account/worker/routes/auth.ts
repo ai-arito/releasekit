@@ -9,7 +9,7 @@ import type { AppEnv, AuthenticationMethod, OAuthProvider, UserRow } from "../ty
 import { createSession, deviceAndBrowserName, resolveSession } from "../core/auth";
 import { recognizeBrowser } from "../core/remembered-browser";
 import { audit, enforceBindingRateLimit, enforceRateLimit, requestNetworkKey } from "../core/db";
-import { displayNameFromEmail, expiresIn, normalizeEmail, now, randomToken, sha256 } from "../core/crypto";
+import { displayNameFromEmail, expiresIn, normalizeEmail, now, randomToken, sha256, timingSafeEqual } from "../core/crypto";
 import {
   EMAIL_CHANGE_REVERT_DAYS,
   maskEmail,
@@ -677,7 +677,7 @@ auth.get("/oauth/:provider/callback", async (c) => {
   const providerError = c.req.query("error");
   const browserState = readCookie(c, OAUTH_COOKIE);
   clearOAuthCookie(c);
-  if (!state || !browserState || browserState !== state) {
+  if (!state || !browserState || !await timingSafeEqual(browserState, state)) {
     return c.redirect(`${c.env.APP_ORIGIN}/login?error=cancelled`, 303);
   }
 

@@ -162,7 +162,7 @@ test('0071 migration rebuilds service_deletion_notifications for clip, preserves
   }
 });
 
-test('circle.deleted and work.deleted outbox rows include clip, deliver to CLIP service binding, and mark delivered_at', async () => {
+test('work deletion is immediate but circle deletion waits for purge after restore and re-request', async () => {
   const outputDir = path.resolve(process.env.E2E_OUTPUT_DIR ?? 'e2e-results');
   const stateDir = path.join(outputDir, 'clip-deletion-notifications-state');
   rmSync(stateDir, { recursive: true, force: true });
@@ -417,14 +417,45 @@ test('circle.deleted and work.deleted outbox rows include clip, deliver to CLIP 
     expect(workDeleteRes.status, await workDeleteRes.clone().text()).toBe(200);
     expect(await workDeleteRes.json()).toEqual({ data: { deleted: true } });
 
-    const circleDeleteRes = await mf.dispatchFetch(`${origin}/api/v1/circles/${circleId}`, {
-      method: 'DELETE',
-      headers,
-      body: JSON.stringify({ confirmName: circleName }),
-    });
-    expect(circleDeleteRes.status, await circleDeleteRes.clone().text()).toBe(200);
-    const circleDeletePayload = await circleDeleteRes.json() as { data: { deletionRequested: boolean } };
-    expect(circleDeletePayload.data.deletionRequested).toBe(true);
+    const requestDeletion = async () => {
+      const res = await mf.dispatchFetch(`${origin}/api/v1/circles/${circleId}`, {
+        method: 'DELETE', headers, body: JSON.stringify({ confirmName: circleName }),
+      });
+      expect(res.status, await res.clone().text()).toBe(200);
+      expect(await res.json()).toMatchObject({ data: { deletionRequested: true } });
+    };
+    const worker = await mf.getWorker('releasekit-account');
+    const purge = () => worker.scheduled({ cron: '*/30 * * * *' });
+    const downstream = () => Promise.all([
+      logsetD1.prepare('SELECT COUNT(*) FROM changelog_outputs WHERE circle_id = ?'),
+      bannerD1.prepare('SELECT COUNT(*) FROM banners WHERE circle_id = ?'),
+      li1D1.prepare('SELECT COUNT(*) FROM links WHERE circle_id = ?'),
+      clipD1.prepare('SELECT COUNT(*) FROM project_settings WHERE circle_id = ?'),
+    ].map(stmt => stmt.bind(circleId).first<number>('COUNT(*)')));
+
+    await requestDeletion();
+    await expect.poll(downstream).toEqual([1, 1, 1, 1]);
+    const day = 86400000;
+    const ageRequest = (days: number) => d1.prepare(
+      'UPDATE circles SET deletion_requested_at = ? WHERE id = ?',
+    ).bind(Date.now() - days * day, circleId).run();
+    await ageRequest(29);
+    await purge();
+    expect(await downstream()).toEqual([1, 1, 1, 1]);
+    expect((await d1.prepare("SELECT service FROM service_deletion_notifications WHERE type = 'circle.deleted'").all()).results).toEqual([]);
+    const restored = await mf.dispatchFetch(`${origin}/api/v1/circles/${circleId}/restore`, { method: 'POST', headers });
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    expect(await downstream()).toEqual([1, 1, 1, 1]);
+
+    await d1.prepare(
+      `INSERT INTO service_deletion_notifications
+       (service, type, subject_id, circle_id, occurred_at, attempts, next_attempt_at, delivered_at)
+       VALUES ('banner', 'circle.deleted', ?, ?, ?, 3, ?, ?)`,
+    ).bind(circleId, circleId, now, now, now).run();
+    await requestDeletion();
+    await ageRequest(30);
+    await purge();
+    expect(await d1.prepare('SELECT id FROM circles WHERE id = ?').bind(circleId).first()).toBeNull();
 
     let outboxRows: Array<{
       service: string;

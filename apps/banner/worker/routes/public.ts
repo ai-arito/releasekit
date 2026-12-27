@@ -131,7 +131,7 @@ mediaRoutes.get("/media/:bannerId/:locale", async (c) => {
   const ttl = secondsUntil(media.endsAt, current, MEDIA_TTL_SECONDS);
   const versionParam = c.req.query("v");
   const isVersioned = typeof versionParam === "string" && /^\d+$/u.test(versionParam);
-  headers.set("Cache-Control", isVersioned ? `public, max-age=${ttl}, immutable` : `public, max-age=${ttl}`);
+  headers.set("Cache-Control", isVersioned && ttl > 0 ? `public, max-age=${ttl}, immutable` : `public, max-age=${ttl}`);
   headers.set("Cloudflare-CDN-Cache-Control", `public, max-age=${ttl}`);
   headers.set("Cache-Tag", publicMediaCacheTags({
     bannerId: c.req.param("bannerId"),

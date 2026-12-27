@@ -1,3 +1,4 @@
+import { WorkHomeCockpit } from "../../components/work-home-cockpit";
 import { servicePath } from "../../lib/landing-routes";
 import { Heading } from '@astryxdesign/core/Heading';
 import { ActionLink, Avatar, Button, EmptyState, LoadErrorNotice, PageHeader } from '../../components/ui';
@@ -5,7 +6,7 @@ import { ArrowRight, Cube, GearSix, LockSimple, Plus, UserPlus, UsersThree } fro
 import { useAccountNavigation, useCircleNavigation } from "../../context/navigation-context";
 import { contextSearch, getService } from "@service-arito/brand";
 import { HUB_SERVICES, type HubServiceId, type WorkSummary } from "@service-arito/brand/contracts";
-import { ServiceGlyph, StatChip, StatusDot, Surface } from "@service-arito/ui";
+import { StatChip, StatusDot, Surface } from "@service-arito/ui";
 import type { CircleOverview } from "../../../shared/circle-overview";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -17,7 +18,6 @@ import {
   UpcomingSchedulesSection,
   WorkTileGrid,
   aggregateServiceStatus,
-  serviceStatusMeta,
   useOverview,
   circleStatus,
 } from "../../components/work-summaries";
@@ -31,72 +31,7 @@ const targetContext = ({ circle, work }: ServiceTarget) => ({
   ...(work ? { workId: work.id } : {}),
 });
 
-function ServiceMicroVisual({ service }: { service: HubServiceId }) {
-  if (service === "li1") {
-    return (
-      <div className="mini-ui mini-ui--li1" aria-hidden="true">
-        <span className="mini-ui__pill mini-ui__pill--strong">
-          <span className="vdot vdot--sm vdot--active" />
-          <span className="mini-ui__bar mini-ui__bar--short" />
-        </span>
-        <svg className="mini-ui__arrow" width="18" height="12" viewBox="0 0 18 12" fill="none">
-          <path d="M1 6h14M11 2l4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-        <span className="mini-ui__pill">
-          <span className="mini-ui__bar mini-ui__bar--med" />
-        </span>
-      </div>
-    );
-  }
-  if (service === "banner") {
-    return (
-      <div className="mini-ui mini-ui--banner" aria-hidden="true">
-        <div className="mini-ui__banner-frame">
-          <span className="mini-ui__banner-thumb" />
-          <span className="mini-ui__banner-lines">
-            <span className="mini-ui__bar mini-ui__bar--med" />
-            <span className="mini-ui__bar mini-ui__bar--short" />
-          </span>
-          <span className="vdot vdot--sm vdot--active" />
-        </div>
-      </div>
-    );
-  }
-  if (service === "logset") {
-    return (
-      <div className="mini-ui mini-ui--logset" aria-hidden="true">
-        <div className="mini-ui__tl-row">
-          <span className="vdot vdot--sm vdot--active" />
-          <span className="mini-ui__bar mini-ui__bar--short" />
-          <span className="mini-ui__bar mini-ui__bar--long" />
-        </div>
-        <div className="mini-ui__tl-row">
-          <span className="vdot vdot--sm vdot--empty" />
-          <span className="mini-ui__bar mini-ui__bar--short" />
-          <span className="mini-ui__bar mini-ui__bar--med" />
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className="mini-ui mini-ui--clip" aria-hidden="true">
-      <div className="mini-ui__clip-dots">
-        <span className="vdot vdot--sm vdot--ok" />
-        <span className="vdot vdot--sm vdot--ok" />
-        <span className="vdot vdot--sm vdot--warn" />
-      </div>
-      <div className="mini-ui__clip-bars">
-        <span style={{ height: "45%" }} />
-        <span style={{ height: "75%" }} />
-        <span style={{ height: "35%" }} />
-        <span style={{ height: "90%" }} />
-        <span style={{ height: "55%" }} />
-      </div>
-    </div>
-  );
-}
-
-export function OverviewToolCards({
+export function OverviewStatus({
   circle,
   work,
   totals,
@@ -116,73 +51,26 @@ export function OverviewToolCards({
   const activeWorkSummary = work
     ? resolvedSummaries?.find((item) => item.circleId === circle.id && item.workId === work.id) ?? null
     : null;
-  const circleWorkSummaries = !work && canAggregateWorks && resolvedSummaries
-    ? resolvedSummaries.filter((item) => item.circleId === circle.id)
-    : null;
-
-  return (
-    <>
-      <div className="overview-tools" aria-busy={canAggregateWorks && !error && resolvedSummaries === null ? true : undefined}>
-        {HUB_SERVICES.map((serviceId) => {
-          const info = getService(serviceId);
-          const canOpen = usable.has(serviceId);
-          const status = !canOpen || !canAggregateWorks
-            ? null
-            : error
-              ? { dot: "danger" as const, shortText: "!", label: "取得失敗", warn: false }
-              : work
-                ? activeWorkSummary ? serviceStatusMeta(serviceId, activeWorkSummary.services[serviceId]) : null
-                : totals ? circleStatus(serviceId, totals)
-                : circleWorkSummaries ? aggregateServiceStatus(serviceId, circleWorkSummaries) : null;
-
-          const inner = (
-            <>
-              <div className="overview-tool__head">
-                <span className="overview-tool__icon" aria-hidden="true">
-                  <ServiceGlyph icon={info.icon} size={22} />
-                </span>
-                <span className="overview-tool__name">{info.name}</span>
-                {(!canOpen || canAggregateWorks) && (
-                  <span className="overview-tool__status">
-                    {!canOpen ? (
-                      <span className="overview-tool__badge" title="権限なし">
-                        <LockSimple size={14} aria-hidden="true" />
-                        <span className="vh">権限なし</span>
-                      </span>
-                    ) : status ? (
-                      <span className="overview-tool__badge" title={`${info.name}: ${status.label}`}>
-                        <StatusDot state={status.dot} size="sm" />
-                        <span className={status.warn ? "num is-warn" : "num"} aria-hidden="true">{status.shortText}</span>
-                        <span className="vh">{status.label}</span>
-                      </span>
-                    ) : (
-                      <span className="skel skel--pill" aria-hidden="true" />
-                    )}
-                  </span>
-                )}
-              </div>
-              <ServiceMicroVisual service={serviceId} />
-            </>
-          );
-
-          return canOpen ? (
-            <Link
-              key={serviceId}
-              className="panel overview-tool"
-              to={servicePath(serviceId, work?.id) + contextSearch(ctx, "account")}
-              aria-label={status ? `${info.name}（${status.label}）を開く` : `${info.name}を開く`}
-            >
-              {inner}
-            </Link>
-          ) : (
-            <Surface padding={0} key={serviceId} className="panel overview-tool overview-tool--disabled">
-              {inner}
-            </Surface>
-          );
-        })}
-      </div>
-    </>
-  );
+  if (work) return <WorkHomeCockpit key={work.id} circle={circle} work={work} summary={activeWorkSummary} error={error} />;
+  const entries = resolvedSummaries?.filter(item => item.circleId === circle.id);
+  function tool(id: HubServiceId) {
+    const info = getService(id);
+    if (!usable.has(id)) return <span key={id}><LockSimple />{info.name} · 閲覧権限なし</span>;
+    const status = totals ? circleStatus(id, totals) : entries ? aggregateServiceStatus(id, entries) : null;
+    return (
+      <Link key={id} className={status?.warn ? "home-alert" : undefined} to={servicePath(id) + contextSearch(ctx, "account")}>
+        <strong>{info.name}{id === "clip" && "（全作品）"}</strong>
+        {error ? "取得失敗" : !canAggregateWorks ? "開く" : status
+          ? <span><StatusDot state={status.dot} size="sm" /> {status.label}</span>
+          : <span className="skel skel--pill" />}
+        <ArrowRight aria-hidden="true" />
+      </Link>
+    );
+  }
+  return <div className="home-stack">
+    <div className="panel home-summary">{tool("clip")}</div>
+    <div className="panel home-summary">{HUB_SERVICES.filter(id => id !== "clip").map(tool)}</div>
+  </div>;
 }
 
 export function OverviewHero({ circle, work, counts, circlePage, onCreate, inviteVariant = "secondary" }: ServiceTarget & {
@@ -284,7 +172,7 @@ export function DashboardPage() {
           {!canViewWorks && workSummaries.error && (
             <LoadErrorNotice message={workSummaries.error} onRetry={workSummaries.retry} />
           )}
-          <OverviewToolCards
+          <OverviewStatus
             circle={activeTarget.circle}
             work={activeTarget.work}
             totals={overview.totals}
@@ -294,7 +182,7 @@ export function DashboardPage() {
         </section>
       )}
 
-      {activeTarget && (
+      {activeTarget && !activeTarget.work && (
         <UpcomingSchedulesSection
           circle={activeTarget.circle}
           totals={overview.totals}

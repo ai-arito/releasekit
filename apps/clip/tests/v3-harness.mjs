@@ -76,7 +76,7 @@ export const standardLimits = {
 };
 
 export function startClip({ name, namespace, limits, token, bindings, assets = true }) {
-  const modulesRoot = resolve(repo, "dist/clip_arito");
+  const modulesRoot = resolve(repo, "dist/releasekit_clip");
   const ratelimits = Object.entries(limits).map(([key, limit], index) => [
     key, { namespace_id: String(namespace + index), simple: { limit, period: 60 } },
   ]);

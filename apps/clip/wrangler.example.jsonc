@@ -12,7 +12,7 @@
     { "name": "INGEST_SESSION_LIMITER", "namespace_id": "1005", "simple": { "limit": 300, "period": 60 } },
     { "name": "INGEST_FEEDBACK_LIMITER", "namespace_id": "1006", "simple": { "limit": 30, "period": 60 } }
   ],
-  "compatibility_date": "2026-12-01",
+  "compatibility_date": "2026-12-17",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "routes": [{ "pattern": "clip.releasekit.example.com", "custom_domain": true }],
   "assets": {
@@ -82,6 +82,7 @@
   "containers": [
     {
       "class_name": "SymbolicatorContainer",
+      "rollout_active_grace_period": 300,
       "image": "./containers/symbolicator/Dockerfile",
       "max_instances": 1,
       "instance_type": "basic"

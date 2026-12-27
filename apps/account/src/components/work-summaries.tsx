@@ -2,7 +2,7 @@ import { servicePath } from "../lib/landing-routes";
 import { cachedData, loadCached } from "../lib/api-cache";
 import { useAccount } from "../context/account-context";
 import { Heading } from '@astryxdesign/core/Heading';
-import { Surface, StatusDot, type StatusDotState } from '@service-arito/ui';
+import { StatusDot, type StatusDotState } from '@service-arito/ui';
 import { ArrowRight } from "@phosphor-icons/react";
 import type { CircleOverview } from "../../shared/circle-overview";
 import { PAGE_SIZE } from "../../shared/list-page";
@@ -21,12 +21,11 @@ import {
   type WorkSummaryResponse,
   type WorkTarget,
 } from "@service-arito/brand/contracts";
-import { Avatar, ServiceGlyph, SummaryCell, formatSummaryCount } from "@service-arito/ui";
+import { Avatar, ServiceGlyph, formatSummaryCount } from "@service-arito/ui";
 import { useAccountNavigation } from "../context/navigation-context";
 import { api, errorMessage, jsonBody } from "../lib/api";
 import { accessibleServices } from "../lib/service-access";
 import type { CircleDetail, CircleSummary, Work } from "../lib/types";
-import { LoadErrorNotice } from "./ui";
 
 export function useWorkSummaries(targets: readonly WorkTarget[]) {
   const key = JSON.stringify(targets);
@@ -95,14 +94,23 @@ export function useOverview(circleId: string | undefined, activeWork?: Work | nu
 }
 
 export function circleStatus(service: HubServiceId, totals: CircleOverview): ServiceVisualStatus {
-  if (service !== "logset") return serviceStatusMeta(service, totals[service]);
+  if (service !== "logset") {
+    const status = serviceStatusMeta(service, totals[service]);
+    if (service === "clip" && status.warn && totals.clip.status === "ready") {
+      status.label += ` · 未解決 ${formatSummaryCount(totals.clip.value.unresolved)}件`;
+    }
+    if (service === "banner" && totals.banner.status === "ready" && totals.banner.value.live.value > 0) {
+      status.label += ` · 予約 ${formatSummaryCount(totals.banner.value.scheduled)}`;
+    }
+    return status;
+  }
   if (totals.logset.status !== "ready") return serviceStatusMeta(service, totals.logset);
   const { published, scheduled } = totals.logset.value;
   return logsetStatus(published, scheduled);
 }
 
 function logsetStatus(published: number, scheduled: number): ServiceVisualStatus {
-  if (published > 0) return { dot: "active", shortText: String(published), label: `公開作品 ${published}件` };
+  if (published > 0) return { dot: "active", shortText: String(published), label: `公開作品 ${published}件${scheduled ? ` · 予約作品 ${scheduled}件` : ""}` };
   if (scheduled > 0) return { dot: "scheduled", shortText: String(scheduled), label: `予約作品 ${scheduled}件` };
   return { dot: "empty", shortText: "—", label: "公開なし" };
 }
@@ -114,7 +122,7 @@ type ServiceVisualStatus = {
   warn?: boolean;
 };
 
-function isZeroCount(count: SummaryCount): boolean {
+export function isZeroCount(count: SummaryCount): boolean {
   return count.value === 0 && count.precision === "exact";
 }
 
@@ -168,7 +176,6 @@ export function aggregateServiceStatus(
   workSummaries: readonly WorkSummary[],
 ): ServiceVisualStatus {
   if (workSummaries.length === 0) return { dot: "empty", shortText: "—", label: "未利用" };
-  if (workSummaries.length === 1) return serviceStatusMeta(service, workSummaries[0]!.services[service]);
 
   const states = workSummaries.map((item) => item.services[service]);
   const ready = states.filter((s): s is Extract<typeof s, { status: "ready" }> => s.status === "ready");
@@ -184,7 +191,7 @@ export function aggregateServiceStatus(
     for (const state of ready) {
       const value = state.value as SummaryValueMap["logset"];
       if (value.latest) published += 1;
-      else if (value.next) scheduled += 1;
+      if (value.next) scheduled += 1;
     }
     return logsetStatus(published, scheduled);
   }
@@ -202,20 +209,20 @@ export function aggregateServiceStatus(
 
   if (service === "li1") {
     const links = total<"li1">(v => v.links);
-    return links.sum > 0
+    return links.visible
       ? { dot: "active", shortText: links.text, label: `${links.text}件` }
       : { dot: "empty", shortText: "—", label: "0件" };
   }
   if (service === "banner") {
     const live = total<"banner">(v => v.live);
-    if (live.visible) return { dot: "active", shortText: live.text, label: `公開中 ${live.text}` };
     const scheduled = total<"banner">(v => v.scheduled);
+    if (live.visible) return { dot: "active", shortText: live.text, label: `公開中 ${live.text} · 予約 ${scheduled.text}` };
     if (scheduled.visible) return { dot: "scheduled", shortText: scheduled.text, label: `予約 ${scheduled.text}` };
     return { dot: "empty", shortText: "—", label: "公開中なし" };
   }
   const attention = total<"clip">(v => v.attention);
-  if (attention.visible) return { dot: "warn", shortText: attention.text, label: `要確認 ${attention.text}`, warn: true };
   const unresolved = total<"clip">(v => v.unresolved);
+  if (attention.visible) return { dot: "warn", shortText: attention.text, label: `要確認 ${attention.text} · 未解決 ${unresolved.text}件`, warn: true };
   if (unresolved.visible) return { dot: "neutral", shortText: unresolved.text, label: `未解決 ${unresolved.text}` };
   return { dot: "ok", shortText: "0", label: "未解決 0件" };
 }
@@ -371,21 +378,4 @@ export function WorkTileGrid({
       })}
     </ul>
   );
-}
-
-export function WorkServiceCards({ circle, work }: { circle: CircleDetail; work: Work }) {
-  const summary = useWorkSummaries([{ circleId: circle.id, workId: work.id }]);
-  const usable = new Set(accessibleServices(circle.permissions).map(({ service }) => service.id));
-  const data = summary.works?.find(item => item.workId === work.id);
-  if (summary.error) return <LoadErrorNotice message={summary.error} onRetry={summary.retry} />;
-  return <div className="service-cards" aria-busy={!data || undefined}>{HUB_SERVICES.map(service => {
-    const item = getService(service);
-    const content = <>
-      <span className="service-cards__name"><ServiceGlyph icon={item.icon} size={20} />{item.name}{usable.has(service) && <ArrowRight size={16} className="service-cards__arrow" aria-hidden="true" />}</span>
-      {data ? <SummaryCell service={service} summary={data.services[service]} onRetry={summary.retry} /> : <span className="skel skel--pill" aria-hidden="true" />}
-    </>;
-    if (!usable.has(service)) return <Surface padding={0} key={service} className="panel service-cards__item">{content}</Surface>;
-    const to = servicePath(service, work.id) + contextSearch({ circleId: circle.id, workId: work.id }, "account");
-    return <Link key={service} className="panel service-cards__item" to={to}>{content}</Link>;
-  })}</div>;
 }

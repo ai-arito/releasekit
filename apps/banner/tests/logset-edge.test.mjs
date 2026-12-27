@@ -77,8 +77,8 @@ function createEdge() {
     workers: [
       {
         name: "releasekit-banner",
-        modulesRoot: resolve(bannerRepo, "dist/banner_arito"),
-        modules: collectEsModules(resolve(bannerRepo, "dist/banner_arito"), resolve(bannerRepo, "dist/banner_arito/index.js")),
+        modulesRoot: resolve(bannerRepo, "dist/releasekit_banner"),
+        modules: collectEsModules(resolve(bannerRepo, "dist/releasekit_banner"), resolve(bannerRepo, "dist/releasekit_banner/index.js")),
         compatibilityDate: "2026-12-01",
         compatibilityFlags: ["nodejs_compat"],
         assets: {
@@ -183,6 +183,12 @@ test("Public changelog excludes hidden update types and does not leak future pub
     const headers = { "CF-Connecting-IP": "203.0.113.10" };
     const jsonRes1 = await mf.dispatchFetch(`${base}/o/${publicId}.json`, { headers });
     assert.equal(jsonRes1.status, 200);
+    const preflight = await mf.dispatchFetch(`${base}/o/${publicId}.json`, { method: "OPTIONS", headers });
+    assert.equal(preflight.status, 204);
+    for (const response of [jsonRes1, preflight]) {
+      assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
+      assert.equal(response.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
+    }
     assert.equal(jsonRes1.headers.get("Cache-Control"), "public, max-age=900, stale-while-revalidate=3600");
     assert.equal(jsonRes1.headers.get("Cloudflare-CDN-Cache-Control"), "public, max-age=86400");
     const jsonBody = await jsonRes1.json();
@@ -233,7 +239,7 @@ test("Public changelog excludes hidden update types and does not leak future pub
   }
 });
 
-test("BannerWorker /public/v2/media enforces circle active works, excluded_work_ids_json, work locales, circle media purge tags", async () => {
+test("BannerWorker /public/v2/media enforces circle active works, excluded_work_ids_json, work locales, circle media purge tags", async t => {
   const circleActive = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
   const circleEmpty = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
   const workEnJa = "11111111-aaaa-4aaa-8aaa-111111111111";
@@ -313,7 +319,24 @@ CREATE TABLE works (id TEXT PRIMARY KEY, circle_id TEXT, status TEXT, primary_lo
 
     const published = await mf.dispatchFetch(`${base}/public/v1/works/${workJaOnly}/banners.json?locale=ja`, { headers });
     assert.equal(published.status, 200);
+    assert.equal(published.headers.get("Access-Control-Allow-Origin"), "*");
+    assert.equal(published.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
     assert.equal((await published.json()).banners.length, 2);
+    const { mediaRoutes } = loadCore("apps/banner/worker/routes/public.ts");
+    const clock = t.mock.method(Date, "now", () => nowMs);
+    try {
+      for (const [remaining, expected] of [[1, "0"], [999, "0"], [1000, "1, immutable"]]) {
+        await bannerDb.prepare("UPDATE banners SET ends_at = ? WHERE id = ?").bind(nowMs + remaining, bannerEnExcluded).run();
+        const response = await mediaRoutes.request(`/media/${bannerEnExcluded}/ja?v=1`, {}, {
+          DB: bannerDb, ACCOUNT_DB: account, MEDIA: mediaBucket,
+        });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("Cache-Control"), `public, max-age=${expected}`);
+        await response.arrayBuffer();
+      }
+    } finally {
+      clock.mock.restore();
+    }
     await account.prepare("UPDATE works SET status = 'deleted' WHERE id = ?").bind(workJaOnly).run();
     const afterLastEligibleWorkDeletedRes = await mf.dispatchFetch(`${base}/public/v2/media/${bannerPostDeleteUncached}/ja`, { headers });
     assert.equal(
@@ -330,8 +353,29 @@ CREATE TABLE works (id TEXT PRIMARY KEY, circle_id TEXT, status TEXT, primary_lo
   }
 });
 
+test("language fence intersects locales without advancing the delivered receipt", async () => {
+  const mf = createEdge();
+  try {
+    const db = await mf.getD1Database("DB");
+    await applyMigrationsFromDir(db, resolve(bannerRepo, "migrations"));
+    const { fenceWorkLanguages } = loadCore("packages/banner-core/src/work-languages.ts");
+    const frame = { workId: crypto.randomUUID(), circleId: crypto.randomUUID(), primaryLocale: "ja",
+      locales: ["ja", "en"], payloadHash: "a".repeat(64) };
+    const read = () => db.prepare("SELECT locales_json FROM work_language_settings WHERE work_id=?").bind(frame.workId).first("locales_json");
+    await fenceWorkLanguages({ db }, frame, null);
+    assert.equal(await read(), '["ja","en"]');
+    const restore = await fenceWorkLanguages({ db }, { ...frame, locales: ["ja", "fr"] }, frame);
+    assert.equal(await read(), '["ja"]');
+    await restore();
+    assert.equal(await read(), '["ja","en"]');
+    assert.equal(await db.prepare("SELECT COUNT(*) n FROM work_language_receipts").first("n"), 0);
+  } finally {
+    await mf.dispose();
+  }
+});
+
 test("banner destinations reject local hosts and allow public addresses", () => {
-  checkDestinations(loadCore("packages/banner-core/src/banners.ts").normalizeDestinationUrl);
+  checkDestinations(loadCore("packages/banner-core/src/banner-shared.ts").normalizeDestinationUrl);
 });
 
 function bannerRoute(runtime, authorization) {

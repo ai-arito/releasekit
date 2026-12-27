@@ -1,5 +1,5 @@
 import { NOTE_BODY_MAX_LENGTH } from "./banner-limits";
-import { circleAndWork, circleScopeForPermission } from "./banners";
+import { circleAndWork, circleScopeForPermission } from "./banner-shared";
 import { now } from "./crypto";
 import { BannerApiError } from "./http";
 import type { BannerAuthorizationContext, BannerRuntime } from "./runtime";

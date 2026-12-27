@@ -1,4 +1,5 @@
 import { defaultHomePath, explicitOverviewReturnPath } from "../../shared/account-types";
+import { allowsWasmOnPath, isSensitiveAuthPath } from "../../shared/tracking";
 import { isOutsideAppPath } from "../../shared/auth-return-path";
 import { AuthProvidersRequest, type AuthProviders } from "../lib/auth-providers";
 import { authReturnPath } from "../lib/auth-return";
@@ -49,9 +50,12 @@ export function AuthEntryRoute() {
   let next: string;
   try { next = authReturnPath(search.get("next")); } catch (error) { return <AuthErrorState title="続けられませんでした" message={errorMessage(error)} />; }
   if (authState.status === "authenticated") {
-    if (!search.has("next")) return <Navigate to={authState.home} replace />;
-    if (isOutsideAppPath(next)) return <PageRedirect to={next} />;
-    return <Navigate to={explicitOverviewReturnPath(next)} replace />;
+    const target = search.has("next") ? explicitOverviewReturnPath(next) : authState.home;
+    const { pathname } = new URL(target, window.location.origin);
+    if (isOutsideAppPath(target) || allowsWasmOnPath(pathname) || !isSensitiveAuthPath(pathname)) {
+      return <PageRedirect to={target} />;
+    }
+    return <Navigate to={target} replace />;
   }
   if (authState.status === "unauthenticated") return <AuthProvidersRequest.Provider value={authState.providers}><Outlet /></AuthProvidersRequest.Provider>;
   if (authState.status === "error") {

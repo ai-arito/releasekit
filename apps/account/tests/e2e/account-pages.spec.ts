@@ -34,15 +34,9 @@ function seedPages(circleId: string) {
   return last;
 }
 
-function seedServices(circleId: string, workId: string) {
+function seedOutput(circleId: string, workId: string) {
   const now = Date.now();
-  const later = now + 600_000;
-  withTable('links', db => {
-    db.prepare(`INSERT INTO links(id,code,circle_id,destination_url,created_by_user_id,created_at,updated_at,work_id)
-      VALUES(?,?,?,'https://example.invalid',?,?,?,?)`)
-      .run(randomUUID(), randomUUID().slice(0, 7), circleId, workId, now, now, workId);
-  });
-  withTable('changelog_outputs', db => {
+  return withTable('changelog_outputs', db => {
     const output = randomUUID();
     const hash = createHash('sha256').update(JSON.stringify({ circleId, workId, primaryLocale: 'ja', locales: ['ja'] })).digest('hex');
     db.prepare(`INSERT INTO work_language_receipts
@@ -53,6 +47,20 @@ function seedServices(circleId: string, workId: string) {
       VALUES(?,?,?,'Test',?,'Work51','Work51','ja','["ja"]',?,?,?)`)
       .run(output, randomUUID().replaceAll('-', '').slice(0, 16), circleId, workId, workId, now, now);
     db.prepare('UPDATE work_language_receipts SET write_active=0 WHERE work_id=?').run(workId);
+    return output;
+  });
+}
+
+function seedServices(circleId: string, workId: string) {
+  const now = Date.now();
+  const later = now + 600_000;
+  withTable('links', db => {
+    db.prepare(`INSERT INTO links(id,code,circle_id,destination_url,created_by_user_id,created_at,updated_at,work_id)
+      VALUES(?,?,?,'https://example.invalid',?,?,?,?)`)
+      .run(randomUUID(), randomUUID().slice(0, 7), circleId, workId, now, now, workId);
+  });
+  const output = seedOutput(circleId, workId);
+  withTable('changelog_outputs', db => {
     db.prepare(`INSERT INTO changelog_entries(id,output_id,version,published_at,created_by_user_id,updated_by_user_id,created_at,updated_at)
       VALUES(?,?,'9.1',?,?,?,?,?)`).run(randomUUID(), output, later, workId, workId, now, now);
   });
@@ -70,6 +78,183 @@ function seedServices(circleId: string, workId: string) {
       VALUES(?,?,?,?,'godot','Error','test','test',?,?,?,?)`).run(randomUUID(), circleId, workId, workId, now, now, now, now);
   });
 }
+
+const quickActions = [
+  ['サークルを作成', 'サークルを作成', 'circle'],
+  ['作品を追加', '作品を作成', 'work'],
+  ['リンクを作成', 'リンクを作成', 'link'],
+  ['バナーを作成', 'バナーを追加', 'banner'],
+  ['更新履歴を追加', null, 'changelog'],
+] as const;
+
+test('palette quick creation opens once per selection, including the current route', async ({ page, account }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  seedOutput(account.circleId, account.workId);
+  const route = `/app/circles/${account.circleId}/works/${account.workId}`;
+  const palette = page.locator('.palette[open]');
+  const actions = palette.getByRole('group', { name: '操作' });
+  for (const [title, dialog, keyword] of quickActions) {
+    await page.goto(route);
+    await expect(page.getByRole('heading', { name: 'UI 検証作品', exact: true })).toBeVisible();
+    await page.keyboard.press('Meta+k');
+    await expect(palette.locator('input')).toBeFocused();
+    if (keyword === 'circle') {
+      await palette.locator('input').fill('新規');
+      await expect(actions.getByRole('option')).toHaveCount(5);
+      await page.screenshot({ path: info.outputPath('issue-136-palette-actions.png'), animations: 'disabled' });
+    }
+    await palette.locator('input').fill(keyword);
+    await actions.getByText(title, { exact: true }).click();
+    const editor = dialog ? page.getByRole('dialog', { name: dialog }) : page.locator('.chg-studio__pane');
+    await expect(editor).toBeVisible();
+    if (keyword === 'circle') {
+      await page.keyboard.press('Escape');
+      await expect(editor).toBeHidden();
+      await page.keyboard.press('/');
+      await actions.getByText(title, { exact: true }).click();
+      await expect(editor).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(editor).toBeHidden();
+      await page.goBack();
+      await expect(page).toHaveURL(/\/app\/circles$/);
+      await expect(editor).toBeHidden();
+      await page.reload();
+      await expect(page.getByRole('heading', { name: 'サークル', exact: true })).toBeVisible();
+      await expect(editor).toBeHidden();
+    }
+  }
+});
+
+test('palette quick creation excludes unauthorized actions', async ({ page, account }) => {
+  const admin = seedPages(account.circleId);
+  withTable('circle_members', db => {
+    db.prepare("UPDATE circle_members SET role='admin' WHERE circle_id=? AND user_id=?").run(account.circleId, admin);
+    db.prepare("UPDATE circle_members SET role='member' WHERE circle_id=? AND role='owner'").run(account.circleId);
+  });
+  await page.goto(`/app?circle=${account.circleId}&from=account`);
+  await expect(page.getByRole('heading', { name: '概要', exact: true })).toBeVisible();
+  await page.locator('.topbar').getByRole('button', { name: '検索', exact: true }).click();
+  const input = page.locator('.palette[open] input');
+  await expect(input).toBeFocused();
+  await input.fill('作成');
+  const actions = page.getByRole('group', { name: '操作' });
+  await expect(actions.getByText('サークルを作成')).toBeVisible();
+  await expect(actions.getByRole('option')).toHaveCount(1);
+});
+
+test('palette opens the first changelog entry once without an output', async ({ page, account }) => {
+  const output = withTable('changelog_outputs', db =>
+    db.prepare('SELECT id FROM changelog_outputs WHERE work_id = ?').get(account.workId));
+  expect(output).toBeUndefined();
+  await page.goto(`/app/circles/${account.circleId}/works/${account.workId}`);
+  await expect(page.locator('.home-stack[aria-busy="false"]')).toBeVisible();
+  await page.keyboard.press('/');
+  await page.locator('.palette[open]').getByText('更新履歴を追加', { exact: true }).click();
+  const editor = page.locator('.chg-studio__pane');
+  await expect(editor).toBeVisible();
+  await page.getByRole('button', { name: 'エディタを閉じる' }).click();
+  await page.reload();
+  await expect(page.getByRole('button', { name: '最初の更新履歴を追加' })).toBeVisible();
+  await expect(editor).toBeHidden();
+});
+
+test('public landing and login respect safe areas', async ({ page }, info) => {
+  const session = await page.context().newCDPSession(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  for (const [width, height, top, side, bottom] of [[390, 844, 44, 0, 34], [812, 375, 0, 44, 21]] as const) {
+    await page.setViewportSize({ width, height });
+    await session.send('Emulation.setSafeAreaInsetsOverride', { insets: { top, left: side, right: side, bottom } });
+    for (const route of ['/', '/login']) {
+      await page.goto(route);
+      const landing = route === '/';
+      const header = page.locator(landing ? '.lp-header__action' : '.outside__head > :first-child');
+      await expect(header).toBeVisible();
+      await page.screenshot({ path: info.outputPath(`${landing ? 'landing' : 'login'}-${width}.png`), animations: 'disabled' });
+      const controls = page.locator(landing
+        ? '.lp-header > a, .lp-header__action, .lp-main > *, .lp-footer > *'
+        : '.outside__head > *, .outside__card, .outside__foot > *');
+      const bounds = await controls.evaluateAll(elements => elements.map(el => {
+        const { top, left, right, bottom } = el.getBoundingClientRect();
+        return { top, left, right, bottom };
+      }));
+      expect.soft(Math.min(...bounds.map(box => box.top))).toBeGreaterThanOrEqual(top);
+      expect.soft(Math.min(...bounds.map(box => box.left))).toBeGreaterThanOrEqual(side);
+      expect.soft(Math.max(...bounds.map(box => box.right))).toBeLessThanOrEqual(width - side);
+      const pageHeight = await page.evaluate(() => document.documentElement.scrollHeight);
+      expect.soft(Math.round(Math.max(...bounds.map(box => box.bottom)))).toBeLessThanOrEqual(pageHeight - bottom);
+      expect.soft(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
+    }
+  }
+});
+
+test('palette quick creation respects safe areas and focuses on open', async ({ page, account }, info) => {
+  const session = await page.context().newCDPSession(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  for (const [width, height, top, side] of [[390, 844, 44, 0], [844, 390, 0, 44]] as const) {
+    await page.setViewportSize({ width, height });
+    await session.send('Emulation.setSafeAreaInsetsOverride', { insets: { top, left: side, right: side, bottom: 21 } });
+    await page.goto(`/app/circles/${account.circleId}/works/${account.workId}`);
+    await expect(page.getByRole('heading', { name: 'UI 検証作品', exact: true })).toBeVisible();
+    await expect(page.locator('.home-stack[aria-busy="false"]')).toBeVisible();
+    await expect(page.locator('meta[name=viewport]')).toHaveAttribute('content', /viewport-fit=cover/);
+    const shell = page.locator(width === 390 ? '.mhead' : '.sidebar');
+    const box = await shell.boundingBox();
+    expect(box!.x).toBeGreaterThanOrEqual(side);
+    expect(box!.y).toBeGreaterThanOrEqual(top);
+    const shifts = await page.evaluateHandle(() => {
+      const values: number[] = [];
+      const observer = new PerformanceObserver(list => {
+        for (const entry of list.getEntries()) {
+          if ('hadRecentInput' in entry && !entry.hadRecentInput && 'value' in entry) values.push(Number(entry.value));
+        }
+      });
+      observer.observe({ type: 'layout-shift' });
+      return { values, observer };
+    });
+    if (width === 390) await page.locator('.mhead').getByRole('button', { name: '検索' }).click();
+    else await page.keyboard.press('/');
+    const palette = page.locator('.palette[open]');
+    const input = palette.locator('input');
+    await expect(input).toBeFocused();
+    await expect(palette).toHaveCSS('animation-name', 'none');
+    await expect(palette.getByText('サークルを作成')).toBeVisible();
+    const title = await palette.getByText('検索', { exact: true }).boundingBox();
+    expect(title!.y).toBeGreaterThanOrEqual(top);
+    const bounds = await input.boundingBox();
+    expect(bounds!.y).toBeGreaterThanOrEqual(top);
+    expect(bounds!.x).toBeGreaterThanOrEqual(side);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width - side);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
+    if (width === 390) await page.screenshot({ path: info.outputPath('issue-136-mobile-palette.png') });
+    await input.pressSequentially('new');
+    await expect(palette.getByRole('group', { name: '操作' }).getByRole('option')).toHaveCount(5);
+    await expect(palette.getByText('サークルを作成')).toBeInViewport();
+    await page.keyboard.press('Escape');
+    await expect(palette).toBeHidden();
+    expect(await shifts.evaluate(({ values, observer }) => {
+      observer.disconnect();
+      return values;
+    })).toEqual([]);
+    await shifts.dispose();
+  }
+});
+
+test('サポートは初回取得だけでログイン状態を判定し、未ログインでも公開画面を表示する', async ({ page, account: _account }) => {
+  const requests: string[] = [];
+  page.on('request', request => {
+    const { pathname } = new URL(request.url());
+    if (pathname === '/api/v1/account/me' || pathname === '/api/v1/account/bootstrap') requests.push(pathname);
+  });
+  await page.goto('/app/support');
+  await expect(page.getByRole('heading', { name: 'サポート', exact: true })).toBeVisible();
+  await expect(page.locator('.public-support')).toHaveCount(0);
+  expect(requests).toEqual(['/api/v1/account/bootstrap']);
+
+  await page.context().clearCookies();
+  await page.goto('/app/support');
+  await expect(page.locator('.public-support').getByRole('heading', { name: 'サポート', exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/app\/support$/);
+});
 
 test('作品とメンバーの50件境界、CSV招待、全作品の集計と予約', async ({ page, account }, info) => {
   const { circleId } = account;
@@ -105,7 +290,7 @@ test('作品とメンバーの50件境界、CSV招待、全作品の集計と予
     await page.goto(url);
     const tiles = page.locator('.work-tile');
     await expect(tiles).toHaveCount(50);
-    const tools = page.locator('.overview-tools');
+    const tools = page.locator('.home-stack');
     await expect(tools.locator('a[href*="/app/links"]')).toContainText('1件');
     await expect(tools.locator('a[href*="/app/banners"]')).toContainText('予約 1');
     await expect(tools).toContainText('予約作品 1件');
@@ -132,7 +317,7 @@ test('作品とメンバーの50件境界、CSV招待、全作品の集計と予
   await expect(end).toBeVisible();
   await page.screenshot({ path: info.outputPath('page2.png') });
   await end.click();
-  await expect(page.locator('.service-cards')).toContainText('9.1');
+  await expect(page.locator('.home-log')).toContainText('9.1');
 });
 
 test('従来の全件取得、ページ範囲と閲覧権限、サービス別集計の非表示', async ({ page, account }) => {
@@ -444,4 +629,98 @@ test('公開資料は静的配信し、拡張子なしのガイドはテーマ�
     expect(response.headers()['content-security-policy'], route).toContain("default-src 'self'");
     expect(await response.text(), route).toContain('data-theme-source="server"');
   }
+});
+
+test('作品ホームは初回の4ツールを対等に扱い、運用時は予約と直近公開を分ける', async ({ page, account }, info) => {
+  const home = `/app/circles/${account.circleId}/works/${account.workId}`;
+  const capture = async (file: string) => {
+    await page.evaluate(() => document.fonts.ready);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
+    await page.screenshot({ path: info.outputPath(file + '.png'), fullPage: true });
+  };
+  await page.setViewportSize({ width: 1440, height: 900 });
+  let resume!: () => void;
+  const pending = new Promise<void>(resolve => { resume = resolve; });
+  await page.route('**/account/work-summary', async route => {
+    await pending;
+    await route.continue();
+  }, { times: 1 });
+  await page.goto(home);
+  await expect(page.locator('.home-loading')).toBeVisible();
+  const shifts = await page.evaluateHandle(async () => {
+    await document.fonts.ready;
+    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    const values: unknown[] = [];
+    const observer = new PerformanceObserver(list => {
+      for (const entry of list.getEntries()) {
+        if ('hadRecentInput' in entry && !entry.hadRecentInput && 'value' in entry) {
+          values.push(entry.value);
+        }
+      }
+    });
+    observer.observe({ type: 'layout-shift' });
+    return { values, observer };
+  });
+  resume();
+  const start = page.locator('.home-start');
+  await expect(start.locator('.home-row .btn--secondary')).toHaveCount(4);
+  await expect(start.locator('.btn--primary')).toHaveCount(0);
+  await capture('work-home-fresh-1440');
+  expect(await shifts.evaluate(({ values, observer }) => {
+    observer.disconnect();
+    return values;
+  })).toEqual([]);
+  await start.getByText('リンクを作る').click();
+  await expect(page.getByRole('dialog', { name: 'リンクを作成' })).toBeVisible();
+  await page.goto(home + '#languages');
+  await expect(page.getByRole('dialog', { name: '対応言語' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  seedServices(account.circleId, account.workId);
+  withTable('changelog_outputs', db => {
+    const now = Date.now();
+    for (const version of ['1.0', '1.1']) {
+      const id = randomUUID();
+      db.prepare(`INSERT INTO changelog_entries(id,output_id,version,published_at,created_by_user_id,updated_by_user_id,created_at,updated_at)
+        SELECT ?,id,?,?,?,?,?,? FROM changelog_outputs WHERE work_id=?`)
+        .run(id, version, now - (version === '1.0' ? 86400000 : 1000), account.workId, account.workId, now, now, account.workId);
+      db.prepare("INSERT INTO changelog_entry_localizations(entry_id,locale,title,content) VALUES(?,'ja',?,'更新')")
+        .run(id, version === '1.0' ? '体験版公開' : '製品版公開');
+    }
+  });
+  await page.goto(home);
+  await page.reload();
+  const rows = page.locator('.home-release');
+  await expect(rows).toHaveCount(3);
+  await expect(rows.first()).toContainText('公開予約');
+  await expect(rows.nth(1)).toContainText('製品版公開');
+  await expect(rows.last()).toContainText('体験版公開');
+  await capture('work-home-active-1440');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('.wtabs--mobile .wtabs__item')).toHaveCount(5);
+  const buttons = page.locator('.home-stack .btn:visible, .home-stack button:visible, .work-identity button:visible');
+  await expect(buttons).toHaveCount(9);
+  for (const button of await buttons.all()) {
+    expect((await button.boundingBox())!.height, await button.innerText()).toBeGreaterThanOrEqual(44);
+  }
+  await capture('work-home-mobile-390');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`/app/circles/${account.circleId}`);
+  await expect(page.locator('.home-summary a')).toHaveCount(4);
+  await expect(page.locator('.work-tile')).toContainText('UI 検証作品');
+  await expect(page.locator('.home-summary')).toHaveCount(2);
+  await expect(page.locator('.home-summary').last()).toContainText('予約作品 1件');
+  expect(await page.locator('.home-summary').last().evaluate(bar => bar.clientHeight)).toBe(52);
+  await capture('circle-home-1440');
+});
+
+test('作品ホームで集計の取得に失敗したとき再試行で復帰できる', async ({ page, account }) => {
+  await page.route('**/account/work-summary', route => route.fulfill({
+    status: 503, json: { error: { code: 'DATABASE_OVERLOADED', message: '集計を取得できません。' } },
+  }), { times: 1 });
+  await page.goto(`/app/circles/${account.circleId}/works/${account.workId}`);
+  const retry = page.getByRole('button', { name: '再試行', exact: true });
+  await expect(page.locator('.home-stack')).toContainText('取得失敗');
+  await retry.click();
+  await expect(page.getByRole('heading', { name: '使いたいツールから始める' })).toBeVisible();
+  await expect(retry).toHaveCount(0);
 });

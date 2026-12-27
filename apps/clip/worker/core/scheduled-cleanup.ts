@@ -86,9 +86,20 @@ export async function drainR2DeletionQueue(
   }
 
   let deletedCount = 0;
-  for (const [bucketName, entries] of grouped.entries()) {
+  for (const [bucketName, queued] of grouped.entries()) {
     const binding = bindings[bucketName];
     if (!binding) continue;
+    const live = new Set<string>();
+    if (bucketName === "symbols") {
+      for (let i = 0; i < queued.length; i += D1_BATCH_CHUNK_SIZE) {
+        const keys = queued.slice(i, i + D1_BATCH_CHUNK_SIZE).map(entry => entry.r2Key);
+        const rows = await env.DB.prepare(
+          `SELECT r2_key FROM debug_files WHERE r2_key IN (${keys.map(() => "?").join(", ")})`,
+        ).bind(...keys).all<{ r2_key: string }>();
+        for (const row of rows.results) live.add(row.r2_key);
+      }
+    }
+    const entries = queued.filter(entry => !live.has(entry.r2Key));
     if (typeof binding.head === "function") {
       for (const entry of entries) {
         if (entry.sizeBytes === 0) {
@@ -103,9 +114,9 @@ export async function drainR2DeletionQueue(
         }
       }
     }
-    await binding.delete(entries.map((entry) => entry.r2Key));
+    if (entries.length > 0) await binding.delete(entries.map((entry) => entry.r2Key));
 
-    const deleteStmts = entries.map((entry) =>
+    const deleteStmts = queued.map((entry) =>
       env.DB.prepare(
         "DELETE FROM r2_deletion_queue WHERE bucket = ? AND r2_key = ?",
       ).bind(bucketName, entry.r2Key),

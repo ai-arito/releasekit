@@ -77,12 +77,12 @@ function d1(db) {
 }
 
 
-test('I6: failed rotation cleanup, same debug ID, cron removes live bytes', async t => {
+test('I6: failed rotation cleanup, same debug ID, cron preserves live bytes and accounts for replacements', async t => {
   const { Miniflare, convertV4MiniflareOptions } = await import('miniflare');
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{ name: 'symbols', compatibilityDate: '2026-12-01', modules: true, script: 'export default {}', r2Buckets: ['SYMBOLS'] }] }));
   t.after(() => mf.dispose());
   const bucket = await mf.getR2Bucket('SYMBOLS');
-  const { uploadSourceMap } = loadTS('packages/clip-core/src/sentry-store.ts');
+  const { uploadSourceMap } = loadTS('packages/clip-core/src/sentry-project-store.ts');
   const { planAndRotateProjectSymbols } = loadTS('packages/clip-core/src/symbol-rotation.ts');
   const { drainR2DeletionQueue } = loadTS('apps/clip/worker/core/scheduled-cleanup.ts');
   const db = dbFor('clip');
@@ -90,42 +90,86 @@ test('I6: failed rotation cleanup, same debug ID, cron removes live bytes', asyn
   const scope = { projectId: 'p', circleId: 'c' };
   const file = { rawText: JSON.stringify({ version: 3, sources: ['a.ts'], mappings: 'AAAA', names: [] }),
     debugId: 'alpha', objectName: 'a.js.map', release: 'v1' };
-  const key = 'symbols/p/sourcemap/alpha.map';
+  const usage = () => db.prepare("SELECT total_bytes FROM r2_storage_usage WHERE bucket='symbols'").get().total_bytes;
   const live = () => db.prepare('SELECT r2_key FROM debug_files').get()?.r2_key;
   const queued = () => db.prepare('SELECT r2_key FROM r2_deletion_queue').get()?.r2_key;
   const first = await uploadSourceMap(env, scope, file);
-  assert.equal(live(), key);
+  const key = live();
   let failedKeys;
   await planAndRotateProjectSymbols({
     ...env, CLIP_SYMBOLS: { async delete(keys) { failedKeys = keys; throw Error('transient'); } },
   }, {
     projectId: 'p', incomingBytes: first.sizeBytes, existingSize: 0, incomingRelease: 'v2',
-    projectMaxBytes: first.sizeBytes, globalMaxBytes: 100000,
+    projectMaxBytes: first.sizeBytes, globalMaxBytes: 100000, globalReserveBytes: first.sizeBytes,
   });
   assert.deepEqual(failedKeys, [key]);
   assert.equal(live(), undefined);
   assert.equal(queued(), key);
   await uploadSourceMap(env, scope, file);
-  assert.equal(live(), key);
-  assert.equal(queued(), key);
-  assert.ok(await bucket.head(key));
-  await drainR2DeletionQueue({ ...env, CLIP_SYMBOLS: {
-    async delete(keys) {
-      assert.deepEqual(keys, [key]);
-      await bucket.delete(keys);
-      assert.equal(queued(), key);
-      assert.equal(live(), key);
-      assert.equal(await bucket.head(key), null);
-    },
-  } }, 1);
-  assert.equal(live(), key);
+  const fresh = live();
+  assert.notEqual(fresh, key);
+  assert.equal(usage(), 2 * first.sizeBytes);
+  await drainR2DeletionQueue(env);
   assert.equal(await bucket.head(key), null);
+  assert.ok(await bucket.head(fresh));
+  assert.equal(usage(), first.sizeBytes);
+
+  const stale = () => db.prepare("INSERT INTO r2_deletion_queue(bucket,r2_key,enqueued_at,size_bytes) VALUES ('symbols',?,1,?)")
+    .run(fresh, first.sizeBytes);
+  await uploadSourceMap({ ...env, CLIP_SYMBOLS: {
+    head: k => bucket.head(k), put: () => assert.fail('duplicate PUT'),
+  } }, scope, file);
+  assert.equal(live(), fresh);
   assert.equal(queued(), undefined);
+  stale();
+  assert.deepEqual(await drainR2DeletionQueue(env), { deletedCount: 0 });
+  assert.equal(queued(), undefined);
+  assert.ok(await bucket.head(fresh));
+  assert.equal(usage(), first.sizeBytes);
+
+  stale();
+  await uploadSourceMap(env, scope, file);
+  const renewed = live();
+  assert.notEqual(renewed, fresh);
+  assert.equal(await bucket.head(fresh), null);
+  assert.equal(queued(), undefined);
+  assert.equal(usage(), first.sizeBytes);
+
+  const larger = { ...file, rawText: file.rawText.replace('a.ts', 'larger.ts') };
+  const second = await uploadSourceMap(env, scope, larger);
+  const replaced = live();
+  assert.notEqual(replaced, renewed);
+  assert.equal(await bucket.head(renewed), null);
+  assert.equal(usage(), second.sizeBytes);
+  await uploadSourceMap({ ...env, CLIP_SYMBOLS: {
+    put: (...args) => bucket.put(...args), async delete() { throw Error('transient'); },
+  } }, scope, file);
+  assert.equal(queued(), replaced);
+  assert.equal(db.prepare('SELECT size_bytes FROM r2_deletion_queue').get().size_bytes, second.sizeBytes);
+  assert.equal(usage(), first.sizeBytes + second.sizeBytes);
+  await drainR2DeletionQueue(env);
+  assert.equal(await bucket.head(replaced), null);
+  assert.ok(await bucket.head(live()));
+  assert.equal(usage(), first.sizeBytes);
+  const missing = live();
+  await bucket.delete(missing);
+  await uploadSourceMap(env, scope, file);
+  assert.notEqual(live(), missing);
+  assert.ok(await bucket.head(live()));
+  assert.equal(usage(), first.sizeBytes);
+
+  const previous = live();
+  db.exec("CREATE TRIGGER abort_swap BEFORE UPDATE ON debug_files BEGIN SELECT RAISE(ABORT, 'swap failed'); END");
+  await assert.rejects(uploadSourceMap(env, scope, larger), /swap failed/);
+  assert.equal(live(), previous);
+  assert.deepEqual((await bucket.list()).objects.map(row => row.key), [previous]);
+  assert.equal(usage(), first.sizeBytes);
   db.close();
 });
 
 async function replayI7(ignore) {
-  const clip = loadTS("packages/clip-core/src/sentry-store.ts");
+  const { enqueueOrProcessSentryPayload, handleIngestQueueBatch } = loadTS("packages/clip-core/src/sentry-ingest-store.ts");
+  const { updateIssue } = loadTS("packages/clip-core/src/sentry-issues-store.ts");
   const db = dbFor("clip");
   const DB = d1(db);
   const scope = { circleId: "circle", projectId: "project" };
@@ -134,7 +178,7 @@ async function replayI7(ignore) {
   const raw = new Map();
   const queue = [];
   const env = {
-    DB, TOKEN_ENCRYPTION_KEY: "A".repeat(43), CLIP_DAILY_STORED_EVENT_LIMIT: "1",
+    DB, TOKEN_ENCRYPTION_KEY: "A".repeat(43), CLIP_DAILY_STORED_EVENT_LIMIT: ignore ? "2" : "1",
     CLIP_INGEST_RAW: {
       async put(key, bytes) { raw.set(key, bytes); },
       async get(key) {
@@ -145,7 +189,7 @@ async function replayI7(ignore) {
     },
     CLIP_INGEST_QUEUE: { async send(payload) { queue.push(payload); } },
   };
-  const ingest = id => clip.enqueueOrProcessSentryPayload(env, scope, "sentry_store",
+  const ingest = id => enqueueOrProcessSentryPayload(env, scope, "sentry_store",
     new TextEncoder().encode(JSON.stringify({
       event_id: id.repeat(32), message: "same failure", platform: "javascript",
       padding: id === "1" ? "" : "x".repeat(131073),
@@ -158,77 +202,51 @@ async function replayI7(ignore) {
     assert.equal(status(), "open");
     const stored = () => db.prepare("SELECT count(*) AS n FROM error_events").get().n;
     const used = () => db.prepare("SELECT used_units FROM resource_daily_budgets WHERE metric='stored_events'").get().used_units;
-    assert.equal(used(), 1);
+    assert.equal(used(), ignore ? 2 : 1);
     assert.equal(stored(), 1);
     const trace = [];
     const wrapped = {
       ...DB,
-      prepare(sql) {
-        const query = DB.prepare(sql);
-        if (/UPDATE error_issues\s+SET status = \?/.test(sql)) {
-          return {
-            bind(...args) {
-              return {
-                async run() {
-                  assert.equal(status(), ignore ? "ignored" : "open");
-                  const result = await query.bind(...args).run();
-                  assert.equal(status(), "open");
-                  assert.equal(stored(), 1);
-                  trace.push("applyIssue");
-                  return result;
-                },
-              };
-            },
-          };
-        }
-        if (!sql.includes("FROM error_issues i WHERE")) return query;
-        return {
-          bind(...args) {
-            return {
-              async first() {
-                const snapshot = await query.bind(...args).first();
-                assert.equal(snapshot.status, "open");
-                trace.push("readIssue");
-                if (ignore) {
-                  const updated = await clip.updateIssue(DB, scope, first.issueId, { status: "ignored" });
-                  assert.equal(updated.status, "ignored");
-                  trace.push("readForIgnore", "ignore");
-                }
-                return snapshot;
-              },
-            };
-          },
-        };
-      },
       async batch(stmts) {
         const before = stored();
         const observed = status();
         const result = await DB.batch(stmts);
+        const snapshot = result.flatMap(row => row.results).find(row => row.id === first.issueId && row.status === "open");
+        if (snapshot) {
+          trace.push("readIssue");
+          if (ignore) {
+            const updated = await updateIssue(DB, scope, first.issueId, { status: "ignored" });
+            assert.equal(updated.status, "ignored");
+            trace.push("readForIgnore", "ignore");
+          }
+        }
         if (stored() > before) {
-          assert.equal(observed, "open");
-          trace.push("insertEvent");
+          assert.equal(observed, ignore ? "ignored" : "open");
+          assert.equal(status(), observed);
+          trace.push("commitIssueAndEvent");
         }
         return result;
       },
     };
     let ack = false;
-    await clip.handleIngestQueueBatch({ messages: [{
+    await handleIngestQueueBatch({ messages: [{
       body: queue[0], ack() { ack = true; }, retry() { assert.fail("queue retry"); },
     }] }, { ...env, DB: wrapped }, { waitUntil });
     await Promise.all(pending);
     assert.ok(ack);
     assert.deepEqual(trace, ignore
-      ? ["readIssue", "readForIgnore", "ignore", "applyIssue", "insertEvent"]
-      : ["readIssue", "applyIssue", "insertEvent"]);
-    assert.equal(status(), "open");
-    assert.equal(stored(), 2);
-    assert.equal(used(), 1);
+      ? ["readIssue", "readForIgnore", "ignore", "commitIssueAndEvent"]
+      : []);
+    assert.equal(raw.size, 0);
+    assert.equal(status(), ignore ? "ignored" : "open");
+    assert.equal(stored(), ignore ? 2 : 1);
+    assert.equal(used(), ignore ? 2 : 1);
   } finally {
     db.close();
   }
 }
-test("I7-ignore: stale fingerprint owner undoes ignore", () => replayI7(true));
-test("I7-stored: heavy event bypasses full daily stored_events budget", () => replayI7(false));
+test("I7-ignore: stale fingerprint owner preserves ignore", () => replayI7(true));
+test("I7-stored: full daily stored_events budget discards heavy event", () => replayI7(false));
 
 
 
@@ -250,13 +268,13 @@ async function replayI8(cron) {
   await updateLink(runtime, auth, { linkId: '1', destinationUrl: manual });
   assert.equal(read(), manual);
   if (cron) {
-    assert.equal((await applyDueLinkSchedules(DB)).switched, 1);
-    assert.equal(read(), scheduled);
+    assert.equal((await applyDueLinkSchedules(DB)).switched, 0);
+    assert.equal(read(), manual);
   } else {
     const response = await publicRedirect(new Request('https://li1.example/example', {
       headers: { 'CF-Connecting-IP': '192.0.2.1' },
     }), { DB, PUBLIC_REDIRECT_LIMITER: { limit: async () => ({ success: true }) } });
-    assert.equal(response.headers.get('location'), scheduled);
+    assert.equal(response.headers.get('location'), manual);
   }
   db.close();
 }
@@ -264,8 +282,9 @@ test('I8-origin: manual edit followed by origin read', () => replayI8(false));
 test('I8-write: manual edit followed by Cron', () => replayI8(true));
 
 test('I9: active variant replaced during publicMedia, retired key removed before GET', async t => {
-  const { publicMedia, updateBanner, deletePendingMedia, defaultLocaleForLinkedVariants } =
-    loadTS('packages/banner-core/src/banners.ts', 'export { defaultLocaleForLinkedVariants };');
+  const { publicMedia } = loadTS('packages/banner-core/src/banner-delivery.ts');
+  const { updateBanner, deletePendingMedia } = loadTS('packages/banner-core/src/banner-mutations.ts');
+  const { defaultLocaleForLinkedVariants } = loadTS('packages/banner-core/src/banner-shared.ts');
   const { Miniflare, convertV4MiniflareOptions } = await import('miniflare');
   const mf = new Miniflare(convertV4MiniflareOptions({ workers: [{
     name: 'media', compatibilityDate: '2026-12-01', modules: true, script: 'export default {}', r2Buckets: ['MEDIA'],
@@ -293,7 +312,7 @@ test('I9: active variant replaced during publicMedia, retired key removed before
   assert.equal(await read(runtime), 200);
   const overlapping = await read({ ...runtime, media: {
     async get(key) {
-      assert.equal(key, 'old');
+      if (key !== 'old') return media.get(key);
       await updateBanner(runtime, auth, { bannerId: '00000000-0000-4000-8000-000000000000', expectedUpdatedAt: 1, variants: [{
         locale: 'ja', destinationUrl: 'https://example.com/', useDefaultContent: false,
         media: { bytes, contentType: 'image/png', fileName: 'b.png' },
@@ -311,23 +330,49 @@ test('I9: active variant replaced during publicMedia, retired key removed before
       return media.get(key);
     },
   } });
-  assert.equal(overlapping, 404);
+  assert.equal(overlapping, 200);
   assert.equal(await read(runtime), 200);
+  const future = Date.now() + 60_000;
+  for (const [change, nextChangeAt] of [
+    ['DELETE FROM banner_variants', null],
+    ['UPDATE banners SET paused = 1', null],
+    ['UPDATE banners SET ends_at = 1', null],
+    [`UPDATE banners SET starts_at = ${future}`, future],
+    ["UPDATE banners SET circle_id = '00000000-0000-4000-8000-000000000003'", null],
+    [null, null],
+  ]) {
+    db.exec('SAVEPOINT race');
+    let gets = 0;
+    const result = await publicMedia({ ...runtime, media: {
+      async get() {
+        gets++;
+        if (change) {
+          db.exec("UPDATE banner_variants SET media_key = 'replacement'");
+          db.exec(change);
+        }
+        return null;
+      },
+    } }, '00000000-0000-4000-8000-000000000000', 'ja', null, null);
+    assert.deepEqual(result, { status: 404, nextChangeAt }, change);
+    assert.equal(gets, 1, change);
+    db.exec('ROLLBACK TO race; RELEASE race');
+  }
   assert.throws(() => defaultLocaleForLinkedVariants([{locale:'ja', useDefaultContent:true}], {primaryLocale:'ja'}),
     { code: 'DEFAULT_VARIANT_CANNOT_LINK' });
 });
 
-test('I9: cache lifetime extends past a fractional second remaining', () => {
+test('I9: media freshness fits the remaining publication time', () => {
   const { secondsUntil, MEDIA_TTL_SECONDS } = loadTS('packages/banner-core/src/banner-cache.ts');
   const current = 1999;
-  const end = 2000;
-  const ttl = secondsUntil(end, current, MEDIA_TTL_SECONDS);
-  assert.equal(ttl, 1);
-  assert.ok(current + ttl * 1000 > end);
+  for (const [remaining, expected] of [[0, 0], [1, 0], [999, 0], [1000, 1], [1001, 1]]) {
+    const ttl = secondsUntil(current + remaining, current, MEDIA_TTL_SECONDS);
+    assert.equal(ttl, expected);
+    assert.ok(ttl * 1000 <= remaining);
+  }
+  assert.equal(secondsUntil(null, current, MEDIA_TTL_SECONDS), MEDIA_TTL_SECONDS);
 });
 
-
-test('I10-snapshot: hidden release appears only in the overlapping origin read', async () => {
+test('I10-snapshot: batched origin read excludes a release hidden before publication', async () => {
   const { buildOutputRow, saveEntry, updateOutputSettingsAtPublicationRevision } =
     loadTS('packages/logset-core/src/changelogs.ts',
       'export { buildOutputRow, saveEntry, updateOutputSettingsAtPublicationRevision };');
@@ -360,7 +405,7 @@ test('I10-snapshot: hidden release appears only in the overlapping origin read',
     const overlapping = await read({
       ...db,
       async batch(statements) {
-        steps.push('readOutput');
+        steps.push('prepareRead');
         await updateOutputSettingsAtPublicationRevision(db, original,
           { ...settings, hiddenPublicUpdateTypes: ['fix'] }, Date.now());
         steps.push('hide');
@@ -368,13 +413,13 @@ test('I10-snapshot: hidden release appears only in the overlapping origin read',
         await saveEntry(runtime, 'author', original, { ...input, status: 'published' }, draft);
         steps.push('publish');
         assert.equal((await read(db)).value.entries.length, 0);
-        steps.push('readEntries');
+        steps.push('readSnapshot');
         return db.batch(statements);
       },
     });
     steps.push('project');
-    assert.deepEqual(steps, ['readOutput', 'hide', 'publish', 'readEntries', 'project']);
-    assert.deepEqual(overlapping.value.entries.map(row => row.version), ['1']);
+    assert.deepEqual(steps, ['prepareRead', 'hide', 'publish', 'readSnapshot', 'project']);
+    assert.deepEqual(overlapping.value.entries, []);
     assert.equal((await read(db)).value.entries.length, 0);
   } finally {
     sqlite.close();
@@ -420,22 +465,6 @@ function explore(model, actions) {
   return { states: seen.size, failures };
 }
 
-// If a witness changes, replay the new shortest execution before accepting the change.
-const expected = {
-  clip: {
-    'I6-queued': 'evict deleteFailed enqueue lookup put publish',
-    'I6-live': 'evict deleteFailed enqueue lookup put publish scan purge',
-    'I7-stored': 'readIssue applyIssue insertEvent',
-    'I7-ignore': 'readIssue readForIgnore ignore applyIssue',
-  },
-  li1: { 'I8-origin': 'edit read resolve', 'I8-write': 'edit scan claim' },
-  banner: {
-    'I9-expiry': 'headers',
-    'I9-available': 'select guard put swap scan touch purge get respond',
-  },
-  logset: { 'I10-snapshot': 'readOutput hide publish readEntries project' },
-};
-
 for (const model of [symbols, ingest, schedule, media, publish]) {
   test(model.id + ' exhaustive bounded BFS and negative controls', t => {
     for (const ref of model.codeRefs) {
@@ -445,9 +474,7 @@ for (const model of [symbols, ingest, schedule, media, publish]) {
     }
     const { states, failures } = explore(model, model.actions);
     t.diagnostic(JSON.stringify({ states, failures }));
-    const witnesses = Object.entries(expected[model.domain])
-      .filter(([id]) => id.startsWith(model.id.split('-')[0] + '-'));
-    assert.deepEqual(failures, Object.fromEntries(witnesses));
+    assert.deepEqual(failures, {});
     const killed = new Set();
     for (const { actions, targetInvariantId: id } of model.mutants ?? []) {
       assert.ok(!(id in failures));

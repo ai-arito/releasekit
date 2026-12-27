@@ -198,7 +198,7 @@
   .clip-work-card.is-disabled { opacity: .45; }
   .clip-work-card--linked { position: relative; }
   .clip-work-card--linked:has(.clip-work-card__link:hover) { box-shadow: var(--ring-strong), var(--shadow-sm); }
-  .clip-work-card__link { color: inherit; text-decoration: none; }
+  .clip-work-card__link { display: block; min-width: 0; max-width: 100%; color: inherit; text-decoration: none; }
   .clip-work-card__link::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
   .clip-work-card__link:focus-visible { outline: none; }
   .clip-work-card__stat { position: relative; z-index: 1; color: inherit; border-radius: var(--radius-xs); text-decoration: none; }
@@ -207,7 +207,9 @@
   .clip-work-card__header .clip-work-card__names { flex: 1; }
   .clip-work-card__header > svg { color: var(--ink-2); flex: none; }
   .clip-work-card__names { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .clip-work-card__names b { overflow: hidden; font-size: var(--text-base); font-weight: var(--fw-medium); line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+  .clip-work-card__names b,
+  .clip-work-card__names small { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .clip-work-card__names b { font-size: var(--text-base); font-weight: var(--fw-medium); line-height: 1.4; }
   .clip-work-card__names small { color: var(--ink-2); font-size: var(--text-xs); }
   .clip-work-primary { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding-top: var(--space-3); border-top: 1px solid var(--rule); }
   .clip-work-primary a { display: flex; flex-direction: column; gap: var(--space-1); color: var(--ink); }
@@ -339,6 +341,14 @@
   .clip-tech-body { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; max-width: 100%; padding-top: var(--space-2); }
 
   .clip-release-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3) var(--space-4); padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--ring); }
+  .clip-comparison { flex: 1 1 100%; min-width: 0; list-style: none; padding: 0; margin: 0; }
+  .clip-comparison li { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: center; border-top: 1px solid var(--rule); padding-block: var(--space-3); }
+  .clip-comparison li > div { display: flex; flex: 1 1 180px; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+  .clip-comparison .link { text-decoration: underline; text-underline-offset: 3px; cursor: pointer; overflow-wrap: anywhere; white-space: normal; }
+  .clip-page .clip-comparison dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); flex: 3 1 440px; gap: var(--space-2); margin: 0; min-width: 0; }
+  .clip-page .clip-comparison dl > div { display: grid; gap: 2px; }
+  .clip-page .clip-comparison dt { color: var(--ink-2); font-size: var(--text-xs); }
+  .clip-page .clip-comparison dd { margin: 0; font-size: var(--text-sm); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .clip-release-bar__lead { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); color: var(--ink); font-size: var(--text-sm); font-weight: var(--fw-medium); }
   .clip-release-bar__lead > svg { color: var(--ink-2); flex: none; }
   .clip-release-bar__label { font-weight: var(--fw-bold); }

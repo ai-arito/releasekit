@@ -1,5 +1,6 @@
 import { useCallback } from "react";
 import { useNavigate } from "react-router-dom";
+import { isSensitiveAuthPath } from "../../shared/tracking";
 import { isOutsideAppPath, parseAuthReturnPath } from "../../shared/auth-return-path";
 
 export function authReturnPath(value: string | null): string {
@@ -13,6 +14,8 @@ export function useContinueTo(): (path: string) => void {
   const navigate = useNavigate();
   return useCallback((path: string) => {
     if (isOutsideAppPath(path)) window.location.assign(path);
-    else navigate(path, { replace: true });
+    else if (isSensitiveAuthPath(location.pathname) && !isSensitiveAuthPath(new URL(path, location.origin).pathname)) {
+      window.location.replace(path);
+    } else navigate(path, { replace: true });
   }, [navigate]);
 }

@@ -71,7 +71,7 @@ ReleaseKit のリンクは、あとからリンク先を変えられる固定URL
 
 ### 更新履歴の出力を固定URLで配る
 
-`logset_list_changelog_outputs` は、出力ごとの公開JSONのURL（`jsonUrl`）と、発行済みの固定URL（`li1Url`）を返します。まだ固定URLがない出力は、その `jsonUrl` をリンク先にして `li1_create_link` を呼び出します。
+`logset_list_changelog_outputs` は、出力ごとの公開JSONのURL（`jsonUrl`）と、発行済みの固定URL（`li1Url`）を返します。更新日時の新しい順に最大100件を返します。続きは `offset`（0、100、200…）で取得できます。`workId` を指定すると、その作品の出力だけを取得できます。まだ固定URLがない出力は、その `jsonUrl` をリンク先にして `li1_create_link` を呼び出します。
 
 ### 確認のしかた
 

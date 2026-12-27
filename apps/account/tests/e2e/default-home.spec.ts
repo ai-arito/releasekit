@@ -51,10 +51,15 @@ test('default home persists and respects explicit destinations and overview navi
   expect(logout.ok()).toBeTruthy();
   await page.goto('/app');
   await expect(page).toHaveURL('/login');
-  const verified = page.waitForResponse(response => response.url().endsWith('/auth/passkey/login/verify'));
+  let redirectTo: string | undefined;
+  await page.route('**/auth/passkey/login/verify', async route => {
+    const response = await route.fetch();
+    redirectTo = (await response.json()).data.redirectTo;
+    await route.fulfill({ response });
+  }, { times: 1 });
   await page.getByRole('button', { name: /^パスキーでログイン/ }).click();
-  expect((await (await verified).json()).data.redirectTo).toBe('/app/links');
   await expect(page).toHaveURL(/\/app\/links(?:\?|$)/);
+  expect(redirectTo).toBe('/app/links');
 
   const db = openTestDatabase('users');
   try {
@@ -66,4 +71,22 @@ test('default home persists and respects explicit destinations and overview navi
   await page.getByRole('link', { name: 'アカウントで作品を作成' }).click();
   await expect(overview).toBeVisible();
   expect(new URL(page.url()).searchParams.get('from')).toBe('account');
+});
+
+test('利用可能なサークルがなくても概要タブは既定のリンク画面に戻されない', async ({ page, account }) => {
+  const db = openTestDatabase('users');
+  try {
+    db.prepare("UPDATE users SET default_home_service='li1' WHERE id IN (SELECT user_id FROM circle_members WHERE circle_id=?)").run(account.circleId);
+    db.prepare("UPDATE circles SET status='deletion_requested', deletion_requested_at=? WHERE id=?").run(Date.now(), account.circleId);
+  } finally {
+    db.close();
+  }
+  await page.goto('/app');
+  await expect(page).toHaveURL(/\/app\/links(?:\?|$)/);
+  const sidebar = page.locator('.sidebar');
+  await sidebar.getByRole('link', { name: '概要', exact: true }).click();
+  await expect(page).toHaveURL('/app?from=account');
+  await expect(page.getByRole('heading', { name: '概要', exact: true })).toBeVisible();
+  await page.goto('/app/circles');
+  await expect(sidebar.locator('#sidebar-persistent-mgmt')).toHaveText('サークル');
 });

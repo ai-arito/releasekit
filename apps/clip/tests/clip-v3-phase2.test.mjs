@@ -607,7 +607,10 @@ test("Unit: Queue consumer purges CLIP_INGEST_RAW rawKey on ack, 4xx, and final 
   let acked = 0;
   let retried = 0;
   const failingDb = {
-    prepare() {
+    prepare(sql) {
+      if (sql.includes("INSERT INTO resource_daily_budgets")) {
+        return { bind: () => ({ first: async () => ({ used_units: 500 }) }) };
+      }
       return {
         bind() {
           return {

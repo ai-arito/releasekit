@@ -169,15 +169,20 @@ const hasher: Hasher = async (data, algorithm) => {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", input));
 };
 
-function safeHttpsUrl(value: string): URL {
+export function resolveIssuerJwksUrl(value: string, delegatedIssuer: string): URL {
+  if (!/^https:\/\/[^\s@:/\\?#]+(?:[/?#]|$)/iu.test(value)) fail("METADATA_INVALID");
   let url: URL;
   try {
     url = new URL(value);
   } catch (error) {
     fail("METADATA_INVALID", error);
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.port) fail("METADATA_INVALID");
-  hostnameFromIdentifier(url.hostname);
+  const hostname = url.hostname.replace(/\.$/u, "");
+  const issuer = delegatedIssuer.toLowerCase().replace(/\.$/u, "");
+  if (hostname.split(".").includes("") || issuer.split(".").includes("")) fail("METADATA_INVALID");
+  if (hostname !== issuer && !hostname.endsWith(`.${issuer}`)) fail("METADATA_INVALID");
+  hostnameFromIdentifier(hostname);
+  url.hostname = hostname;
   return url;
 }
 
@@ -265,7 +270,7 @@ export async function verifyEmailVerificationToken(
   );
   if (!metadataResult.success) fail("METADATA_INVALID", metadataResult.error);
   if (!metadataResult.data.signing_alg_values_supported.includes(credentialAlgorithm)) fail("KEY_INVALID");
-  const jwksUrl = safeHttpsUrl(metadataResult.data.jwks_uri);
+  const jwksUrl = resolveIssuerJwksUrl(metadataResult.data.jwks_uri, delegatedIssuer);
   const issuerKeys = parseIssuerKeys(await fetchJson(fetch, jwksUrl, jwksMaxBytes));
   const credentialKid = typeof unverifiedJwt.header.kid === "string" ? unverifiedJwt.header.kid : undefined;
   const verifier = async (data: string, signature: string) => verifyCompactSignature(

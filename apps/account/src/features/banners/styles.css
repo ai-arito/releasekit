@@ -32,7 +32,7 @@
     display: grid; place-items: center; gap: var(--space-2);
     padding: var(--space-6) var(--space-4);
   }
-  .banner-inspector__dest { font-size: var(--text-sm); overflow-wrap: anywhere; }
+  .banner-inspector__dest { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); font-size: var(--text-sm); overflow-wrap: anywhere; }
   .banner-inspector__dest .link { display: inline-flex; align-items: center; gap: 4px; }
   .banner-inspector__period, .banner-inspector__lang-row, .banner-inspector__actions {
     display: flex; align-items: center; gap: var(--space-2);
@@ -598,7 +598,6 @@
     .banner-toolbar { padding: var(--space-2); }
     .banner-toolbar__end { margin-left: 0; }
     .docs__step-card { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-3); }
-    .page-head__actions > .btn--primary { min-width: max-content; }
     .banner-grid, .banner-grid--small, .banner-grid--medium, .banner-grid--large {
       grid-template-columns: minmax(0, 1fr);
     }

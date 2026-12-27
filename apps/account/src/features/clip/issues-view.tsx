@@ -5,6 +5,8 @@ import {
   ArrowSquareOut,
   ArrowsDownUp,
   Bug,
+  CaretDown,
+  CaretUp,
   Clock,
   Copy,
   Cpu,
@@ -23,11 +25,9 @@ import {
   ENGINE_LABELS,
   formatReleaseVersion,
   selectDisplayRelease,
-  type HourlyTrendPoint,
   type IssueSort,
   type IssueStatus,
   type IssueSummary,
-  type ReleaseHealthSummary,
 } from "@service-arito/clip-core/browser";
 import { useToast } from "../../context/toast-context";
 import { Sparkline } from "./components/sparkline";
@@ -128,13 +128,15 @@ export function IssuesView({ project, developerMode = false }: { project: Domain
   function setData(data: IssueListResponse | null) {
     setResult({ projectId: project.id, filters: currentFilters, data });
   }
-  const [releases, setReleases] = useState<ReleaseHealthSummary[]>(
-    () => peekReleaseHealth(project.id, environment)?.releases ?? [],
-  );
+  const [comparing, setComparing] = useState(false);
   const [knownReleaseEnvs, setKnownReleaseEnvs] = useState<string[]>([]);
-  const [projectTrend, setProjectTrend] = useState<readonly HourlyTrendPoint[]>(
-    () => peekReleaseHealth(project.id, environment)?.hourlyTrend ?? [],
-  );
+  const [releaseResult, setReleaseResult] = useState(() => ({
+    projectId: project.id, environment, health: peekReleaseHealth(project.id, environment),
+  }));
+  const health = releaseResult.projectId === project.id && releaseResult.environment === environment
+    ? releaseResult.health : peekReleaseHealth(project.id, environment);
+  const releases = health?.releases ?? [];
+  const projectTrend = health?.hourlyTrend ?? releases[0]?.hourlyTrend ?? [];
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(() => !peekIssues(project.id, currentFilters));
   const [attempt, setAttempt] = useState(0);
@@ -151,8 +153,7 @@ export function IssuesView({ project, developerMode = false }: { project: Domain
     const cachedRel = peekReleaseHealth(project.id, environment);
     function apply(health: NonNullable<typeof cachedRel>) {
       if (controller.signal.aborted) return;
-      setReleases(health.releases);
-      setProjectTrend(health.hourlyTrend ?? health.releases[0]?.hourlyTrend ?? []);
+      setReleaseResult({ projectId: project.id, environment, health });
       if (!environment) setKnownReleaseEnvs([...new Set(health.releases.map(r => r.environment).filter(Boolean))]);
     }
     if (cachedRel) apply(cachedRel);
@@ -447,6 +448,32 @@ export function IssuesView({ project, developerMode = false }: { project: Domain
               );
             })()}
           </dl>
+          {releases.length >= 2 && <>
+            <Button size="sm" variant="secondary" aria-expanded={comparing} aria-controls="clip-release-comparison"
+              onClick={() => setComparing(open => !open)}>
+              {comparing ? <CaretUp size={14} aria-hidden="true" /> : <CaretDown size={14} aria-hidden="true" />}
+              バージョン比較（{releases.length}件）
+            </Button>
+            <ul id="clip-release-comparison" className="clip-comparison" hidden={!comparing}>
+              {releases.map(rel => (
+                <li key={rel.id}>
+                  <div>
+                    <button type="button" className="link clip-num" onClick={() => updateParam({ ver: rel.version })}>
+                      {formatReleaseVersion(rel.version)}
+                    </button>
+                    <Tag tone="outline">{rel.environment}</Tag>
+                  </div>
+                  <dl>
+                    <div><dt>正常稼働率</dt><dd>{rel.crashFreeRate.toFixed(1)}%</dd></div>
+                    <div><dt>セッション</dt><dd>{rel.sessionsTotal.toLocaleString("ja-JP")}</dd></div>
+                    <div><dt>クラッシュ</dt><dd>{rel.sessionsCrashed.toLocaleString("ja-JP")}</dd></div>
+                    <div><dt>未解決</dt><dd>{rel.openIssues.toLocaleString("ja-JP")}</dd></div>
+                    <div><dt>再発</dt><dd>{rel.regressedIssues.toLocaleString("ja-JP")}</dd></div>
+                  </dl>
+                </li>
+              ))}
+            </ul>
+          </>}
         </section>
       )}
 

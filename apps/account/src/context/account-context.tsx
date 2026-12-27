@@ -24,7 +24,17 @@ type AccountContextValue = {
 
 const AccountContext = createContext<AccountContextValue | null>(null);
 
-export function AccountProvider({ children }: { children: ReactNode }) {
+export function AccountProvider({
+  children,
+  unauthenticatedFallback,
+  loadingScreen,
+  loadErrorSupportHref,
+}: {
+  children: ReactNode;
+  unauthenticatedFallback?: ReactNode;
+  loadingScreen?: ReactNode;
+  loadErrorSupportHref?: string;
+}) {
   useWebMcpTools();
   const [bootstrap, setBootstrap] = useState<AccountBootstrap | null>(null);
   const [unauthenticated, setUnauthenticated] = useState(false);
@@ -117,13 +127,14 @@ export function AccountProvider({ children }: { children: ReactNode }) {
   useSentryUser(bootstrap?.user ?? null);
   const value = useMemo(() => bootstrap ? { snapshot: bootstrap, bootstrap, refresh, patchUser, renamePasskey, logout } : null, [bootstrap, refresh, patchUser, renamePasskey, logout]);
   if (unauthenticated) {
+    if (!hadSession.current && unauthenticatedFallback !== undefined) return unauthenticatedFallback;
     const path = location.pathname + location.search;
     const query = path === "/app" ? "" : `?next=${encodeURIComponent(path)}`;
     return <Navigate to={`/${hadSession.current ? "expired" : "login"}${query}`} replace />;
   }
-  if (loadError && !value) return <><LoadErrorScreen service="account" termsHref="/terms" privacyHref="/privacy" supportHref="/app/support?from=account" onFeedback={feedback.show} busy={retrying}
+  if (loadError && !value) return <><LoadErrorScreen service="account" termsHref="/terms" privacyHref="/privacy" supportHref={loadErrorSupportHref ?? "/app/support?from=account"} onFeedback={feedback.show} busy={retrying}
     note={<Notice announce tone="danger">{loadError}</Notice>} onPrimary={() => { setRetrying(true); void refresh().finally(() => setRetrying(false)); }} />{feedback.dialog}</>;
-  if (!value) return <><AccountShellSkeleton label="アカウントを読み込んでいます" />{feedback.dialog}</>;
+  if (!value) return <>{loadingScreen ?? <AccountShellSkeleton label="アカウントを読み込んでいます" />}{feedback.dialog}</>;
   if (value.snapshot.passkeys.length === 0) {
     const next = `${location.pathname}${location.search}`;
     return <Navigate to={`/register/passkey?next=${encodeURIComponent(next)}`} replace />;

@@ -12,6 +12,7 @@ export function openTestDatabase(table: 'users' | 'links' | 'banners' | 'circle_
   const matches = files.filter(file => {
     const probe = new DatabaseSync(path.join(directory, file), { readOnly: true });
     try {
+      probe.exec('PRAGMA busy_timeout=5000;');
       return Boolean(probe.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
     } finally {
       probe.close();

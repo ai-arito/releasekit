@@ -1,10 +1,15 @@
+import { registerHooks } from 'node:module';
+import { Hono } from 'hono';
+import type { AppEnv, Bindings } from '../../worker/types';
+import { errorResponse, isTransientD1Error } from '../../worker/core/http';
+import { authenticateIntegrationAccessToken, touchCircleIntegrationLastUsed } from '../../worker/core/integration-access';
 import { readBuiltVars, sha256Base64Url } from './support/account-worker';
 import { workerModules } from './support/worker-modules';
 import { scopeFilteredServicePermissions } from '../../worker/core/hub-authorization';
 import { isAccountMcpScope } from '../../shared/mcp-scopes';
 import { buildSync } from 'esbuild';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
@@ -39,7 +44,7 @@ async function callMcpToolViaMiniflare(
   mf: Miniflare,
   accessToken: string,
   name: string,
-  input: Record<string, string>,
+  input: Record<string, string | number>,
   id: number,
 ) {
   const response = await mf.dispatchFetch('https://releasekit.app/mcp', {
@@ -79,8 +84,8 @@ async function callMcpToolViaMiniflare(
   };
 }
 
-test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes', () =>
-  withAccountWorker('mcp-audit-state', async ({ mf, accountDb }) => {
+test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes for paged reads', () =>
+  withAccountWorker('mcp-audit-state', async ({ mf, accountDb, logsetDb }) => {
     const userId = randomUUID();
     const circleId = randomUUID();
     const now = Date.now();
@@ -115,7 +120,7 @@ test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes',
 
     const codeVerifier = randomBytes(32).toString('base64url');
     const codeChallenge = sha256Base64Url(codeVerifier);
-    const requestedScopes = ['account.read', 'clip.read', 'clip.raw.read', 'links.read'];
+    const requestedScopes = ['account.read', 'clip.read', 'clip.raw.read', 'links.read', 'changelogs.read'];
     const authParams = new URLSearchParams({
       client_id: registered.client_id,
       redirect_uri: redirectUri,
@@ -237,13 +242,13 @@ test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes',
         grant_type: 'refresh_token',
         client_id: registered.client_id,
         refresh_token: token2.refresh_token,
-        scope: 'links.read',
+        scope: 'links.read changelogs.read',
         resource: `${origin}/mcp`,
       }).toString(),
     });
     expect(tokenRes3.status, await tokenRes3.clone().text()).toBe(200);
     const token3 = await tokenRes3.json() as { access_token: string; scope: string };
-    expect(token3.scope).toBe('links.read');
+    expect(token3.scope.split(' ').sort()).toEqual(['changelogs.read', 'links.read']);
 
     const li1ReadOnly = await callMcpToolViaMiniflare(mf, token3.access_token, 'li1_list_links', { circleId }, 5);
     expect(li1ReadOnly.isError).toBe(false);
@@ -251,6 +256,16 @@ test('Remote MCP /oauth/token binds the ReleaseKit audience and narrows scopes',
     expect(permissions('li1', token3.scope)).toEqual(['link.view']);
     const deniedCreate = await callMcpToolViaMiniflare(mf, token3.access_token, 'li1_create_link', { circleId }, 6);
     expect(deniedCreate.payload.code).toBe('OAUTH_SCOPE_REQUIRED');
+
+    const { ids, lastWork } = await seedLogsetOutputs(accountDb, logsetDb, circleId, userId);
+    const list = async (input: { offset?: number; workId?: string }, id: number) => {
+      const result = await callMcpToolViaMiniflare(mf, token3.access_token, 'logset_list_changelog_outputs', { circleId, ...input }, id);
+      expect(result.isError).toBe(false);
+      return result.payload;
+    };
+    expect(await list({}, 7)).toMatchObject(ids.slice(0, 100).map(id => ({ id })));
+    expect(await list({ offset: 100 }, 8)).toMatchObject(ids.slice(100).map(id => ({ id })));
+    expect(await list({ workId: lastWork }, 9)).toMatchObject([{ id: ids.at(-1) }]);
   }));
 
 test('POST /oauth/token enforces per-IP rate limit via SSO_TOKEN_IP_LIMITER with security headers', async ({ request }) => {
@@ -450,6 +465,9 @@ test('Production telemetry redacts GA4 page_referrer and Sentry feedback, replay
   });
   await expect(anonPage.getByRole('heading', { name: 'アカウントを作成', exact: true })).toBeVisible();
 
+  expect(await anonPage.evaluate(() => typeof Reflect.get(window, 'gtag'))).toBe('undefined');
+  await expect(anonPage.locator('script[src*="googletagmanager.com"]')).toHaveCount(0);
+  await anonPage.goto('/', { referer: `${origin}/invite/${revokedToken}?code=${refSecret}` });
   const dataLayerEntries = await anonPage.evaluate(() => {
     const win = window as unknown as { dataLayer?: Array<ArrayLike<unknown>> };
     return (win.dataLayer ?? []).map((entry) => Array.from(entry));
@@ -539,6 +557,31 @@ test('Production telemetry redacts GA4 page_referrer and Sentry feedback, replay
 
   expect(pageErrors).toEqual([]);
   await anonContext.close();
+});
+
+test('accepting an invitation preserves the joined notice across the CSP reload once', async ({ page, account }) => {
+  const circle = randomUUID();
+  const token = randomBytes(32).toString('base64url');
+  const now = Date.now();
+  const db = openTestDatabase('users');
+  try {
+    db.prepare("INSERT INTO circles(id,name,status,created_at,updated_at) VALUES(?,'参加先','active',?,?)").run(circle, now, now);
+    db.prepare('INSERT INTO circle_entitlements(circle_id,updated_at) VALUES(?,?)').run(circle, now);
+    db.prepare(`INSERT INTO invitations(id,circle_id,token_hash,role,max_uses,use_count,expires_at,created_by,created_at)
+      SELECT ?,?,?,'member',1,0,?,user_id,? FROM circle_members WHERE circle_id=?`)
+      .run(randomUUID(), circle, sha256Base64Url(token), now + 86_400_000, now, account.circleId);
+  } finally {
+    db.close();
+  }
+  await page.goto('/invite/' + token);
+  const accept = page.getByRole('button', { name: '招待を受けて参加' });
+  await expect(accept).toBeVisible();
+  await accept.click();
+  const notice = page.getByText('参加先に参加しました。');
+  await expect(notice).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('region', { name: '制作ツール' })).toBeVisible();
+  await expect(notice).toHaveCount(0);
 });
 
 test('Closed invitations redact circle details for non-members and render safely in public UI', async ({ page, browser, request, account }) => {
@@ -1092,7 +1135,7 @@ async function withAccountWorker(state: string, run: (worker: AccountWorker) => 
   }
 }
 
-async function createInProcessAccountMiniflare(stateDir: string) {
+async function createInProcessAccountMiniflare(stateDir: string, authLimit = 200) {
   rmSync(stateDir, { recursive: true, force: true });
   mkdirSync(stateDir, { recursive: true });
   const vars = readBuiltVars();
@@ -1125,7 +1168,7 @@ async function createInProcessAccountMiniflare(stateDir: string) {
           AI: { scriptName: 'ai-spy' },
         },
         ratelimits: {
-          AUTH_IP_LIMITER: { namespace_id: '1', simple: { limit: 200, period: 60 } },
+          AUTH_IP_LIMITER: { namespace_id: '1', simple: { limit: authLimit, period: 60 } },
           OAUTH_REGISTER_IP_LIMITER: { namespace_id: '2', simple: { limit: 200, period: 60 } },
           OAUTH_REGISTER_GLOBAL_LIMITER: { namespace_id: '3', simple: { limit: 200, period: 60 } },
           SSO_TOKEN_IP_LIMITER: { namespace_id: '4', simple: { limit: 200, period: 60 } },
@@ -1615,7 +1658,7 @@ test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot 
     await accountDb.prepare("INSERT INTO works(id, circle_id, name, status, created_at, updated_at) VALUES(?, ?, 'Work A', 'active', ?, ?)").bind(workA, circleId, now, now).run();
     await accountDb.prepare("INSERT INTO works(id, circle_id, name, status, created_at, updated_at) VALUES(?, ?, 'Work B Secret', 'active', ?, ?)").bind(workB, circleId, now, now).run();
 
-    async function createSvcIntegration(name: string, permissions: string[], workIds: string[]) {
+    async function createIntegration(name: string, permissions: string[], workIds: string[], mode: 'service_account' | 'user_authorized' = 'service_account') {
       const res = await mf.dispatchFetch(`${origin}/api/v1/integrations/circles/${circleId}/clients`, {
         method: 'POST',
         headers: {
@@ -1626,25 +1669,35 @@ test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot 
         body: JSON.stringify({
           name,
           description: '',
-          mode: 'service_account',
+          mode,
           memberOnly: false,
           permissions,
           workIds,
-          redirectUris: [],
+          redirectUris: mode === 'user_authorized' ? ['https://example.com/cb'] : [],
         }),
       });
       expect(res.status).toBe(201);
       return (await res.json() as { data: { id: string; clientId: string; clientSecret: string } }).data;
     }
 
-    const ownerWide = await createSvcIntegration('Owner Wide Secret', ['circle.delete', 'circle.manage', 'work.view'], []);
-    const workBOnly = await createSvcIntegration('Work B Secret Integration', ['work.view', 'link.view'], [workB]);
-    const workAManager = await createSvcIntegration(
+    const ownerWide = await createIntegration('Owner Wide Secret', ['circle.delete', 'circle.manage', 'work.view'], []);
+    const workBOnly = await createIntegration('Work B Secret Integration', ['work.view', 'link.view'], [workB]);
+    const workAManager = await createIntegration(
       'Work A Scoped Manager',
       ['integration.manage', 'circle.manage', 'circle.delete', 'member.view', 'member.invite', 'member.manage', 'permission.manage', 'work.view', 'link.view'],
       [workA],
     );
-    const workAChild = await createSvcIntegration('Work A Child', ['work.view'], [workA]);
+    const workAChild = await createIntegration('Work A Child', ['work.view'], [workA]);
+    const manageable = await createIntegration('Integration Manager', ['integration.manage'], [], 'user_authorized');
+
+    function expectHiddenCreators(raw: string, expectedIds: string[]) {
+      expect(raw).not.toContain(ownerId);
+      expect(raw).not.toContain('Confidential Owner Name');
+      expect(raw).not.toContain('isFormerMember');
+      const { data } = JSON.parse(raw);
+      expect(data).toHaveLength(expectedIds.length);
+      for (const id of expectedIds) expect(data).toContainEqual(expect.objectContaining({ id, createdBy: null }));
+    }
 
     const period = new Date(now + 9 * 3600_000).toISOString().slice(0, 7);
     await accountDb.prepare(
@@ -1669,10 +1722,10 @@ test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot 
     expect(tokRes.status).toBe(200);
     const scopedToken = (await tokRes.json() as { access_token: string }).access_token;
 
-    async function callScopedTool(name: string, input: Record<string, unknown>) {
+    async function callScopedTool(name: string, input: Record<string, unknown>, token = scopedToken) {
       const res = await mf.dispatchFetch(`${origin}/integration/v1/tools/call`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${scopedToken}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, input }),
       });
       const raw = await res.text();
@@ -1681,11 +1734,18 @@ test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot 
 
     const scopedList = await callScopedTool('list_circle_integrations', { circleId });
     expect(scopedList.status).toBe(200);
-    const listedIds = (scopedList.json.data as Array<{ id: string }>).map((item) => item.id);
-    expect(listedIds.sort()).toEqual([workAChild.id, workAManager.id].sort());
     expect(scopedList.raw).not.toContain(ownerWide.clientId);
     expect(scopedList.raw).not.toContain(workBOnly.clientId);
     expect(scopedList.raw).not.toContain(workB);
+    expectHiddenCreators(scopedList.raw, [workAChild.id, workAManager.id]);
+
+    const scopedClients = await mf.dispatchFetch(`${origin}/api/v1/integrations/circles/${circleId}/clients`, {
+      headers: { Authorization: `Bearer ${scopedToken}` },
+    });
+    expect(scopedClients.status).toBe(401);
+    const denied = await scopedClients.text();
+    expect(denied).not.toContain(ownerId);
+    expect(denied).not.toContain('Confidential Owner Name');
 
     expect((await callScopedTool('get_circle_integration_guide', { circleId, integrationId: ownerWide.id })).status).toBe(403);
     expect((await callScopedTool('get_circle_integration_guide', { circleId, integrationId: workBOnly.id })).status).toBe(403);
@@ -1698,6 +1758,22 @@ test('[PR2-3] Work-scoped and least-privilege integration.manage callers cannot 
     const memberClientsRaw = await memberClientsRes.text();
     expect(memberClientsRaw).not.toContain(ownerWide.clientId);
     expect(memberClientsRaw).not.toContain(workBOnly.clientId);
+    expectHiddenCreators(memberClientsRaw, [manageable.id]);
+
+    const grantId = randomUUID();
+    const memberToken = randomBytes(32).toString('base64url');
+    await accountDb.prepare(
+      'INSERT INTO circle_integration_user_grants(id,integration_id,user_id,created_at,member_only,all_works) VALUES(?,?,?,?,0,1)',
+    ).bind(grantId, manageable.id, limitedMemberId, now).run();
+    await accountDb.prepare(
+      'INSERT INTO circle_integration_user_grant_permissions(grant_id,permission) SELECT ?,permission FROM circle_integration_permissions WHERE integration_id=?',
+    ).bind(grantId, manageable.id).run();
+    await accountDb.prepare(
+      'INSERT INTO circle_integration_tokens(token_hash,integration_id,grant_id,user_id,created_at,expires_at) VALUES(?,?,?,?,?,?)',
+    ).bind(sha256Base64Url(memberToken), manageable.id, grantId, limitedMemberId, now, now + 600_000).run();
+    const memberList = await callScopedTool('list_circle_integrations', { circleId }, memberToken);
+    expect(memberList.status).toBe(200);
+    expectHiddenCreators(memberList.raw, [manageable.id]);
 
     const memberEscalatedGuide = await mf.dispatchFetch(
       `${origin}/api/v1/integrations/circles/${circleId}/clients/${ownerWide.id}/guide`,
@@ -1875,7 +1951,7 @@ test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 
         contents: `
           export { assistLinkSearch } from './li1-core/src/link-assist';
           export { exportLinksCsv } from './li1-core/src/links';
-          export { listBanners, listWorkBanners } from './banner-core/src/banners';
+          export { listBanners, listWorkBanners } from './banner-core/src/banner-catalog';
         `,
       },
       bundle: true,
@@ -1993,34 +2069,319 @@ test('[PR2-4] Banner Hub tools and navigation search enforce work.view, and li1 
     expect(aiPrompts[0]).not.toContain('SecretUngrantedWorkBMemo999');
   }));
 
+async function seedRestrictedMember(db: AccountWorker['accountDb'], permissions: string[]) {
+  const now = Date.now();
+  const user = randomUUID(), circle = randomUUID(), group = randomUUID();
+  const token = await seedSession(db, now, user, 'Member');
+  const sql = (query: string, ...args: (string | number)[]) => db.prepare(query).bind(...args).run();
+  await sql("INSERT INTO circles(id,name,status,created_at,updated_at) VALUES(?,'Test','active',?,?)", circle, now, now);
+  await sql('INSERT INTO circle_entitlements(circle_id,updated_at) VALUES(?,?)', circle, now);
+  await sql("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'member',?)", circle, user, now);
+  await sql("INSERT INTO permission_groups(id,circle_id,name,created_at,updated_at) VALUES(?,?,'Limited',?,?)", group, circle, now, now);
+  await sql('INSERT INTO member_permission_groups(circle_id,user_id,group_id,assigned_at) VALUES(?,?,?,?)', circle, user, group, now);
+  const grant = (permission: string) => sql('INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,?)', group, permission);
+  for (const permission of permissions) await grant(permission);
+  const headers = { Origin: origin, Cookie: '__Host-account_session=' + token, 'Content-Type': 'application/json' };
+  return { user, circle, now, sql, grant, headers };
+}
+
+async function seedLogsetOutputs(accountDb: AccountWorker['accountDb'], logsetDb: AccountWorker['logsetDb'], circle: string, user: string) {
+  const now = Date.now();
+  const lastWork = randomUUID();
+  const rows = Array.from({ length: 105 }, (_, i) => ({
+    work: i === 0 ? lastWork : randomUUID(),
+    id: randomUUID(),
+    updated: now + Math.floor((i + 1) / 2),
+  }));
+  await accountDb.batch(rows.map(({ work }) => accountDb.prepare(
+    "INSERT INTO works(id,circle_id,name,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)",
+  ).bind(work, circle, work, now, now)));
+  await logsetDb.batch(rows.flatMap(({ work, id, updated }) => [
+    logsetDb.prepare(`INSERT INTO work_language_receipts
+      (work_id,circle_id,revision,primary_locale,locales_json,payload_hash,write_active,applied_at)
+      VALUES(?,?,0,'ja','["ja"]',?,1,?)`).bind(work, circle, createHash('sha256').update(work).digest('hex'), now),
+    logsetDb.prepare(`INSERT INTO changelog_outputs
+      (id,public_id,circle_id,circle_name,work_id,work_name,name,primary_locale,enabled_locales_json,created_by_user_id,created_at,updated_at)
+      VALUES(?,?,?,'Test',?,'Work','Work','ja','["ja"]',?,?,?)`)
+      .bind(id, randomBytes(8).toString('hex'), circle, work, user, now, updated),
+  ]));
+  await logsetDb.prepare('UPDATE work_language_receipts SET write_active=0 WHERE circle_id=?').bind(circle).run();
+  rows.sort((a, b) => b.updated - a.updated || b.id.localeCompare(a.id));
+  return { ids: rows.map(row => row.id), lastWork, otherWork: rows[0]?.work };
+}
+
+test('Logset pages authorized outputs before loading the selected work detail', () =>
+  withAccountWorker('logset-pages', async ({ mf, accountDb, logsetDb }) => {
+    const { user, circle, now, sql, headers } = await seedRestrictedMember(accountDb, ['work.view', 'logset.view']);
+    const { ids, lastWork, otherWork } = await seedLogsetOutputs(accountDb, logsetDb, circle, user);
+    const get = (path: string) => mf.dispatchFetch(origin + '/api/v1/logset/' + path, { headers });
+    const list = async (query: string) => {
+      const res = await get('outputs?' + query);
+      expect(res.status).toBe(200);
+      return (await res.json() as { data: { id: string }[] }).data.map(output => output.id);
+    };
+    expect(await list('offset=0')).toEqual(ids.slice(0, 100));
+    expect(await list('circleId=' + circle + '&offset=100')).toEqual(ids.slice(100));
+    expect(await list('circleId=' + randomUUID())).toEqual([]);
+    expect(await list('workId=' + lastWork)).toEqual([ids.at(-1)]);
+    expect(await list('workId=' + lastWork + '&offset=1')).toEqual([]);
+    for (const offset of ['-1', 'abc', '1.5', '9007199254740992']) {
+      const res = await get('outputs?offset=' + offset);
+      expect(res.status).toBe(422);
+      expect(await res.json()).toMatchObject({ error: { code: 'INVALID_OFFSET' } });
+    }
+    const bootstrap = await get(`bootstrap?circle=${circle}&work=${lastWork}`);
+    expect(await bootstrap.json()).toMatchObject({ data: {
+      outputs: ids.slice(0, 100).map(id => ({ id })),
+      detail: { output: { id: ids.at(-1) } },
+    } });
+
+    const service = randomUUID(), token = randomBytes(32).toString('base64url');
+    await sql('UPDATE circle_entitlements SET external_integrations_enabled=1 WHERE circle_id=?', circle);
+    await sql(`INSERT INTO circle_integrations(id,circle_id,name,description,mode,member_only,client_id,redirect_uris_json,status,created_by,created_at,updated_at)
+      VALUES(?,?,'Service','','service_account',0,?,'[]','active',?,?,?)`, service, circle, randomUUID(), user, now, now);
+    await sql("INSERT INTO circle_integration_permissions(integration_id,permission) VALUES(?,'work.view'),(?,'logset.view')", service, service);
+    await sql('INSERT INTO circle_integration_works(integration_id,circle_id,work_id) VALUES(?,?,?)', service, circle, lastWork);
+    await sql('INSERT INTO circle_integration_tokens(token_hash,integration_id,created_at,expires_at) VALUES(?,?,?,?)',
+      sha256Base64Url(token), service, now, now + 600_000);
+    const scoped = (workId?: string) => mf.dispatchFetch(origin + '/integration/v1/tools/call', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'logset_list_changelog_outputs', input: { circleId: circle, workId } }),
+    });
+    expect(await (await scoped()).json()).toMatchObject({ data: [{ id: ids.at(-1) }] });
+    expect(await (await scoped(otherWork)).json()).toMatchObject({ data: [] });
+  }));
+
+test('Logset fixed links require link creation permission before issuance', () =>
+  withAccountWorker('logset-link', async ({ mf, accountDb, logsetDb, li1Db }) => {
+    const { user, circle, now, sql, grant, headers } = await seedRestrictedMember(accountDb, ['work.view', 'logset.view', 'logset.create']);
+    const work = randomUUID(), output = randomUUID();
+    await sql("INSERT INTO works(id,circle_id,name,status,created_at,updated_at) VALUES(?,?,'Work','active',?,?)", work, circle, now, now);
+    const hash = createHash('sha256').update(JSON.stringify({ circleId: circle, workId: work, primaryLocale: 'ja', locales: ['ja'] })).digest('hex');
+    await logsetDb.prepare(`INSERT INTO work_language_receipts
+      (work_id,circle_id,revision,operation_id,primary_locale,locales_json,payload_hash,write_active,applied_at)
+      VALUES(?,?,0,NULL,'ja','["ja"]',?,1,?)`).bind(work, circle, hash, now).run();
+    await logsetDb.prepare(`INSERT INTO changelog_outputs
+      (id,public_id,circle_id,circle_name,work_id,work_name,name,primary_locale,enabled_locales_json,created_by_user_id,created_at,updated_at)
+      VALUES(?,'abcd1234abcd1234',?,'Test',?,'Work','Work','ja','["ja"]',?,?,?)`)
+      .bind(output, circle, work, user, now, now).run();
+    await logsetDb.prepare('UPDATE work_language_receipts SET write_active=0 WHERE work_id=?').bind(work).run();
+    const issue = () => mf.dispatchFetch(origin + '/api/v1/logset/outputs/' + output + '/li1-link', { method: 'POST', headers, body: '{}' });
+    const count = () => li1Db.prepare('SELECT COUNT(*) AS n FROM links').first('n');
+    const denied = await issue();
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ error: { code: 'PERMISSION_DENIED' } });
+    expect(await count()).toBe(0);
+    await grant('link.create');
+    const issued = await issue();
+    expect(issued.status, await issued.text()).toBe(201);
+    expect(await count()).toBe(1);
+  }));
+
+test('member edits and removals require the target member’s current permissions', () =>
+  withAccountWorker('member-authority', async ({ mf, accountDb }) => {
+    const { circle, now, sql, grant, headers } = await seedRestrictedMember(accountDb, ['member.manage']);
+    const target = randomUUID(), group = randomUUID();
+    await seedSession(accountDb, now, target, 'Target');
+    await sql("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'member',?)", circle, target, now);
+    await sql("INSERT INTO permission_groups(id,circle_id,name,created_at,updated_at) VALUES(?,?,'High',?,?)", group, circle, now, now);
+    await sql("INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,'integration.manage')", group);
+    const assign = () => sql('INSERT INTO member_permission_groups(circle_id,user_id,group_id,assigned_at) VALUES(?,?,?,?)',
+      circle, target, group, now);
+    await assign();
+    const membership = () => accountDb.prepare(`SELECT m.role, g.group_id FROM circle_members m
+      LEFT JOIN member_permission_groups g ON g.circle_id=m.circle_id AND g.user_id=m.user_id
+      WHERE m.circle_id=? AND m.user_id=?`).bind(circle, target).first();
+    const change = (method: 'PATCH' | 'DELETE') =>
+      mf.dispatchFetch(origin + '/api/v1/circles/' + circle + '/members/' + target, {
+        method, headers, body: method === 'PATCH' ? JSON.stringify({ permissionGroupIds: [] }) : undefined,
+      });
+    for (const method of ['PATCH', 'DELETE'] as const) {
+      const denied = await change(method);
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ error: { code: 'PERMISSION_ESCALATION' } });
+      expect(await membership()).toEqual({ role: 'member', group_id: group });
+    }
+    await grant('integration.manage');
+    expect((await change('PATCH')).status).toBe(200);
+    expect(await membership()).toEqual({ role: 'member', group_id: null });
+    await assign();
+    expect((await change('DELETE')).status).toBe(200);
+    expect(await membership()).toBeNull();
+  }));
+
+test('creating or updating a default group requires authority over the previous default', () =>
+  withAccountWorker('default-authority', async ({ mf, accountDb }) => {
+    const { circle, now, sql, grant, headers } = await seedRestrictedMember(accountDb, ['permission.manage']);
+    const high = randomUUID(), replacement = randomUUID();
+    for (const id of [high, replacement]) {
+      await sql('INSERT INTO permission_groups(id,circle_id,name,is_default,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+        id, circle, id, Number(id === high), now, now);
+    }
+    await sql("INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,'integration.manage')", high);
+    const current = () => accountDb.prepare('SELECT id FROM permission_groups WHERE circle_id=? AND is_default=1')
+      .bind(circle).first('id');
+    const change = (method: 'POST' | 'PUT') => mf.dispatchFetch(origin + '/api/v1/circles/' + circle +
+      '/permission-groups' + (method === 'PUT' ? '/' + replacement : ''), {
+        method, headers, body: JSON.stringify({ name: method, default: true, permissions: [] }),
+      });
+    for (const method of ['POST', 'PUT'] as const) {
+      const denied = await change(method);
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toMatchObject({ error: { code: 'PERMISSION_ESCALATION' } });
+      expect(await current()).toBe(high);
+    }
+    await grant('integration.manage');
+    const created = await change('POST');
+    expect(created.status).toBe(201);
+    expect(await created.json()).toMatchObject({ data: { id: await current() } });
+    await sql('UPDATE permission_groups SET is_default=0 WHERE circle_id=?', circle);
+    await sql('UPDATE permission_groups SET is_default=1 WHERE id=?', high);
+    expect((await change('PUT')).status).toBe(200);
+    expect(await current()).toBe(replacement);
+  }));
+
+test('permission group changes require authority over existing permissions and protect system groups', () =>
+  withAccountWorker('permission-groups', async ({ mf, accountDb }) => {
+    const { circle, now, sql, grant, headers } = await seedRestrictedMember(accountDb, ['permission.manage']);
+    const high = randomUUID(), system = randomUUID();
+    for (const id of [high, system]) {
+      await sql('INSERT INTO permission_groups(id,circle_id,name,is_system,created_at,updated_at) VALUES(?,?,?,?,?,?)',
+        id, circle, id, Number(id === system), now, now);
+      await sql("INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,'integration.manage')", id);
+    }
+    const change = (id: string, method: 'PUT' | 'DELETE', permissions: string[] = []) =>
+      mf.dispatchFetch(origin + '/api/v1/circles/' + circle + '/permission-groups/' + id, {
+        method, headers, body: method === 'PUT' ? JSON.stringify({ name: 'Edited', permissions }) : undefined,
+      });
+    expect((await change(high, 'PUT')).status).toBe(403);
+    expect((await change(high, 'DELETE')).status).toBe(403);
+    const denied = await change(system, 'PUT', ['integration.manage']);
+    expect(denied.status).toBe(409);
+    expect(await denied.json()).toMatchObject({ error: { code: 'SYSTEM_GROUP_REQUIRED' } });
+    await grant('circle.view');
+    await grant('integration.manage');
+    expect((await change(high, 'PUT', ['integration.manage'])).status).toBe(200);
+    expect((await change(high, 'DELETE')).status).toBe(200);
+  }));
+
+test('only transient D1 errors return retryable responses', async () => {
+  for (const [error, transient] of [
+    [new Error('D1_ERROR: D1 DB is overloaded'), true],
+    [new Error('query failed', { cause: new Error('D1_ERROR: internal error') }), true],
+    [new Error('D1_ERROR: Network connection lost'), true],
+    [new Error('D1_ERROR: query failed', { cause: new Error('Network connection lost') }), true],
+    [new Error('D1_ERROR: internal error', { cause: new Error('UNIQUE constraint failed') }), false],
+    [new Error('D1_ERROR: Reset because its code was updated'), true],
+    [new Error('D1_ERROR: UNIQUE constraint failed: users.email'), false],
+    [new Error('D1_ERROR: FOREIGN KEY constraint failed'), false],
+    [new Error('D1_ERROR: no such table: missing'), false],
+    [new Error('D1_ERROR: near "internal error": syntax error'), false],
+    [new Error('Network connection lost'), false],
+  ] as const) {
+    expect(isTransientD1Error(error)).toBe(transient);
+    const app = new Hono<AppEnv>();
+    app.get('/', c => {
+      c.set('requestId', 'd1-test');
+      return errorResponse(c, error);
+    });
+    const response = await app.request('/');
+    expect(response.status).toBe(transient ? 503 : 500);
+    expect(response.headers.get('Retry-After')).toBe(transient ? '5' : null);
+    expect(await response.json()).toMatchObject({
+      error: { code: transient ? 'DATABASE_OVERLOADED' : 'INTERNAL_ERROR', requestId: 'd1-test' },
+    });
+  }
+});
+
+async function seedIntegrationTokens(db: AccountWorker['accountDb']) {
+  const now = Date.now();
+  const user = randomUUID(), circle = randomUUID(), work = randomUUID(), other = randomUUID();
+  const client = randomUUID(), service = randomUUID(), grant = randomUUID();
+  const token = randomBytes(32).toString('base64url');
+  const serviceToken = randomBytes(32).toString('base64url');
+  const sql = (query: string, ...args: (string | number | null)[]) => db.prepare(query).bind(...args).run();
+  await sql("INSERT INTO users(id,email,email_verified_at,display_name,status,webauthn_user_id,created_at,updated_at) VALUES(?,'media@example.com',?,'Media','active',?,?,?)", user, now, user, now, now);
+  await sql("INSERT INTO circles(id,name,status,created_at,updated_at) VALUES(?,'Media','active',?,?)", circle, now, now);
+  await sql('INSERT INTO circle_entitlements(circle_id,external_integrations_enabled,updated_at) VALUES(?,1,?)', circle, now);
+  for (const id of [work, other]) {
+    await sql("INSERT INTO works(id,circle_id,name,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)", id, circle, id, now, now);
+  }
+  await sql(`INSERT INTO circle_integrations(id,circle_id,name,description,mode,member_only,client_id,redirect_uris_json,status,created_by,created_at,updated_at)
+    VALUES(?,?,'App','','user_authorized',0,?,'["https://example.com/cb"]','active',?,?,?),
+          (?,?,'Service','','service_account',0,?,'[]','active',?,?,?)`,
+    client, circle, randomUUID(), user, now, now, service, circle, randomUUID(), user, now, now);
+  await sql('INSERT INTO circle_integration_user_grants(id,integration_id,user_id,created_at,member_only,all_works) VALUES(?,?,?,?,0,0)', grant, client, user, now);
+  await sql('INSERT INTO circle_integration_user_grant_works(grant_id,work_id) VALUES(?,?)', grant, work);
+  for (const permission of ['circle.view', 'work.view']) {
+    await sql('INSERT INTO circle_integration_permissions(integration_id,permission) VALUES(?,?),(?,?)', client, permission, service, permission);
+    await sql('INSERT INTO circle_integration_user_grant_permissions(grant_id,permission) VALUES(?,?)', grant, permission);
+  }
+  await sql(`INSERT INTO circle_integration_tokens(token_hash,integration_id,grant_id,user_id,created_at,expires_at)
+    VALUES(?,?,?,?,?,?),(?,?,NULL,NULL,?,?)`, sha256Base64Url(token), client, grant, user, now, now + 600_000,
+    sha256Base64Url(serviceToken), service, now, now + 600_000);
+  return { sql, now, user, circle, work, other, client, service, grant, token, serviceToken };
+}
+
+test('one D1 statement authenticates integration tokens against current permissions and revocations', () =>
+  withAccountWorker('integration-auth', async ({ mf, accountDb }) => {
+    const { sql, now, circle, work, other, client, service, grant, token, serviceToken } = await seedIntegrationTokens(accountDb);
+    const env = await mf.getBindings<Bindings>();
+    const authenticate = async (bearer: string) => {
+      let statements = 0;
+      const DB = new Proxy(env.DB, {
+        get(target, key) {
+          if (key === 'prepare') return (sql: string) => {
+            statements++;
+            return target.prepare(sql);
+          };
+          return Reflect.get(target, key);
+        },
+      });
+      try {
+        return await authenticateIntegrationAccessToken({ ...env, DB }, bearer);
+      } finally {
+        expect(statements).toBe(1);
+      }
+    };
+    const actor = await authenticate(serviceToken);
+    expect(actor.mode).toBe('service_account');
+    expect(actor.allowedWorkIds).toBeNull();
+    expect([...actor.allowedPermissions]).toEqual(['circle.view', 'work.view']);
+    await sql('INSERT INTO circle_integration_works(integration_id,circle_id,work_id) VALUES(?,?,?)', client, circle, other);
+    await sql("DELETE FROM circle_integration_permissions WHERE integration_id=? AND permission='work.view'", client);
+    const delegated = await authenticate(token);
+    expect(delegated.mode).toBe('user_authorized');
+    expect([...delegated.allowedPermissions]).toEqual(['circle.view']);
+    expect(delegated.allowedWorkIds).toEqual([]);
+    await sql('INSERT INTO circle_integration_works(integration_id,circle_id,work_id) VALUES(?,?,?)', client, circle, work);
+    expect((await authenticate(token)).allowedWorkIds).toEqual([work]);
+    await sql('UPDATE circle_integration_user_grants SET all_works=1 WHERE id=?', grant);
+    expect((await authenticate(token)).allowedWorkIds).toEqual([work, other].sort());
+    await sql('UPDATE circle_integrations SET member_only=1 WHERE id=?', client);
+    await expect(authenticate(token)).rejects.toMatchObject({ status: 403, code: 'INTEGRATION_MEMBERS_ONLY' });
+    await sql('UPDATE circle_integrations SET member_only=0 WHERE id=?', client);
+    await sql('UPDATE circle_integration_user_grants SET revoked_at=? WHERE id=?', now, grant);
+    await expect(authenticate(token)).rejects.toMatchObject({ status: 401, code: 'INVALID_ACCESS_TOKEN' });
+    await sql('UPDATE circle_integration_tokens SET revoked_at=? WHERE integration_id=?', now, service);
+    await expect(authenticate(serviceToken)).rejects.toMatchObject({ status: 401, code: 'INVALID_ACCESS_TOKEN' });
+  }));
+
 test('integration media and tools enforce bearer identity, permissions and work boundaries', () =>
   withAccountWorker('integration-media', async ({ mf, accountDb: db }) => {
-    const now = Date.now();
-    const user = randomUUID(), circle = randomUUID(), work = randomUUID(), other = randomUUID();
-    const client = randomUUID(), service = randomUUID(), grant = randomUUID();
-    const token = randomBytes(32).toString('base64url');
-    const serviceToken = randomBytes(32).toString('base64url');
-    const sql = (query: string, ...args: (string | number | null)[]) => db.prepare(query).bind(...args).run();
-    await sql("INSERT INTO users(id,email,email_verified_at,display_name,status,webauthn_user_id,created_at,updated_at) VALUES(?,'media@example.com',?,'Media','active',?,?,?)", user, now, user, now, now);
-    await sql("INSERT INTO circles(id,name,status,created_at,updated_at) VALUES(?,'Media','active',?,?)", circle, now, now);
+    const { sql, now, user, circle, work, other, client, service, grant, token, serviceToken } = await seedIntegrationTokens(db);
+    const listCircles = async (bearer: string) => {
+      const response = await mf.dispatchFetch(origin + '/integration/v1/tools/call', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'list_circles', input: {} }),
+      });
+      expect(response.status).toBe(200);
+      return (await response.json() as { data: { id: string }[] }).data.map(item => item.id);
+    };
+    expect(await listCircles(token)).toEqual([]);
+    expect(await listCircles(serviceToken)).toEqual([circle]);
     await sql("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'owner',?)", circle, user, now);
-    await sql('INSERT INTO circle_entitlements(circle_id,external_integrations_enabled,updated_at) VALUES(?,1,?)', circle, now);
-    for (const id of [work, other]) {
-      await sql("INSERT INTO works(id,circle_id,name,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)", id, circle, id, now, now);
-    }
-    await sql(`INSERT INTO circle_integrations(id,circle_id,name,description,mode,member_only,client_id,redirect_uris_json,status,created_by,created_at,updated_at)
-      VALUES(?,?,'App','','user_authorized',0,?,'["https://example.com/cb"]','active',?,?,?),
-            (?,?,'Service','','service_account',0,?,'[]','active',?,?,?)`,
-      client, circle, randomUUID(), user, now, now, service, circle, randomUUID(), user, now, now);
-    await sql('INSERT INTO circle_integration_user_grants(id,integration_id,user_id,created_at,member_only,all_works) VALUES(?,?,?,?,0,0)', grant, client, user, now);
-    await sql('INSERT INTO circle_integration_user_grant_works(grant_id,work_id) VALUES(?,?)', grant, work);
-    for (const permission of ['circle.view', 'work.view']) {
-      await sql('INSERT INTO circle_integration_permissions(integration_id,permission) VALUES(?,?),(?,?)', client, permission, service, permission);
-      await sql('INSERT INTO circle_integration_user_grant_permissions(grant_id,permission) VALUES(?,?)', grant, permission);
-    }
-    await sql(`INSERT INTO circle_integration_tokens(token_hash,integration_id,grant_id,user_id,created_at,expires_at)
-      VALUES(?,?,?,?,?,?),(?,?,NULL,NULL,?,?)`, sha256Base64Url(token), client, grant, user, now, now + 600_000,
-      sha256Base64Url(serviceToken), service, now, now + 600_000);
+    expect(await listCircles(token)).toEqual([circle]);
 
     const get = (path: string, bearer = token) => mf.dispatchFetch(origin + '/integration/v1' + path, {
       headers: bearer ? { Authorization: 'Bearer ' + bearer } : {},
@@ -2048,6 +2409,16 @@ test('integration media and tools enforce bearer identity, permissions and work 
       expect(response.status).toBe(200);
       expect(response.headers.get('Content-Type')).toBe('image/png');
       expect(response.headers.get('Cache-Control')).toBe('private, max-age=300');
+      const cached = await mf.dispatchFetch(origin + '/integration/v1' + path, {
+        headers: { Authorization: 'Bearer ' + token, 'If-None-Match': response.headers.get('ETag')! },
+      });
+      expect(cached.status).toBe(304);
+      for (const mediaResponse of [response, cached]) {
+        expect(mediaResponse.headers.get('Content-Security-Policy')).toBe("default-src 'none'; sandbox");
+        expect(mediaResponse.headers.get('X-Content-Type-Options')).toBe('nosniff');
+        expect(mediaResponse.headers.has('Reporting-Endpoints')).toBe(false);
+        expect(mediaResponse.headers.has('Report-To')).toBe(false);
+      }
       expect(Buffer.from(await response.arrayBuffer())).toEqual(png);
     }
     expect((await get(avatar, serviceToken)).status).toBe(403);
@@ -2138,12 +2509,17 @@ test('li1 hides other circles’ links but reports missing permissions to member
 test('OAuth redirect URIs are checked before KV registration and on both consent decisions', () =>
   withAccountWorker('oauth-redirect', async ({ mf, accountDb }) => {
     const { OAUTH_KV: kv } = await mf.getBindings<Pick<import('../../worker/types').Bindings, 'OAUTH_KV'>>();
-    const register = (redirect_uris: string[]) => mf.dispatchFetch(origin + '/oauth/register', {
+    const register = (redirect_uris: string[], client_name = 'Redirect test') => mf.dispatchFetch(origin + '/oauth/register', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.42' },
-      body: JSON.stringify({ client_name: 'Redirect test', redirect_uris, token_endpoint_auth_method: 'none' }),
+      body: JSON.stringify({ client_name, redirect_uris, token_endpoint_auth_method: 'none' }),
     });
     const https = 'https://client.example/callback';
+    for (const name of ['ReleaseKit', 'ＲｅｌｅａｓｅＫｉｔ.app', 'Official Arito', 'Service-Arito 公式', '公式 ReleaseKit', '公式arito']) {
+      const response = await register([https], name);
+      expect(response.status, name).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_client_metadata' });
+    }
     const legacy = 'http://169.254.169.254/';
     const rejected = [
       legacy, 'http://example.com/callback', 'http://127.0.0.2/cb', 'http://0.0.0.0/cb', 'http://10.0.0.1/cb',
@@ -2193,4 +2569,136 @@ test('OAuth redirect URIs are checked before KV registration and on both consent
         error: { code: 'INVALID_AUTHORIZATION_REQUEST', message: 'このリダイレクト先URLは使用できません。' },
       });
     }
+  }));
+
+test('OAuth consent limits GET and POST by both account and IP before parsing', async () => {
+  const { mf, accountDb } = await createInProcessAccountMiniflare(path.join(outputDir, 'consent-limit'), 2);
+  try {
+    const first = await seedSession(accountDb, Date.now(), randomUUID(), 'First');
+    const second = await seedSession(accountDb, Date.now(), randomUUID(), 'Second');
+    const send = async (method: string, token: string, ip: string) => {
+      const response = await mf.dispatchFetch(origin + '/api/v1/integrations/authorization-request', {
+        method,
+        headers: { Origin: origin, Cookie: '__Host-account_session=' + token, 'CF-Connecting-IP': ip, 'Content-Type': 'application/json' },
+        body: method === 'POST' ? '{}' : undefined,
+      });
+      await response.text();
+      return response.status;
+    };
+    expect(await send('GET', first, '192.0.2.1')).toBe(422);
+    expect(await send('POST', first, '192.0.2.1')).toBe(422);
+    expect(await send('GET', first, '192.0.2.2')).toBe(429);
+    expect(await send('POST', second, '192.0.2.1')).toBe(429);
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test('integration tool calls reuse verified reads and throttle last use', () =>
+  withAccountWorker('integration-queries', async ({ mf, accountDb }) => {
+    const { sql, now, user, circle, client, service, token, serviceToken } = await seedIntegrationTokens(accountDb);
+    const env = await mf.getBindings<Bindings>();
+    const statements: string[] = [];
+    const batches: number[] = [];
+    const DB = new Proxy(env.DB, {
+      get(target, key) {
+        if (key === 'prepare') return (query: string) => {
+          statements.push(query.trim().replace(/\s+/gu, ' '));
+          return target.prepare(query);
+        };
+        if (key === 'batch') return (reads: D1PreparedStatement[]) => {
+          batches.push(reads.length);
+          return target.batch(reads);
+        };
+        return Reflect.get(target, key);
+      },
+    });
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === 'cloudflare:workers') return {
+          shortCircuit: true, url: 'data:text/javascript,export function waitUntil(){throw Error("unexpected cache purge")}',
+        };
+        return next(specifier, context);
+      },
+    });
+    const { default: integrationAccess } = await import('../../worker/routes/integration-access').finally(() => hooks.deregister());
+    const { executeAccountTool } = await import('../../worker/core/account-tools');
+    const app = new Hono<AppEnv>().route('/integration/v1', integrationAccess);
+    app.onError((error, c) => errorResponse(c, error));
+    async function call(name: string, bearer = token, circleId = circle) {
+      statements.length = batches.length = 0;
+      const pending: Promise<unknown>[] = [];
+      const response = await app.request('/integration/v1/tools/call', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, input: name === 'get_circle' ? { circleId } : {} }),
+      }, { ...env, DB }, {
+        waitUntil(promise) { pending.push(promise); }, passThroughOnException() {}, props: {},
+      });
+      await Promise.all(pending);
+      return response.json();
+    }
+    const updates = () => statements.filter(query => query.startsWith('UPDATE circle_integrations'));
+    const expected = {
+      id: circle, name: 'Media', iconUrl: null, role: null, permissions: ['circle.view', 'work.view'],
+      currentMembership: null, allowedEmailDomains: [], createdAt: now, updatedAt: now,
+    };
+    await sql('UPDATE circle_integrations SET last_used_at=? WHERE id=?', now - 301_000, service);
+    expect(await call('get_circle', serviceToken)).toEqual({ data: expected });
+    expect(updates()).toHaveLength(1);
+    expect(await call('get_circle')).toMatchObject({ error: { code: 'CIRCLE_NOT_FOUND' } });
+    const unrestricted = { ...await authenticateIntegrationAccessToken(env, token), requireUserPermissions: false };
+    expect(await executeAccountTool(unrestricted, 'get_circle', { circleId: circle })).toEqual(expected);
+    await sql("INSERT INTO circle_members(circle_id,user_id,role,joined_at) VALUES(?,?,'member',?)", circle, user, now);
+    const group = randomUUID();
+    await sql("INSERT INTO permission_groups(id,circle_id,name,created_at,updated_at) VALUES(?,?,'Limited',?,?)", group, circle, now, now);
+    await sql('INSERT INTO member_permission_groups(circle_id,user_id,group_id,assigned_at) VALUES(?,?,?,?)', circle, user, group, now);
+    await sql("INSERT INTO permission_group_permissions(group_id,permission) VALUES(?,'circle.view')", group);
+    expect(await call('get_account')).toEqual({ data: { id: user } });
+    expect(updates()).toHaveLength(1);
+    expect(await call('get_account')).toEqual({ data: { id: user } });
+    expect(statements).toHaveLength(4);
+    expect(await call('get_circle')).toEqual({ data: {
+      ...expected, permissions: ['circle.view'],
+      currentMembership: { userId: user, role: 'member', permissions: ['circle.view'], permissionGroupIds: [group] },
+    } });
+    expect(statements).toHaveLength(7);
+    expect(batches).toEqual([5]);
+    expect(updates()).toHaveLength(0);
+    expect(statements.join('\n')).not.toMatch(/SELECT id FROM users|SELECT external_integrations_enabled FROM|SELECT 1 AS present/u);
+
+    const actor = await authenticateIntegrationAccessToken(env, token);
+    const other = randomUUID();
+    statements.length = 0;
+    await Promise.all([touchCircleIntegrationLastUsed(DB, other), touchCircleIntegrationLastUsed(DB, other, null)]);
+    expect(updates()).toHaveLength(1);
+    statements.length = 0;
+    await touchCircleIntegrationLastUsed(DB, randomUUID(), now);
+    expect(updates()).toHaveLength(0);
+    expect(await call('get_circle', token, other)).toMatchObject({ error: { code: 'CIRCLE_NOT_FOUND' } });
+    await sql("INSERT INTO circles(id,name,status,created_at,updated_at) VALUES(?,'Other','active',?,?)", other, now, now);
+    await sql('INSERT INTO circle_entitlements(circle_id,external_integrations_enabled,updated_at) VALUES(?,0,?)', other, now);
+    expect(await call('get_circle', token, other)).toMatchObject({ error: { code: 'INTEGRATION_PLAN_UNAVAILABLE' } });
+    await sql('UPDATE circle_entitlements SET external_integrations_enabled=1 WHERE circle_id=?', other);
+    expect(await call('get_circle', token, other)).toMatchObject({ error: { code: 'CIRCLE_NOT_GRANTED' } });
+    await sql("DELETE FROM permission_group_permissions WHERE group_id=?", group);
+    expect(await call('get_circle')).toMatchObject({ error: { code: 'PERMISSION_DENIED' } });
+    const membership = { userId: user, role: 'member', permissions: [], permissionGroupIds: [group] };
+    expect(await executeAccountTool(unrestricted, 'get_circle', { circleId: circle })).toEqual({
+      ...expected, currentMembership: membership,
+    });
+    const member = { ...actor, kind: 'user' as const, userId: user };
+    expect(await executeAccountTool(member, 'get_circle', { circleId: circle })).toEqual({
+      ...expected, role: 'member', permissions: [], currentMembership: membership,
+    });
+    await sql("DELETE FROM circle_integration_permissions WHERE integration_id=? AND permission='circle.view'", client);
+    expect(await call('get_circle')).toMatchObject({ error: { code: 'INTEGRATION_PERMISSION_REQUIRED' } });
+    await sql('UPDATE circle_entitlements SET external_integrations_enabled=0 WHERE circle_id=?', circle);
+    expect(await call('get_circle')).toMatchObject({ error: { code: 'INTEGRATION_PLAN_UNAVAILABLE' } });
+    const direct = { ...actor, verifiedActiveUser: undefined, verifiedExternalEntitlementCircleId: undefined };
+    await expect(executeAccountTool(direct, 'get_circle', { circleId: circle })).rejects.toMatchObject({ code: 'INTEGRATION_PLAN_UNAVAILABLE' });
+    await sql("UPDATE users SET status='deletion_requested' WHERE id=?", user);
+    expect(await call('get_account')).toMatchObject({ error: { code: 'INVALID_ACCESS_TOKEN' } });
+    await expect(executeAccountTool(member, 'get_account', {})).rejects.toMatchObject({ code: 'ACCOUNT_INACTIVE' });
+    await expect(executeAccountTool(direct, 'get_account', {})).rejects.toMatchObject({ code: 'ACCOUNT_INACTIVE' });
   }));

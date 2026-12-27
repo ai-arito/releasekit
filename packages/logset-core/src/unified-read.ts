@@ -10,16 +10,11 @@ import { z } from "zod";
 import { LogsetApiError } from "./http";
 
 const releaseSchema = z.object({
+  title: z.string().nullable(),
+  updateType: z.string().nullable(),
+  channel: z.string().nullable(),
   version: z.string().min(1).max(100),
   publishedAt: z.number().int().nonnegative().safe(),
-}).strict();
-
-const logsetReadySummarySchema = z.object({
-  status: z.literal("ready"),
-  value: z.object({
-    latest: releaseSchema.nullable(),
-    next: releaseSchema.nullable(),
-  }).strict(),
 }).strict();
 
 function authorize(authorization: ServiceReadAuthorization<"logset">, circleId: string, workId: string | null): void {
@@ -34,29 +29,49 @@ export async function readWorkSummary(
   input: ServiceSummaryRequest<"logset">,
 ): Promise<ServiceSummaryResponse<"logset">> {
   for (const target of input.targets) authorize(input.authorization, target.circleId, target.workId);
-  const rows = await db.prepare(`SELECT o.circle_id, o.work_id,
-    (SELECT json_object('version', e.version, 'publishedAt', e.published_at) FROM changelog_entries e
-      WHERE e.output_id = o.id AND e.status = 'published' AND e.published_at <= ? ORDER BY e.published_at DESC, e.created_at DESC, e.id DESC LIMIT 1) AS latest,
-    (SELECT json_object('version', e.version, 'publishedAt', e.published_at) FROM changelog_entries e
-      WHERE e.output_id = o.id AND e.status = 'published' AND e.published_at > ? ORDER BY e.published_at ASC, e.created_at DESC, e.id DESC LIMIT 1) AS next
+  const rows = await db.prepare(`WITH ranked AS (
+    SELECT o.circle_id, o.work_id, o.primary_locale, e.id, e.version, e.published_at,
+      e.update_type, e.release_channel, e.published_at > ?1 AS scheduled,
+      COUNT(e.id) OVER phase AS total,
+      ROW_NUMBER() OVER (phase ORDER BY
+        CASE WHEN e.published_at > ?1 THEN e.published_at ELSE -e.published_at END,
+        e.created_at DESC, e.id DESC) AS position
     FROM (SELECT DISTINCT json_extract(value, '$.circleId') AS circle_id,
-                          json_extract(value, '$.workId') AS work_id FROM json_each(?)) t
-    CROSS JOIN changelog_outputs o ON o.circle_id = t.circle_id AND o.work_id = t.work_id`)
-    .bind(input.asOf, input.asOf, JSON.stringify(input.targets))
-    .all<{ circle_id: string; work_id: string; latest: string | null; next: string | null }>();
+                          json_extract(value, '$.workId') AS work_id FROM json_each(?2)) t
+    JOIN changelog_outputs o ON o.circle_id = t.circle_id AND o.work_id = t.work_id
+    LEFT JOIN changelog_entries e ON e.output_id = o.id AND e.status = 'published' AND e.published_at IS NOT NULL
+    WINDOW phase AS (PARTITION BY o.id, e.published_at > ?1)
+  )
+  SELECT r.*, l.title FROM ranked r
+  LEFT JOIN changelog_entry_localizations l ON l.entry_id = r.id AND l.locale = r.primary_locale
+  WHERE r.position <= CASE WHEN r.scheduled THEN 2 ELSE 3 END
+  ORDER BY r.scheduled DESC, r.position`)
+    .bind(input.asOf, JSON.stringify(input.targets))
+    .all<{ circle_id: string; work_id: string; id: string | null; version: string; published_at: number;
+      update_type: string | null; release_channel: string | null; title: string | null; scheduled: number; total: number }>();
   return {
     works: input.targets.map((target) => {
-      const row = rows.results.find((item) => item.circle_id === target.circleId && item.work_id === target.workId);
-      const summary = row
-        ? logsetReadySummarySchema.parse({
-            status: "ready",
-            value: {
-              latest: row.latest === null ? null : JSON.parse(row.latest),
-              next: row.next === null ? null : JSON.parse(row.next),
-            },
-          })
-        : { status: "not-used" as const };
-      return { ...target, summary };
+      const matches = rows.results.filter(row => row.circle_id === target.circleId && row.work_id === target.workId);
+      if (!matches.length) return { ...target, summary: { status: "not-used" } };
+      const recent = matches.filter(row => row.id !== null).slice(0, 3).map(row => ({
+        release: releaseSchema.parse({
+          version: row.version,
+          publishedAt: row.published_at,
+          title: row.title,
+          updateType: row.update_type,
+          channel: row.release_channel,
+        }),
+        state: row.scheduled ? "scheduled" as const : "published" as const,
+      }));
+      const count = (scheduled: number) => ({
+        value: matches.find(row => row.scheduled === scheduled)?.total ?? 0, precision: "exact" as const,
+      });
+      return { ...target, summary: { status: "ready", value: {
+        latest: recent.find(item => item.state === "published")?.release ?? null,
+        next: recent.find(item => item.state === "scheduled")?.release ?? null,
+        publishedCount: count(0), scheduledCount: count(1),
+        recent: recent.map(({ release, state }) => ({ ...release, state })),
+      } } };
     }),
   };
 }

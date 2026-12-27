@@ -81,8 +81,16 @@ export function InvitationPage({ pending = false }: { pending?: boolean }) {
   }
   async function accept() {
     setBusy(true); setError(null);
-    try { const result = await api<{ circleId: string }>(`${invitationPath}/accept`, { method: "POST" }); navigate(`/app/circles/${result.circleId}`, { replace: true, state: { joinedCircle: true } }); }
-    catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
+    try {
+      const result = await api<{ circleId: string }>(`${invitationPath}/accept`, { method: "POST" });
+      let state: { joinedCircle: true } | undefined;
+      try {
+        sessionStorage.setItem("releasekit.joinedCircle", result.circleId);
+      } catch {
+        state = { joinedCircle: true };
+      }
+      navigate(`/app/circles/${result.circleId}`, { replace: true, state });
+    } catch (caught) { setError(errorMessage(caught)); } finally { setBusy(false); }
   }
   async function logoutAndContinue(next: "login" | "register") {
     setBusy(true); setError(null);

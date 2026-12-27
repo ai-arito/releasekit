@@ -143,6 +143,8 @@ export type CircleIntegration = {
   status: "active" | "disabled";
   permissions: string[];
   workIds: string[];
+  createdBy: { id: string; displayName: string; isFormerMember: boolean } | null;
+  lastUsedAt: number | null;
   createdAt: number;
   updatedAt: number;
   disabledAt: number | null;

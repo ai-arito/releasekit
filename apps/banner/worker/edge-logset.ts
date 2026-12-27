@@ -47,6 +47,7 @@ const LOGSET_SECURITY_HEADERS: Readonly<Record<string, string>> = {
 };
 
 const PUBLIC_CORS_HEADERS = {
+  "Cross-Origin-Resource-Policy": "cross-origin",
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Expose-Headers": "ETag, Retry-After",
 } as const;

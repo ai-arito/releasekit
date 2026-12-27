@@ -1,3 +1,4 @@
+import { circlePurgeNotificationStatements, deliverServiceDeletionNotifications } from "./service-deletion-notifications";
 import type { Bindings } from "../types";
 import { now } from "./crypto";
 import { deleteMediaObjects } from "./media";
@@ -39,9 +40,10 @@ async function purgeCircle(env: Bindings, circle: DeletionRequest, cutoff: numbe
        JOIN works ON works.circle_id = circles.id
        WHERE ${condition} AND works.icon_key IS NOT NULL AND works.icon_key <> ''`,
     ).bind(...bindings, ...bindings),
+    ...circlePurgeNotificationStatements(env.DB, condition, bindings, current),
     env.DB.prepare(`DELETE FROM circles WHERE ${condition} RETURNING id`).bind(...bindings),
   ]);
-  return results[2]!.results.length;
+  return results.at(-1)!.results.length;
 }
 
 async function purgeUser(env: Bindings, user: DeletionRequest, cutoff: number): Promise<number> {
@@ -192,6 +194,8 @@ export async function purgeExpiredDeletionRequests(env: Bindings): Promise<{
       console.error(JSON.stringify({ message: "account deletion failed", subjectType: "circle" }));
     }
   }
+
+  if (circlesDeleted > 0) await deliverServiceDeletionNotifications(env);
 
   const users = await env.DB.prepare(
     `SELECT id, deletion_requested_at FROM users

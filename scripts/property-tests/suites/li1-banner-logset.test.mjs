@@ -80,7 +80,7 @@ forAll('F14 924550c5 identical not-found errors across circle boundaries',
   });
 
 const tags = core('banner-core/src/banner-cache');
-const { circleScopeForPermission } = core('banner-core/src/banners');
+const { circleScopeForPermission } = core('banner-core/src/banner-shared');
 const { variantMetadata, bannerLi1LinksQuerySchema } = core('banner-core/src/form-parsing', 'export { variantMetadata };');
 const { MAX_MEDIA_BYTES } = core('banner-core/src/banner-limits');
 
@@ -91,7 +91,11 @@ forAll('F15 56e7e83a 08a5be12 712e42e5 scoped banner access and tag identity',
       assert.ok(tag(id.toUpperCase()).endsWith(id.replaceAll('-', '')));
       assert.throws(() => tag(id + '!'), /Invalid banner/);
     }
-    assert.equal(tags.secondsUntil(delta, 1000, ttl), Math.min(ttl, Math.max(1, Math.ceil((delta - 1000) / 1000))));
+    const seconds = tags.secondsUntil(delta, 1000, ttl);
+    const remaining = Math.max(0, delta - 1000);
+    assert.ok(Number.isInteger(seconds) && seconds >= 0 && seconds <= ttl);
+    assert.ok(seconds * 1000 <= remaining);
+    assert.ok(seconds === ttl || (seconds + 1) * 1000 > remaining);
     const circle = { id, works: [{ id: other }], permissions: ['banner.view'] };
     const access = workScoped => circleScopeForPermission({ circles: [{ ...circle, workScoped }] }, id, 'banner.view');
     assert.equal(access(false).id, id);

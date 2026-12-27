@@ -1,3 +1,4 @@
+import { retryTransientD1Read } from "@service-arito/brand";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
@@ -15,6 +16,7 @@ import { enforceBindingRateLimit, requestNetworkKey } from "../core/db";
 import {
   authenticateIntegrationAccessToken,
   issueIntegrationAccessToken,
+  touchCircleIntegrationLastUsed,
   verifyIntegrationClient,
 } from "../core/integration-access";
 import { ApiError, jsonData, parseJson } from "../core/http";
@@ -128,21 +130,22 @@ integrationAccess.post("/token", async (c) => {
     if (integration.mode !== "user_authorized") {
       throw new ApiError(400, "INVALID_GRANT_TYPE", "この外部連携ではauthorization_codeを利用できません。");
     }
-    const code = await c.env.DB.prepare(
+    const codeHash = await sha256(parsed.data.code);
+    const code = await retryTransientD1Read(() => c.env.DB.prepare(
       `SELECT authorization.grant_id, authorization.user_id, authorization.redirect_uri,
               authorization.code_challenge, authorization.expires_at, authorization.used_at
        FROM circle_integration_authorization_codes authorization
        JOIN circle_integration_user_grants user_grant
          ON user_grant.id = authorization.grant_id AND user_grant.revoked_at IS NULL
        WHERE authorization.code_hash = ? AND authorization.integration_id = ?`,
-    ).bind(await sha256(parsed.data.code), integration.id).first<{
+    ).bind(codeHash, integration.id).first<{
       grant_id: string;
       user_id: string;
       redirect_uri: string;
       code_challenge: string;
       expires_at: number;
       used_at: number | null;
-    }>();
+    }>());
     const current = now();
     const challenge = await sha256(parsed.data.codeVerifier);
     if (!code || code.used_at !== null || code.expires_at <= current
@@ -151,7 +154,7 @@ integrationAccess.post("/token", async (c) => {
       throw new ApiError(400, "INVALID_AUTHORIZATION_CODE", "認可コードを確認してください。");
     }
     token = await exchangeIntegrationCode(c.env.DB, integration, {
-      codeHash: await sha256(parsed.data.code),
+      codeHash,
       grantId: code.grant_id,
       userId: code.user_id,
     });
@@ -216,8 +219,8 @@ integrationAccess.get("/account/me/avatar", async (c) => {
     throw new ApiError(403, "ACCOUNT_SCOPE_UNAVAILABLE", "この連携ではアカウント情報を利用できません。");
   }
   const userId = await authorizedIntegrationUserId(actor);
-  const user = await c.env.DB.prepare("SELECT avatar_key FROM users WHERE id = ? AND status = 'active'")
-    .bind(userId).first<{ avatar_key: string | null }>();
+  const user = await retryTransientD1Read(() => c.env.DB.prepare("SELECT avatar_key FROM users WHERE id = ? AND status = 'active'")
+    .bind(userId).first<{ avatar_key: string | null }>());
   if (!user) throw new ApiError(401, "AUTHENTICATION_REQUIRED", "アカウントを利用できません。");
   if (!user.avatar_key) throw new ApiError(404, "AVATAR_NOT_FOUND", "プロフィール画像がありません。");
   return serveMediaObject(c, user.avatar_key, {
@@ -231,8 +234,8 @@ integrationAccess.get("/circles/:circleId/icon", async (c) => {
   const actor = await authenticateMediaRequest(c);
   const circleId = c.req.param("circleId");
   await authorizeCircle(actor, circleId, "circle.view");
-  const circle = await c.env.DB.prepare("SELECT icon_key FROM circles WHERE id = ? AND status = 'active'")
-    .bind(circleId).first<{ icon_key: string | null }>();
+  const circle = await retryTransientD1Read(() => c.env.DB.prepare("SELECT icon_key FROM circles WHERE id = ? AND status = 'active'")
+    .bind(circleId).first<{ icon_key: string | null }>());
   return serveIcon(c, circle?.icon_key ?? null);
 });
 
@@ -241,8 +244,8 @@ integrationAccess.get("/circles/:circleId/works/:workId/icon", async (c) => {
   const { circleId, workId } = c.req.param();
   await authorizeCircle(actor, circleId, "work.view");
   requireAllowedWork(actor, workId);
-  const work = await c.env.DB.prepare("SELECT icon_key FROM works WHERE id = ? AND circle_id = ? AND status = 'active'")
-    .bind(workId, circleId).first<{ icon_key: string | null }>();
+  const work = await retryTransientD1Read(() => c.env.DB.prepare("SELECT icon_key FROM works WHERE id = ? AND circle_id = ? AND status = 'active'")
+    .bind(workId, circleId).first<{ icon_key: string | null }>());
   if (!work) throw new ApiError(403, "WORK_NOT_GRANTED", "この連携には対象作品が許可されていません。");
   return serveIcon(c, work.icon_key);
 });
@@ -263,7 +266,7 @@ integrationAccess.get("/navigation", async (c) => {
     ? config.staffCircleId
     : null;
   const row = staffCircleId !== null
-    ? await c.env.DB.prepare(
+    ? await retryTransientD1Read(() => c.env.DB.prepare(
       `SELECT u.theme,
               EXISTS (
                 SELECT 1
@@ -273,10 +276,10 @@ integrationAccess.get("/navigation", async (c) => {
               ) AS is_staff_member
        FROM users u
        WHERE u.id = ? AND u.status = 'active'`,
-    ).bind(staffCircleId, actor.userId).first<{ theme: Theme; is_staff_member: number }>()
-    : await c.env.DB.prepare(
+    ).bind(staffCircleId, actor.userId).first<{ theme: Theme; is_staff_member: number }>())
+    : await retryTransientD1Read(() => c.env.DB.prepare(
       "SELECT theme, 0 AS is_staff_member FROM users WHERE id = ? AND status = 'active'",
-    ).bind(actor.userId).first<{ theme: Theme; is_staff_member: number }>();
+    ).bind(actor.userId).first<{ theme: Theme; is_staff_member: number }>());
   if (!row) throw new ApiError(401, "AUTHENTICATION_REQUIRED", "アカウントを利用できません。");
   return jsonData(c, {
     theme: row.theme,
@@ -297,6 +300,7 @@ integrationAccess.post("/tools/call", async (c) => {
       input.input,
       null,
     );
+  c.executionCtx.waitUntil(touchCircleIntegrationLastUsed(c.env.DB, actor.integrationId, actor.lastUsedAt).catch(() => {}));
   if (actor.userId && actor.grantClientId) c.executionCtx.waitUntil(recordIntegrationClientUse(c.env.DB, actor.userId, "circle_integration", actor.grantClientId));
   return jsonData(c, result);
 });
